@@ -151,7 +151,9 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
       if(owner) {
         try {
           if(!task || task.id!==owner.task) throw new Error("Command is no longer associated with an active task");
-          await authorizedTeam(who,task.team); await project(task.workspace);teams.touch(who,task.team);
+          const main=await authorizedTeam(who,task.team); await project(task.workspace);
+          if(task.workspace_kind==="files"){if(!managedWorkspaces)throw new Error("Managed workspace service unavailable");await managedWorkspaces.check(main,task);}
+          teams.touch(who,task.team);
         } catch(error) { return typedToolResponse(()=>{throw error;},{operation:name}); }
       }
       const response=await handler(args,ctx);
@@ -175,7 +177,10 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
       busy.add(task.id); acquired=true;
       await authorizedTeam(who,task.team);
       const workspace=await project(task.workspace);
-      if(task.workspace_kind==="files"&&managedWorkspaces&&!await managedWorkspaces.enabled(await authorizedTeam(who,task.team)))throw new Error("Managed workspace permission is disabled");
+      if(task.workspace_kind==="files"){
+        if(!managedWorkspaces)throw new Error("Managed workspace service unavailable");
+        await managedWorkspaces.check(await authorizedTeam(who,task.team),task);
+      }
       teams.touch(who,task.team);
       if(args.cwd) {
         const requested=await realpath(path.resolve(workspace.root,args.cwd));

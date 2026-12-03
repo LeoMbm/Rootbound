@@ -4,7 +4,11 @@ import { openStateStore } from "../src/state-store.mjs";
 import { openTeamStore } from "../src/team-store.mjs";
 import { resolveProjectRoot,projectRefForRoot } from "../src/project-registry.mjs";
 import { createRuntimeProjectAccessProvider } from "../src/workspace-tools.mjs";
-import { enableManagedPolicy } from "../src/team-managed-workspaces.mjs";
+import { runtimeStatus,isProcessAlive } from "../src/runtime-state.mjs";
+import { resolveConnectionPaths } from "../src/connection-paths.mjs";
+import { loadConnectionRegistry,getConnection } from "../src/connection-registry.mjs";
+import { revokeConnectionProjectAccess } from "../src/connection-project-access.mjs";
+import { enableManagedPolicy,recoverManagedWorkspace } from "../src/team-managed-workspaces.mjs";
 const [action="status",input=".",...flags]=process.argv.slice(2);
 const paths=resolveRootboundPaths();
 let store,teams;
@@ -16,15 +20,33 @@ try{
   if(!access.enforced||!access.connectionId)throw new Error("Select a saved scoped Rootbound connection first");
   if(action==="status")console.log(JSON.stringify({connection:access.connectionId,policies:teams.workspacePolicies(access.connectionId).map(p=>({...p,workspaces:teams.managedWorkspaces(access.connectionId,p.projectRef).map(r=>({taskId:r.taskId,root:r.root,status:r.status,mode:r.mode,integration:r.integration?.status??null}))}))},null,2));
   else if(action==="enable"){
-    if(flags.some(f=>!["--allow-copy","--keep-workspaces"].includes(f)))throw new Error("Unknown flag. Use --allow-copy or --keep-workspaces");
-    const result=await enableManagedPolicy({teams,store,access,source:input,allowCopy:flags.includes("--allow-copy"),autoClean:!flags.includes("--keep-workspaces")});
+    const options={};
+    const exclude=[];
+    for(const flag of flags){
+      if(flag==="--allow-copy")options.allowCopy=true;
+      else if(flag==="--keep-workspaces")options.autoClean=false;
+      else if(flag.startsWith("--exclude="))exclude.push(flag.slice(10));
+      else if(flag.startsWith("--max-gb="))options.maxBytes=Math.floor(Number(flag.slice(9))*1024**3);
+      else if(flag.startsWith("--max-total-gb="))options.maxTotalBytes=Math.floor(Number(flag.slice(15))*1024**3);
+      else if(flag.startsWith("--max-workspaces="))options.maxWorkspaces=Number(flag.slice(17));
+      else throw new Error("Unknown flag: "+flag);
+    }
+    const result=await enableManagedPolicy({teams,store,access,source:input,exclude,...options});
     console.log(JSON.stringify({enabled:true,project:result.source,workspaceParent:result.parent,allowCopy:result.allowCopy,autoClean:result.autoClean,next:"Restart Rootbound once, then refresh the ChatGPT connector. Automatic workspaces are now persistently authorized for this project and connection."},null,2));
+  }else if(action==="recover"){
+    const status=await runtimeStatus(paths);
+    if(status.running||[status.state?.mcpPid,status.state?.tunnelPid].some(isProcessAlive))throw new Error("Stop Rootbound before local recovery");
+    if(!/^[-a-f0-9]{36}$/.test(input)||flags.length!==1||!["--retry","--rollback"].includes(flags[0]))throw new Error("Usage: rootbound teams recover TASK_ID --retry|--rollback");
+    console.log(JSON.stringify(await recoverManagedWorkspace({teams,store,access,taskId:input,paths,action:flags[0].slice(2)}),null,2));
   }else if(action==="disable"){
     const {root}=await resolveProjectRoot(input),ref=projectRefForRoot(root);
     const policy=teams.workspacePolicy(access.connectionId,ref);
     if(!policy)throw new Error("No managed workspace policy for project");
     teams.setWorkspacePolicy(access.connectionId,ref,{...policy,enabled:false});
-    console.log("Automatic provisioning and integration disabled. Existing workspaces and journals are retained. Restart Rootbound to refresh Teams availability.");
-  }else throw new Error("Usage: rootbound teams enable PROJECT [--allow-copy] [--keep-workspaces] | disable PROJECT | status");
+    const connection=getConnection(await loadConnectionRegistry({paths}),access.connectionId);
+    const cpaths=resolveConnectionPaths({paths,connection});
+    for(const record of teams.managedWorkspaces(access.connectionId,ref))await revokeConnectionProjectAccess({paths:cpaths,projectRef:record.workspaceRef});
+    console.log("Automatic provisioning and integration disabled; managed workspace connection grants revoked. Files, journals and local trust records are retained. Stop Rootbound to terminate any ongoing commands.");
+  }else throw new Error("Usage: rootbound teams enable PROJECT [--allow-copy] [--keep-workspaces] | disable PROJECT | status | recover TASK_ID --retry|--rollback");
 }catch(e){console.error(e.message);process.exitCode=1;}
 finally{teams?.close();store?.close();}

@@ -1,7 +1,7 @@
 import path from "node:path";
 import { mkdir,lstat,realpath,rm,readFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
-import { DEFAULT_LIMITS,inside,provisionFileWorkspace,inspectChangePlan,applyChangePlan,rollbackChangePlan,verifyIntegrated,scanFiles,previewFileChange } from "./team-file-workspace.mjs";
+import { DEFAULT_LIMITS,inside,safeFilePath,provisionFileWorkspace,inspectChangePlan,applyChangePlan,rollbackChangePlan,verifyIntegrated,scanFiles,previewFileChange } from "./team-file-workspace.mjs";
 import { ensureExactProjectTrust,removeExactProjectTrust,resolveCodexConfigPath } from "./trust-config.mjs";
 import { registerProject,projectRefForRoot,resolveProjectRoot } from "./project-registry.mjs";
 import { loadConnectionRegistry,getConnection } from "./connection-registry.mjs";
@@ -23,10 +23,12 @@ function validatePolicy(p){
     !Number.isSafeInteger(p.maxTotalBytes)||p.maxTotalBytes<1||
     !Number.isSafeInteger(p.limits?.maxBytes)||p.limits.maxBytes<1||
     !Number.isSafeInteger(p.limits?.maxFiles)||p.limits.maxFiles<1||
-    !Number.isSafeInteger(p.limits?.maxFileBytes)||p.limits.maxFileBytes<1)throw new Error("Invalid local managed workspace policy");
+    !Number.isSafeInteger(p.limits?.maxFileBytes)||p.limits.maxFileBytes<1||
+    (p.limits.exclude!==undefined&&(!Array.isArray(p.limits.exclude)||p.limits.exclude.length>100)))throw new Error("Invalid local managed workspace policy");
+  for(const entry of p.limits.exclude??[])safeFilePath(entry);
   return p;
 }
-export async function enableManagedPolicy({teams,store,access,source,allowCopy=false,autoClean=true,maxBytes=DEFAULT_LIMITS.maxBytes,maxWorkspaces=8,maxTotalBytes=16*1024**3}){
+export async function enableManagedPolicy({teams,store,access,source,allowCopy=false,autoClean=true,maxBytes=DEFAULT_LIMITS.maxBytes,maxWorkspaces=8,maxTotalBytes=16*1024**3,exclude=[]}){
   if(!access?.enforced||!access.connectionId)throw new Error("Use a saved scoped Rootbound connection");
   const resolved=await resolveProjectRoot(source),root=resolved.root,ref=projectRefForRoot(root);
   const registered=store.getProject(ref);
@@ -37,7 +39,7 @@ export async function enableManagedPolicy({teams,store,access,source,allowCopy=f
     if(old.source!==root||old.parent!==parent||!sameDirectory(await exactDirectory(parent),old.parentIdentity))throw new Error("Existing managed workspace parent changed; inspect it locally");
   }else await mkdir(parent,{mode:0o700});
   const policy=validatePolicy({version:1,enabled:true,source:root,parent,parentIdentity:await exactDirectory(parent),sourceIdentity:await exactDirectory(root),
-    allowCopy:!!allowCopy,autoClean:!!autoClean,maxWorkspaces,maxTotalBytes,limits:{...DEFAULT_LIMITS,maxBytes}});
+    allowCopy:!!allowCopy,autoClean:!!autoClean,maxWorkspaces,maxTotalBytes,limits:{...DEFAULT_LIMITS,maxBytes,exclude:[...new Set(exclude.map(safeFilePath))]}});
   teams.setWorkspacePolicy(access.connectionId,ref,policy);
   return {projectRef:ref,...policy};
 }
@@ -89,6 +91,7 @@ export function createManagedWorkspaceService({teams,store,paths,projectAccessPr
   }
   return {
     async enabled(main){return !!await currentPolicy(main);},
+    async check(main,task){await recordFor(main,task);},
     async provision(main,task){
       return serialized(async()=>{
         const context=await currentPolicy(main);
@@ -220,4 +223,30 @@ export function createManagedWorkspaceService({teams,store,paths,projectAccessPr
       });
     },
   };
+}
+
+// Recovery is local-only, with the managed runtime stopped and its mutation
+// lock held by the CLI. Never accepts an arbitrary path or remote identity.
+export async function recoverManagedWorkspace({teams,store,access,taskId,paths,action}){
+  const record=teams.managedWorkspace(taskId),task=teams.localTask(taskId);
+  if(!record||!task||record.connection!==access.connectionId||!access.projectRefs.includes(record.projectRef))throw new Error("Managed task is not available on this connection");
+  const policy=validatePolicy(teams.workspacePolicy(access.connectionId,record.projectRef));
+  if(!sameDirectory(await exactDirectory(policy.source),policy.sourceIdentity)||!sameDirectory(await exactDirectory(policy.parent),policy.parentIdentity)||
+    record.source!==policy.source||record.root!==path.join(policy.parent,taskId))throw new Error("Managed paths changed");
+  if(action==="retry"){
+    if(task.state!=="pending"||record.status!=="provisioning")throw new Error("Only an unused provisioning reservation can be reset");
+    try{await lstat(record.root);throw new Error("Workspace exists; preserve and inspect it, no files will be removed");}catch(e){if(e.code!=="ENOENT")throw e;}
+    teams.forgetManagedReservation(taskId,record.workspaceRef);return {retry:true};
+  }
+  if(action==="rollback"){
+    if(task.state!=="submitted")throw new Error("This recovery command rolls back interrupted or applied submissions before acceptance. Accepted tasks require manual recovery from retained backups.");
+    if(!record.integration||!["applying","applied"].includes(record.integration.status))throw new Error("No recoverable integration");
+    const journal=record.integration.journal,expectedParent=path.join(paths.stateDir,"team-integrations");
+    if(path.dirname(journal)!==expectedParent||!/^[-a-f0-9]{36}$/.test(path.basename(journal)))throw new Error("Invalid recorded integration journal path");
+    await exactDirectory(expectedParent);
+    const result=await rollbackChangePlan({journal,source:policy.source,limits:policy.limits});
+    record.integration.status="rolled_back";teams.saveManagedWorkspace(record);
+    return result;
+  }
+  throw new Error("Unknown recovery action");
 }

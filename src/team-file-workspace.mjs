@@ -1,6 +1,6 @@
 import path from "node:path";
-import { constants, createReadStream } from "node:fs";
-import { mkdir, lstat, realpath, readdir, open, chmod, copyFile, rename, unlink, rmdir, rm, statfs, readFile, writeFile } from "node:fs/promises";
+import { constants } from "node:fs";
+import { mkdir, lstat, realpath, readdir, open, chmod, copyFile, rename, unlink, link, rm, statfs, readFile } from "node:fs/promises";
 import { createHash, randomUUID } from "node:crypto";
 import { cloneFilesStrict } from "./strict-file-clone.mjs";
 
@@ -61,6 +61,7 @@ async function fingerprint(file,maxFileBytes=DEFAULT_LIMITS.maxFileBytes){
 const equal=(a,b)=>a===null||b===null?a===b:a.sha===b.sha&&a.size===b.size&&a.mode===b.mode;
 function ordered(entries){return Object.fromEntries(Object.entries(entries).sort(([a],[b])=>a<b?-1:a>b?1:0));}
 export function manifestDigest(entries){return createHash("sha256").update(JSON.stringify(ordered(entries))).digest("hex");}
+function excludedByPolicy(relative,limits){return (limits.exclude??[]).some(prefix=>relative===prefix||relative.startsWith(prefix+"/"));}
 export async function scanFiles(root,limits=DEFAULT_LIMITS,{rejectLinks=false}={}){
   root=await exactRoot(root);
   const entries=Object.create(null),skipped=[],seen=new Set();
@@ -68,7 +69,7 @@ export async function scanFiles(root,limits=DEFAULT_LIMITS,{rejectLinks=false}={
   async function visit(directory,prefix=""){
     for(const dirent of await readdir(directory,{withFileTypes:true})){
       const relative=prefix+dirent.name;
-      if(skip(dirent.name)){if(skipped.length<100)skipped.push(relative);continue;}
+      if(skip(dirent.name)||excludedByPolicy(relative,limits)){if(skipped.length<100)skipped.push(relative);continue;}
       safeFilePath(relative);
       if(++count>limits.maxFiles)throw new Error("Managed workspace entry limit exceeded");
       const file=path.join(directory,dirent.name),st=await lstat(file);
@@ -137,7 +138,7 @@ export async function provisionFileWorkspace({source,destination,limits=DEFAULT_
 // outside the project preserves originals and permits explicit crash recovery.
 // The user must not modify the same paths from an external process mid-apply.
 async function currentAt(root,relative,limits){return fingerprint(await targetPath(root,relative),limits.maxFileBytes);}
-async function installFile(fromRoot,toRoot,relative,expected,limits){
+async function installFile(fromRoot,toRoot,relative,expected,limits,expectedDestination=null){
   const source=await targetPath(fromRoot,relative),dest=await targetPath(toRoot,relative,{parents:true});
   if(!equal(await fingerprint(source,limits.maxFileBytes),expected))throw new Error("Input differs from reviewed content");
   const temp=path.join(path.dirname(dest),".rootbound-stage-"+randomUUID());
@@ -149,7 +150,10 @@ async function installFile(fromRoot,toRoot,relative,expected,limits){
     const staged=await open(temp,"r+");try{await staged.sync();}finally{await staged.close();}
     await chmod(temp,expected.mode);
     if(!equal(await fingerprint(temp,limits.maxFileBytes),expected))throw new Error("Staged content differs from reviewed content");
-    await rename(temp,dest);
+    if(!equal(await fingerprint(dest,limits.maxFileBytes),expectedDestination))throw new Error("Destination changed during integration: "+relative);
+    // New files must never replace a newly created destination. Linking the
+    // private staged inode is atomic and does not share it with the worker.
+    if(expectedDestination===null)await link(temp,dest);else await rename(temp,dest);
   }finally{await unlink(temp).catch(e=>{if(e.code!=="ENOENT")throw e;});}
 }
 export async function inspectChangePlan({source,workspace,baseline,limits=DEFAULT_LIMITS}){
@@ -167,6 +171,7 @@ export async function inspectChangePlan({source,workspace,baseline,limits=DEFAUL
 export async function previewFileChange({source,workspace,baseline,relative,limits=DEFAULT_LIMITS}){
   await exactRoot(source);await exactRoot(workspace);
   const file=safeFilePath(relative);
+  if(excludedByPolicy(file,limits))throw new Error("File excluded by local policy");
   const before=Object.hasOwn(baseline.entries,file)?baseline.entries[file]:null;
   const after=await currentAt(workspace,file,limits);
   if(equal(before,after))throw new Error("File is unchanged");
@@ -205,7 +210,7 @@ export async function applyChangePlan({source,workspace,baseline,expectedDigest,
       if(!equal(await currentAt(source,change.file,limits),change.before))throw new Error("Original changed during integration: "+change.file);
       // Persist intent before mutation so interrupted writes can be recovered.
       record.status="applying";record.inFlight=change.file;await writeJsonAtomic(file,record);
-      if(change.after)await installFile(workspace,source,change.file,change.after,limits);
+      if(change.after)await installFile(workspace,source,change.file,change.after,limits,change.before);
       else await unlink(await targetPath(source,change.file));
       record.applied.push(change.file);record.inFlight=null;await writeJsonAtomic(file,record);
     }
@@ -233,7 +238,7 @@ export async function rollbackChangePlan({journal,source,limits=DEFAULT_LIMITS})
     const current=await currentAt(source,change.file,limits);
     if(equal(current,change.before))continue;
     if(!equal(current,change.after))throw new Error("Rollback conflict: "+change.file);
-    if(change.before)await installFile(path.join(journal,"backup"),source,change.file,change.before,limits);
+    if(change.before)await installFile(path.join(journal,"backup"),source,change.file,change.before,limits,change.after);
     else await unlink(await targetPath(source,change.file));
   }
   record.status="rolled_back";await writeJsonAtomic(file,record);

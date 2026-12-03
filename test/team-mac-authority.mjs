@@ -5,6 +5,7 @@ import { execFileSync } from "node:child_process";
 import { createSmartWorkspace,removeSmartWorkspace } from "../src/smart-workspace.mjs";
 import { resolveCompatibleCodexRuntime } from "../src/codex-compatibility.mjs";
 import { withRootboundPermissionOverrides } from "../src/rootbound-permission-profile.mjs";
+import { provisionFileWorkspace,inspectChangePlan,applyChangePlan } from "../src/team-file-workspace.mjs";
 import { resolveGitExecutable } from "../src/git-executable.mjs";
 
 if(process.platform!=="darwin"||process.arch!=="arm64"){
@@ -48,7 +49,25 @@ try {
   assert.equal(await readFile(path.join(source,"a.txt"),"utf8"),"worker");
   await executor.close();executor=null;
   await removeSmartWorkspace({source,destination:work});
-  console.log("team-mac-authority: ok (real model-free App Server, CoW and isolated Git)");
+  const plain=path.join(dir,"plain"),snapshot=path.join(dir,"snapshot");
+  await mkdir(plain);await writeFile(path.join(plain,"a.txt"),"plain base");
+  const created=await provisionFileWorkspace({source:plain,destination:snapshot});
+  assert.equal(created.mode,"cow");
+  await writeFile(path.join(home,"config.toml"),[plain,snapshot].map(root=>"[projects."+JSON.stringify(root)+"]\ntrust_level = \"trusted\"\n").join("\n"));
+  const fileRuntime=await resolveCompatibleCodexRuntime({cwd:snapshot,profileOverride:"rootbound",
+    configOverrides:withRootboundPermissionOverrides([],{profileOverride:"rootbound"}),maxTimeoutMs:120000});
+  executor=fileRuntime.executor;
+  assert.equal(fileRuntime.modelTurnStarted,false);
+  const runFile=command=>executor.exec({cwd:snapshot,access:"inherit",command,timeoutMs:15000});
+  const fileEdit=await runFile([process.execPath,"-e","require('node:fs').writeFileSync('a.txt','plain worker')"]);
+  assert.equal(fileEdit.exitCode,0,fileEdit.stderr);
+  const fileForbidden=await runFile([process.execPath,"-e","require('node:fs').writeFileSync(process.argv[1],'unexpected')",path.join(plain,"a.txt")]);
+  assert.notEqual(fileForbidden.exitCode,0,"file snapshot sandbox must not write the original");
+  assert.equal(await readFile(path.join(plain,"a.txt"),"utf8"),"plain base");
+  const plan=await inspectChangePlan({source:plain,workspace:snapshot,baseline:created.baseline});
+  await applyChangePlan({source:plain,workspace:snapshot,baseline:created.baseline,expectedDigest:plan.digest,journal:path.join(dir,"file-journal")});
+  assert.equal(await readFile(path.join(plain,"a.txt"),"utf8"),"plain worker");
+  console.log("team-mac-authority: ok (real model-free App Server, native CoW, isolated Git and Gitless file snapshot)");
 }finally{
   await executor?.close();
   if(originalHome===undefined)delete process.env.CODEX_HOME;else process.env.CODEX_HOME=originalHome;
