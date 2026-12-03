@@ -1,14 +1,17 @@
-import { createSmartWorkspace, planWorkspace, removeSmartWorkspace } from "../src/smart-workspace.mjs";
+import { createSmartWorkspace, planWorkspace, removeSmartWorkspace, inspectWorkspace, installWorkspaceDependencies } from "../src/smart-workspace.mjs";
 
 const [action,source,destination,branch,mode,...directories]=process.argv.slice(2);
 try {
-  if (!source) throw new Error("Usage: rootbound team-workspace plan SOURCE [MODE] [DIR ...] | create SOURCE DEST BRANCH MODE [DIR ...] | remove SOURCE DEST");
+  if (!source) throw new Error("Usage: rootbound team-workspace plan SOURCE [MODE] [DIR ...] | create SOURCE DEST BRANCH MODE [DIR ...] | remove SOURCE DEST | inspect DEST | deps DEST [clone|auto]");
   let result;
   if (action==="plan") result=await planWorkspace({source,mode:destination??"auto",sparse:[branch,mode,...directories].filter(Boolean)});
   else if(action==="create") {
     const maxBytes=process.env.ROOTBOUND_TEAM_WORKSPACE_MAX_BYTES===undefined?null:Number(process.env.ROOTBOUND_TEAM_WORKSPACE_MAX_BYTES);
-    result=await createSmartWorkspace({source,destination,branch,mode:mode??"auto",sparse:directories,maxBytes});
-  } else if(action==="remove" && destination && !branch) result=await removeSmartWorkspace({source,destination});
+    const teamMaxBytes=process.env.ROOTBOUND_TEAM_STORAGE_MAX_BYTES===undefined?null:Number(process.env.ROOTBOUND_TEAM_STORAGE_MAX_BYTES);
+    result=await createSmartWorkspace({source,destination,branch,mode:mode??"auto",sparse:directories,maxBytes,teamMaxBytes});
+  } else if(action==="inspect"&&!destination)result=await inspectWorkspace(source);
+  else if(action==="deps"&&!branch)result=await installWorkspaceDependencies(source,destination??"clone");
+  else if(action==="remove" && destination && !branch) result=await removeSmartWorkspace({source,destination});
   else throw new Error("Invalid team-workspace command");
   console.log(JSON.stringify(result,null,2));
 } catch(error) {

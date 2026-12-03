@@ -1,6 +1,6 @@
 import path from "node:path";
 import { constants } from "node:fs";
-import { copyFile, mkdir, lstat, chmod, readlink, symlink, realpath, statfs } from "node:fs/promises";
+import { copyFile, mkdir, lstat, chmod, readlink, symlink, realpath, statfs, readdir } from "node:fs/promises";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { resolveGitExecutable } from "./git-executable.mjs";
@@ -23,8 +23,8 @@ function safeRelative(value) {
   }
   return value;
 }
-async function tracked(cwd) {
-  const raw = await git(cwd,"ls-tree","-r","-l","-z","HEAD");
+async function tracked(cwd, revision="HEAD") {
+  const raw = await git(cwd,"ls-tree","-r","-l","-z",revision);
   return raw.toString("utf8").split("\0").filter(Boolean).map(entry => {
     const tab=entry.indexOf("\t");
     const [mode,type,sha,size]=entry.slice(0,tab).trim().split(/\s+/);
@@ -62,7 +62,8 @@ export async function planWorkspace({source,mode="auto",sparse=[]}) {
   const root=await realpath(await text(source,"rev-parse","--show-toplevel"));
   if (!["auto","readonly","sparse","cow","full"].includes(mode)) throw new Error("Unknown workspace mode");
   if (mode==="readonly") return {root,mode,trackedBytes:0,trackedFiles:0};
-  const entries=await tracked(root);
+  const base=await text(root,"rev-parse","HEAD");
+  const entries=await tracked(root,base);
   const selected=mode==="auto" ? (sparse.length?"sparse":"cow") : mode;
   if (selected==="sparse" && !sparse.length) throw new Error("Sparse mode requires directories");
   const dirs=sparse.map(safeRelative);
@@ -72,11 +73,11 @@ export async function planWorkspace({source,mode="auto",sparse=[]}) {
   // Cone mode includes root-level files and immediate files of parent directories.
   const included=selected==="sparse" ? entries.filter(e=>!e.relative.includes("/") || dirs.some(d=>e.relative.startsWith(d+"/") || d.startsWith(path.posix.dirname(e.relative)+"/"))) : entries;
   const bytes=included.reduce((sum,e)=>sum+e.size,0);
-  return {root,mode:selected,trackedBytes:bytes,trackedFiles:included.length};
+  return {root,base,mode:selected,trackedBytes:bytes,trackedFiles:included.length};
 }
 
 // Local operator API. Does not grant Rootbound/Codex trust or modify the source.
-export async function createSmartWorkspace({source,destination,branch,mode="auto",sparse=[],maxBytes=null}) {
+export async function createSmartWorkspace({source,destination,branch,mode="auto",sparse=[],maxBytes=null,teamMaxBytes=null}) {
   const plan=await planWorkspace({source,mode,sparse});
   if (plan.mode==="readonly") return {...plan,path:plan.root,created:false};
   if (typeof branch!=="string" || !/^rootbound-teams\/[a-zA-Z0-9][a-zA-Z0-9._/-]{0,100}$/.test(branch)) throw new Error("Use a rootbound-teams/ branch");
@@ -87,9 +88,27 @@ export async function createSmartWorkspace({source,destination,branch,mode="auto
   if (within(plan.root,dest) || within(dest,plan.root)) throw new Error("Use a sibling or external workspace, not a nested project");
   await missing(dest);
   if (maxBytes!==null && (!Number.isSafeInteger(maxBytes) || maxBytes<0 || plan.trackedBytes>maxBytes)) throw new Error("Tracked logical storage budget exceeded");
+  if(teamMaxBytes!==null) {
+    if(!Number.isSafeInteger(teamMaxBytes)||teamMaxBytes<0)throw new Error("Invalid team storage budget");
+    const parts=branch.split("/");
+    if(parts.length<3)throw new Error("Team budget requires rootbound-teams/TEAM/WORKSPACE branch names");
+    const prefix="refs/heads/"+parts.slice(0,2).join("/")+"/";
+    const records=(await git(plan.root,"worktree","list","--porcelain","-z")).toString("utf8").split("\0");
+    let current=null,total=0;
+    for(const record of records){
+      if(record.startsWith("worktree "))current=record.slice(9);
+      if(record.startsWith("branch "+prefix)&&current){
+        const info=await inspectWorkspace(current);
+        if(info.truncated)throw new Error("Cannot verify team logical storage budget: inspection limit reached");
+        total+=info.logicalBytes;
+      }
+    }
+    if(total+plan.trackedBytes>teamMaxBytes)throw new Error("Team logical storage budget exceeded");
+  }
   const free=await statfs(parent,{bigint:true});
   if (plan.mode!=="cow" && BigInt(plan.trackedBytes)>free.bavail*free.bsize) throw new Error("Insufficient free space");
-  const base=await text(plan.root,"rev-parse","HEAD");
+  const base=plan.base;
+  if(await text(plan.root,"rev-parse","HEAD")!==base)throw new Error("Source HEAD changed during planning");
   if (plan.mode==="cow") {
     // Untracked files are deliberately excluded; reject tracked modifications.
     if ((await git(plan.root,"status","--porcelain=v1","-z","--untracked-files=no")).length) throw new Error("Commit tracked changes before cloning");
@@ -97,7 +116,8 @@ export async function createSmartWorkspace({source,destination,branch,mode="auto
   await git(plan.root,"-c","core.hooksPath="+(process.platform==="win32"?"NUL":"/dev/null"),"worktree","add","--no-checkout","-b",branch,"--",dest,base);
   try {
     if (plan.mode==="cow") {
-      await cloneTracked(plan.root,dest,await tracked(plan.root));
+      await cloneTracked(plan.root,dest,await tracked(plan.root,base));
+      if(await text(plan.root,"rev-parse","HEAD")!==base)throw new Error("Source HEAD changed during cloning");
     } else if (plan.mode==="sparse") {
       await git(dest,"sparse-checkout","set","--cone","--",...sparse);
       await git(dest,"read-tree","-mu","HEAD");
@@ -133,4 +153,40 @@ export async function removeSmartWorkspace({source,destination}) {
   await git(root,"merge-base","--is-ancestor",await text(dest,"rev-parse","HEAD"),"HEAD");
   await git(root,"worktree","remove","--",dest);
   return {removed:true,branchRetained:branch};
+}
+
+export async function inspectWorkspace(workspace,{maxEntries=200000}={}) {
+  if(!Number.isSafeInteger(maxEntries)||maxEntries<1||maxEntries>1000000)throw new Error("Invalid inspection limit");
+  const root=await realpath(workspace);
+  let entries=0,logicalBytes=0,allocatedBytes=0,allocationKnown=true,truncated=false;
+  const stack=[root];
+  while(stack.length&&!truncated){
+    const directory=stack.pop();
+    for(const entry of await readdir(directory,{withFileTypes:true})){
+      if(entry.name===".git")continue;
+      if(++entries>maxEntries){truncated=true;break;}
+      const item=path.join(directory,entry.name);
+      const info=await lstat(item);
+      if(info.isDirectory()&&!info.isSymbolicLink()){stack.push(item);continue;}
+      if(!info.isFile()&&!info.isSymbolicLink())continue;
+      logicalBytes+=info.size;
+      if(Number.isFinite(info.blocks))allocatedBytes+=info.blocks*512;
+      else allocationKnown=false;
+    }
+  }
+  const fs=await statfs(root,{bigint:true});
+  return {root,entries:Math.min(entries,maxEntries),logicalBytes,allocatedBytes:allocationKnown?allocatedBytes:null,uniquePhysicalBytes:null,freeVolumeBytes:(fs.bavail*fs.bsize).toString(),truncated};
+}
+export function dependencyInstallArgs(method="clone") {
+  if(!["clone","auto"].includes(method))throw new Error("Dependency method must be clone or explicitly selected auto");
+  return ["install","--frozen-lockfile","--ignore-scripts","--package-import-method="+method];
+}
+export async function installWorkspaceDependencies(workspace,method="clone") {
+  const root=await realpath(workspace);
+  const branch=await text(root,"symbolic-ref","--short","HEAD");
+  if(!branch.startsWith("rootbound-teams/"))throw new Error("Dependency setup requires a Teams branch");
+  if(!(await lstat(path.join(root,"pnpm-lock.yaml"))).isFile())throw new Error("Workspace does not contain a pnpm lockfile");
+  if(process.platform==="win32")throw new Error("Use pnpm manually on Windows");
+  const {stdout,stderr}=await exec("pnpm",dependencyInstallArgs(method),{cwd:root,timeout:600000,maxBuffer:4*1024*1024});
+  return {method,stdout,stderr,storage:await inspectWorkspace(root)};
 }

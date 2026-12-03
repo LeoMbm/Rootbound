@@ -3,7 +3,7 @@ import { mkdtemp, mkdir, writeFile, readFile, rm, access } from "node:fs/promise
 import path from "node:path";
 import os from "node:os";
 import { execFileSync } from "node:child_process";
-import { createSmartWorkspace, removeSmartWorkspace } from "../src/smart-workspace.mjs";
+import { createSmartWorkspace, removeSmartWorkspace, inspectWorkspace, dependencyInstallArgs } from "../src/smart-workspace.mjs";
 const dir=await mkdtemp(path.join(os.tmpdir(),"rootbound-workspace-"));
 const source=path.join(dir,"source");
 const git=(cwd,...args)=>execFileSync("git",["-C",cwd,...args],{stdio:["ignore","pipe","pipe"]}).toString().trim();
@@ -19,6 +19,9 @@ try {
   const sparse=path.join(dir,"sparse");
   await createSmartWorkspace({source,destination:sparse,branch:"rootbound-teams/sparse",mode:"sparse",sparse:["src"]});
   assert.equal(await readFile(path.join(sparse,"src","a.txt"),"utf8"),"original");
+  assert.equal((await inspectWorkspace(sparse)).logicalBytes, "original".length+"readme".length);
+  assert.ok(dependencyInstallArgs().includes("--package-import-method=clone"));
+  assert.ok(dependencyInstallArgs().includes("--ignore-scripts"));
   await assert.rejects(access(path.join(sparse,"assets","large.txt")));
   await assert.rejects(access(path.join(sparse,"untracked-secret")));
   await writeFile(path.join(sparse,"src","a.txt"),"changed");
@@ -27,6 +30,7 @@ try {
   git(sparse,"restore","src/a.txt");
   await removeSmartWorkspace({source,destination:sparse});
   const full=path.join(dir,"full");
+  await assert.rejects(createSmartWorkspace({source,destination:full,branch:"rootbound-teams/team/full",mode:"full",teamMaxBytes:1}),/Team logical storage budget/);
   await assert.rejects(createSmartWorkspace({source,destination:full,branch:"rootbound-teams/full",mode:"full",maxBytes:1}),/budget/);
   await createSmartWorkspace({source,destination:full,branch:"rootbound-teams/full",mode:"full"});
   assert.equal(await readFile(path.join(full,"assets","large.txt"),"utf8"),"large");
