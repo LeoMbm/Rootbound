@@ -63,6 +63,10 @@ try{
     const preview=await ok("lead","team.inspect",{teamId,taskId,gitEvidence:true});
     assert.equal(preview.files.totalChanges,1);
     assert.deepEqual(preview.files.conflicts,[]);
+    const content=await ok("lead","team.inspect",{teamId,taskId,file:filename});
+    assert.equal(content.preview.original.text,i===0?"old":"old b");
+    assert.equal(content.preview.proposed.text,"new "+filename);
+    await bad("lead","team.inspect",{teamId,taskId,file:"../outside"});
     await bad(session,"team.integrate",{teamId,taskId,action:"apply",digest:submitted.submission_digest,confirmed:true});
     await bad("lead","team.review",{teamId,taskId,accept:true,note:"not integrated"});
     await ok("lead","team.integrate",{teamId,taskId,action:"apply",digest:submitted.submission_digest,confirmed:true});

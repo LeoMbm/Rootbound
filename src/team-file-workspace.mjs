@@ -143,9 +143,12 @@ async function installFile(fromRoot,toRoot,relative,expected,limits){
   const temp=path.join(path.dirname(dest),".rootbound-stage-"+randomUUID());
   try{
     await copyFile(source,temp,constants.COPYFILE_EXCL);
+    // Windows FlushFileBuffers requires a writable handle, even for an
+    // otherwise read-only source. Flush before restoring the final mode.
+    await chmod(temp,0o600);
+    const staged=await open(temp,"r+");try{await staged.sync();}finally{await staged.close();}
     await chmod(temp,expected.mode);
     if(!equal(await fingerprint(temp,limits.maxFileBytes),expected))throw new Error("Staged content differs from reviewed content");
-    const staged=await open(temp,"r");try{await staged.sync();}finally{await staged.close();}
     await rename(temp,dest);
   }finally{await unlink(temp).catch(e=>{if(e.code!=="ENOENT")throw e;});}
 }
@@ -160,6 +163,30 @@ export async function inspectChangePlan({source,workspace,baseline,limits=DEFAUL
     catch{conflicts.push(change.file);}
   }
   return {digest:current.digest,changes,conflicts,skipped:current.skipped};
+}
+export async function previewFileChange({source,workspace,baseline,relative,limits=DEFAULT_LIMITS}){
+  await exactRoot(source);await exactRoot(workspace);
+  const file=safeFilePath(relative);
+  const before=Object.hasOwn(baseline.entries,file)?baseline.entries[file]:null;
+  const after=await currentAt(workspace,file,limits);
+  if(equal(before,after))throw new Error("File is unchanged");
+  async function excerpt(root,expected){
+    if(!expected)return {text:null};
+    const target=await targetPath(root,file);
+    if(!equal(await fingerprint(target,limits.maxFileBytes),expected))return {text:null,unavailable:"File differs from expected version"};
+    const handle=await open(target,constants.O_RDONLY|(constants.O_NOFOLLOW??0));
+    try{
+      const buffer=Buffer.alloc(Math.min(expected.size,16000));
+      const {bytesRead}=await handle.read(buffer,0,buffer.length,0);
+      const slice=buffer.subarray(0,bytesRead);
+      if(slice.includes(0))return {text:null,binary:true,size:expected.size};
+      const text=new TextDecoder("utf-8",{fatal:true}).decode(slice);
+      if(!equal(await fingerprint(target,limits.maxFileBytes),expected))throw new Error("File changed while previewing");
+      return {text,truncated:expected.size>bytesRead};
+    }catch(error){if(error instanceof TypeError)return {text:null,binary:true,size:expected.size};throw error;}
+    finally{await handle.close();}
+  }
+  return {file,before,after,original:await excerpt(source,before),proposed:await excerpt(workspace,after)};
 }
 export async function applyChangePlan({source,workspace,baseline,expectedDigest,journal,limits=DEFAULT_LIMITS}){
   const plan=await inspectChangePlan({source,workspace,baseline,limits});

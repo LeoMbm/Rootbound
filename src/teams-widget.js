@@ -8,7 +8,7 @@
   const panel=(title,...n)=>box("panel",el("h2",title),...n);
   const muted=text=>el("p",text,"muted"),empty=text=>el("p",text,"empty");
   const time=t=>t?new Date(t).toLocaleTimeString([],{hour:"2-digit",minute:"2-digit",second:"2-digit"}):"—";
-  let data=null,events=[],cursor=0,selected=null,detail=null,gitInfo=null,scanInfo=null,tab="overview",form=null,activityFilter="all",newEvents=0;
+  let data=null,events=[],cursor=0,selected=null,detail=null,gitInfo=null,filePreview=null,scanInfo=null,tab="overview",form=null,activityFilter="all",newEvents=0;
   let ready=false,legacy=false,closed=false,paused=false,busy=false,writing=false,refreshQueued=false,intersecting=true,timer=null,failures=0,errorText="",mode="inline",modes=[],sequence=0;
   const pending=new Map(),active=new Set(["starting","running","stopping"]);
   const views=[["overview","Overview"],["tasks","Tasks"],["activity","Activity"],["review","Review"],["dependencies","Dependencies"],["resources","Resources"]];
@@ -53,7 +53,7 @@
   function ingest(payload,reset=false){
     if(!payload?.team){data=payload;events=[];cursor=0;selected=null;detail=null;render(true);return;}
     const changed=data?.team?.id!==payload.team.id;
-    if(changed||reset){events=[];cursor=0;selected=null;detail=null;gitInfo=null;scanInfo=null;form=null;newEvents=0;}
+    if(changed||reset){events=[];cursor=0;selected=null;detail=null;gitInfo=null;filePreview=null;scanInfo=null;form=null;newEvents=0;}
     data={...payload,tasks:payload.tasks||[],members:payload.members||[]};
     const known=new Set(events.map(e=>e.seq));
     for(const e of payload.events||[])if(!known.has(e.seq)){events.push(e);known.add(e.seq);if(!changed&&!reset&&tab!=="activity"&&["joined","blocked","submitted","transferred","changes_requested"].includes(e.kind))newEvents++;}
@@ -86,7 +86,7 @@
     for(const [count,cls] of [[p.verified,"verified"],[p.reported,"reported"]]){const n=el("span",null,cls);n.style.width=count/p.total*100+"%";bar.append(n);}
     return box("",bar,muted(p.verified+"/"+p.total+" verified · "+p.reported+" awaiting verification"));
   }
-  function choose(id){selected=id;detail=null;gitInfo=null;form=null;if(tab!=="review")tab="tasks";render(true);refresh(true);}
+  function choose(id){selected=id;detail=null;gitInfo=null;filePreview=null;form=null;if(tab!=="review")tab="tasks";render(true);refresh(true);}
   function taskRow(t){
     const n=item(row(group(btn(t.title,()=>choose(t.id),"link"),muted((t.owner||t.assignee||"Unassigned")+" · "+(t.mode==="readonly"?"Read-only":"Write workspace"))),status(t)),progress(t));
     if(t.blocker)n.append(el("p",t.blocker,"amber"));
@@ -190,7 +190,18 @@
       try{const id=t.id,result=await call("team.inspect",{teamId:data.team.id,taskId:id,gitEvidence:true});if(selected===id){gitInfo=result;render(true);}}catch(e){notice(e.message);}
     })));
     if(gitInfo?.id===t.id&&gitInfo.files){const plan=gitInfo.files;const review=item(el("h3","File integration preview"),muted(plan.totalChanges+" changed files · "+plan.conflicts.length+" conflicts"));
-      for(const change of plan.changes)review.append(row(group(el("p",change.file,"mono")),el("span",change.kind,"status "+(change.kind==="deleted"?"amber":"blue"))));
+      for(const change of plan.changes)review.append(row(group(btn(change.file,async()=>{
+        try{const id=t.id,result=await call("team.inspect",{teamId:data.team.id,taskId:id,file:change.file});if(selected===id){filePreview=result.preview;render(true);}}catch(e){notice(e.message);}
+      },"link mono")),el("span",change.kind,"status "+(change.kind==="deleted"?"amber":"blue"))));
+      if(filePreview&&plan.changes.some(c=>c.file===filePreview.file)){
+        const view=panel(filePreview.file);
+        for(const [label,part] of [["Original",filePreview.original],["Proposed",filePreview.proposed]]){
+          view.append(el("h3",label),el("pre",part.text??part.unavailable??(part.binary?"Binary file · "+part.size+" bytes":"Not present"),"scrolltext"));
+          if(part.truncated)view.append(muted("Text preview truncated at 16 KB"));
+        }
+        view.append(btn("Close file preview",()=>{filePreview=null;render(true);}));
+        review.append(view);
+      }
       if(plan.conflicts.length)review.append(el("p","Original changed: "+plan.conflicts.join(", "),"amber"));
       if(plan.truncated)review.append(muted("Preview truncated; inspect remaining files in ChatGPT before integrating."));
       if(plan.baselineSkipped?.length)review.append(muted("Excluded paths at provisioning: "+plan.baselineSkipped.slice(0,12).join(", ")));

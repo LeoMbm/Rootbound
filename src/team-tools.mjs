@@ -317,12 +317,19 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
       });
     },false,interactiveMeta);
     tool("team.dashboard","Refresh the Teams widget from coordination state only. Does not launch model or authority processes.",obj({...teamField,after:z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),taskId:ref.optional()}),async(who,{teamId,after,taskId})=>dashboard(who,teamId,{after:after??null,taskId:taskId??null}),true,appMeta);
-    tool("team.inspect","Read task brief, criteria, evidence, blockers and submission. Optionally inspect actual Git changes in the authorized worker workspace. No merge or write.",obj({...teamField,taskId:ref,gitEvidence:z.boolean().default(false)}),async(who,{teamId,taskId,gitEvidence})=>{
+    tool("team.inspect","Read task brief, criteria, evidence, blockers and submission. Optionally inspect actual Git changes in the authorized worker workspace. No merge or write.",obj({...teamField,taskId:ref,gitEvidence:z.boolean().default(false),file:z.string().min(1).max(4096).optional()}),async(who,{teamId,taskId,gitEvidence,file})=>{
       const main=await authorizedTeam(who,teamId);
       const item=teams.detail(who,teamId,taskId);
       if(item.workspace&&!(await access()).projectRefs.includes(item.workspace))throw new Error("Task workspace is no longer authorized");
+      if(file&&item.workspace_kind!=="files")throw new Error("File preview requires a managed snapshot");
+      if(item.workspace_kind==="files"&&file){
+        if(!managedWorkspaces)throw new Error("Managed workspace service unavailable");
+        await project(item.workspace);
+        return {id:item.id,preview:await managedWorkspaces.preview(main,item,file)};
+      }
       if(item.workspace_kind==="files"&&gitEvidence){
         if(!managedWorkspaces)throw new Error("Managed workspace service unavailable");
+        await project(item.workspace);
         const plan=await managedWorkspaces.plan(main,item);
         return {...item,files:{...plan,changes:plan.changes.slice(0,200),totalChanges:plan.changes.length,truncated:plan.changes.length>200}};
       }

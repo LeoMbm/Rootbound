@@ -1,7 +1,7 @@
 import path from "node:path";
 import { mkdir,lstat,realpath,rm,readFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
-import { DEFAULT_LIMITS,inside,provisionFileWorkspace,inspectChangePlan,applyChangePlan,rollbackChangePlan,verifyIntegrated,scanFiles } from "./team-file-workspace.mjs";
+import { DEFAULT_LIMITS,inside,provisionFileWorkspace,inspectChangePlan,applyChangePlan,rollbackChangePlan,verifyIntegrated,scanFiles,previewFileChange } from "./team-file-workspace.mjs";
 import { ensureExactProjectTrust,removeExactProjectTrust,resolveCodexConfigPath } from "./trust-config.mjs";
 import { registerProject,projectRefForRoot,resolveProjectRoot } from "./project-registry.mjs";
 import { loadConnectionRegistry,getConnection } from "./connection-registry.mjs";
@@ -137,8 +137,12 @@ export function createManagedWorkspaceService({teams,store,paths,projectAccessPr
     async plan(main,task){
       const {record,policy}=await recordFor(main,task);
       const plan=await inspectChangePlan({source:record.source,workspace:record.root,baseline:record.baseline,limits:policy.limits});
-      return {...plan,mode:record.mode,baselineSkipped:record.baseline.skipped,integrated:record.integration?.digest===plan.digest,
+      return {...plan,mode:record.mode,baselineSkipped:record.baseline.skipped,integrated:record.integration?.status==="applied"&&record.integration.digest===plan.digest,
         journalStatus:record.integration?.status??null};
+    },
+    async preview(main,task,relative){
+      const {record,policy}=await recordFor(main,task);
+      return previewFileChange({source:record.source,workspace:record.root,baseline:record.baseline,relative,limits:policy.limits});
     },
     async submit(main,task){
       const plan=await this.plan(main,task);
