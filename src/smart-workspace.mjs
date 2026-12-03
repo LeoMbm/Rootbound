@@ -61,9 +61,9 @@ async function cloneTracked(source,dest,entries) {
 }
 
 export async function planWorkspace({source,mode="auto",sparse=[]}) {
-  const root=await realpath(await text(source,"rev-parse","--show-toplevel"));
   if (!["auto","readonly","sparse","cow","full"].includes(mode)) throw new Error("Unknown workspace mode");
-  if (mode==="readonly") return {root,mode,trackedBytes:0,trackedFiles:0};
+  if (mode==="readonly"){const root=await realpath(source);if(!(await lstat(root)).isDirectory())throw new Error("Project is not a directory");return {root,mode,trackedBytes:0,trackedFiles:0};}
+  const root=await realpath(await text(source,"rev-parse","--show-toplevel"));
   const base=await text(root,"rev-parse","HEAD");
   const entries=await tracked(root,base);
   const selected=mode==="auto" ? (sparse.length?"sparse":"cow") : mode;

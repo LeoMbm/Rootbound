@@ -11,7 +11,7 @@ import {addConnection} from "../src/connection-registry.mjs";
 import {resolveConnectionPaths} from "../src/connection-paths.mjs";
 import {grantConnectionProjectAccess} from "../src/connection-project-access.mjs";
 import {createRuntimeProjectAccessProvider} from "../src/workspace-tools.mjs";
-import {enableManagedPolicy,createManagedWorkspaceService} from "../src/team-managed-workspaces.mjs";
+import {enableManagedPolicy,createManagedWorkspaceService,recoverManagedWorkspace} from "../src/team-managed-workspaces.mjs";
 import {createTeamsRuntime} from "../src/team-tools.mjs";
 import {hasExactTrustedProject} from "../src/trust-config.mjs";
 const require=createRequire(import.meta.url);
@@ -88,5 +88,9 @@ try{
   assert.equal(await readFile(path.join(source,"b.md"),"utf8"),"new b.md");
   assert.ok(teams.hasWorkspacePolicies());
   assert.equal(teams.managedWorkspace(tasks[0].id).status,"cleaned");
+  await recoverManagedWorkspace({teams,store,access:await access(),taskId:tasks[0].id,paths,action:"rollback-accepted"});
+  assert.equal(await readFile(path.join(source,"a.md"),"utf8"),"old");
+  assert.equal(teams.localTask(tasks[0].id).state,"invalidated");
+  assert.equal(await readFile(path.join(source,"b.md"),"utf8"),"new b.md");
   console.log("team-managed-workspaces: ok");
 }finally{await client?.close();await server?.close();teams.close();store.close();await rm(temp,{recursive:true,force:true,maxRetries:5,retryDelay:100});}

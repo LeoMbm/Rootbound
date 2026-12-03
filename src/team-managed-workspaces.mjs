@@ -238,12 +238,19 @@ export async function recoverManagedWorkspace({teams,store,access,taskId,paths,a
     try{await lstat(record.root);throw new Error("Workspace exists; preserve and inspect it, no files will be removed");}catch(e){if(e.code!=="ENOENT")throw e;}
     teams.forgetManagedReservation(taskId,record.workspaceRef);return {retry:true};
   }
-  if(action==="rollback"){
-    if(task.state!=="submitted")throw new Error("This recovery command rolls back interrupted or applied submissions before acceptance. Accepted tasks require manual recovery from retained backups.");
+  if(action==="rollback"||action==="rollback-accepted"){
+    const accepted=["accepted","invalidated"].includes(task.state);
+    if(task.state!=="submitted"&&!(accepted&&action==="rollback-accepted"))throw new Error("Accepted work requires the explicit --rollback-accepted flag");
     if(!record.integration||!["applying","applied"].includes(record.integration.status))throw new Error("No recoverable integration");
     const journal=record.integration.journal,expectedParent=path.join(paths.stateDir,"team-integrations");
     if(path.dirname(journal)!==expectedParent||!/^[-a-f0-9]{36}$/.test(path.basename(journal)))throw new Error("Invalid recorded integration journal path");
     await exactDirectory(expectedParent);
+    if(task.state==="accepted"){
+      if(!await verifyIntegrated({source:policy.source,changes:record.integration.changes,limits:policy.limits}))throw new Error("Integrated files have changed; automatic rollback refused");
+      // Invalidate before restoring bytes so a crash cannot leave dependencies
+      // satisfied after the original content has been restored.
+      teams.invalidateAcceptedForRollback(taskId);
+    }
     const result=await rollbackChangePlan({journal,source:policy.source,limits:policy.limits});
     record.integration.status="rolled_back";teams.saveManagedWorkspace(record);
     return result;

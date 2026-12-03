@@ -36,7 +36,7 @@ try{
   }else if(action==="recover"){
     const status=await runtimeStatus(paths);
     if(status.running||[status.state?.mcpPid,status.state?.tunnelPid].some(isProcessAlive))throw new Error("Stop Rootbound before local recovery");
-    if(!/^[-a-f0-9]{36}$/.test(input)||flags.length!==1||!["--retry","--rollback"].includes(flags[0]))throw new Error("Usage: rootbound teams recover TASK_ID --retry|--rollback");
+    if(!/^[-a-f0-9]{36}$/.test(input)||flags.length!==1||!["--retry","--rollback","--rollback-accepted"].includes(flags[0]))throw new Error("Usage: rootbound teams recover TASK_ID --retry|--rollback|--rollback-accepted");
     console.log(JSON.stringify(await recoverManagedWorkspace({teams,store,access,taskId:input,paths,action:flags[0].slice(2)}),null,2));
   }else if(action==="disable"){
     const {root}=await resolveProjectRoot(input),ref=projectRefForRoot(root);
@@ -47,6 +47,6 @@ try{
     const cpaths=resolveConnectionPaths({paths,connection});
     for(const record of teams.managedWorkspaces(access.connectionId,ref))await revokeConnectionProjectAccess({paths:cpaths,projectRef:record.workspaceRef});
     console.log("Automatic provisioning and integration disabled; managed workspace connection grants revoked. Files, journals and local trust records are retained. Stop Rootbound to terminate any ongoing commands.");
-  }else throw new Error("Usage: rootbound teams enable PROJECT [--allow-copy] [--keep-workspaces] | disable PROJECT | status | recover TASK_ID --retry|--rollback");
+  }else throw new Error("Usage: rootbound teams enable PROJECT [--allow-copy] [--keep-workspaces] | disable PROJECT | status | recover TASK_ID --retry|--rollback|--rollback-accepted");
 }catch(e){console.error(e.message);process.exitCode=1;}
 finally{teams?.close();store?.close();}

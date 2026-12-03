@@ -74,6 +74,7 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
     const columns=all("PRAGMA table_info(tasks)");
     if(!columns.some(c=>c.name==="workspace_kind"))db.exec("ALTER TABLE tasks ADD COLUMN workspace_kind TEXT");
     if(!columns.some(c=>c.name==="submission_digest"))db.exec("ALTER TABLE tasks ADD COLUMN submission_digest TEXT");
+    if(!columns.some(c=>c.name==="invalidated_at"))db.exec("ALTER TABLE tasks ADD COLUMN invalidated_at INTEGER");
   });
   function team(identity, ref) {
     return query("SELECT * FROM teams WHERE id=? AND scope=?", ref, identity.scope) ?? fail("Team not found on this connection");
@@ -91,11 +92,12 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
   function event(identity, ref, kind, body) {
     run("INSERT INTO team_events(team,actor,kind,body,created) VALUES(?,?,?,?,?)", ref, identity.session, kind, JSON.stringify(body), now());
   }
+  function dependencyAccepted(ref,taskId){const item=task(ref,taskId);return item.state==="accepted"&&!item.invalidated_at;}
   function publicTask(t) {
     const { owner, assignee, ...rest } = t;
     const person = owner ? query("SELECT name FROM members WHERE team=? AND session=?", t.team, owner) : null;
     const assigned = assignee ? query("SELECT name FROM members WHERE team=? AND session=?", t.team, assignee) : null;
-    return { ...rest, owner: person?.name ?? null, assignee: assigned?.name ?? null, deps: JSON.parse(t.deps) };
+    return { ...rest, state:t.invalidated_at?"invalidated":t.state, owner: person?.name ?? null, assignee: assigned?.name ?? null, deps: JSON.parse(t.deps) };
   }
   function snapshot(identity, ref, touch = true) {
     const t = member(identity, ref, false, touch);
@@ -156,12 +158,24 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
       if(record?.workspaceRef===workspaceRef&&record.status==="provisioning")run("DELETE FROM team_managed_workspaces WHERE task=?",taskId);
     },
     localTask(taskId) {const row=query("SELECT * FROM tasks WHERE id=?",taskId);return row?publicTask(row):null;},
+    invalidateAcceptedForRollback(taskId) {
+      return tx(()=>{
+        const item=query("SELECT * FROM tasks WHERE id=?",taskId);
+        if(!item||item.state!=="accepted")fail("Only accepted tasks can be invalidated");
+        if(item.invalidated_at)return;
+        const downstream=all("SELECT id,state,deps FROM tasks WHERE team=? AND id<>?",item.team,taskId).filter(t=>JSON.parse(t.deps).includes(taskId)&&t.state!=="pending");
+        if(downstream.length)fail("Dependent work has already started; resolve it before rolling back accepted work");
+        const t=query("SELECT * FROM teams WHERE id=?",item.team);
+        run("UPDATE tasks SET invalidated_at=?,review=? WHERE id=?",now(),"Invalidated by explicit local rollback; create a replacement task and resolve its dependents.",taskId);
+        event({session:t.leader},item.team,"acceptance_invalidated",{taskId});
+      });
+    },
     assertLeader(identity,ref) {member(identity,ref,true,false);},
     taskForClaim(identity,ref,taskId) {
       const t=member(identity,ref,false,false),item=task(ref,taskId);
       if(t.leader===identity.session)fail("Leader cannot claim tasks");
       if(item.state!=="pending"||(item.assignee&&item.assignee!==identity.session))fail("Task is not available to this worker");
-      if(JSON.parse(item.deps).some(dep=>task(ref,dep).state!=="accepted"))fail("Task dependencies are not accepted");
+      if(JSON.parse(item.deps).some(dep=>!dependencyAccepted(ref,dep)))fail("Task dependencies are not accepted");
       if(this.active(identity))fail("Finish the current task before claiming another");
       return publicTask(item);
     },
@@ -252,7 +266,7 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
     available(identity,ref) {
       member(identity,ref);
       return all("SELECT * FROM tasks WHERE team=? AND state='pending' AND (assignee IS NULL OR assignee=?) ORDER BY created,id",ref,identity.session)
-        .filter(item=>JSON.parse(item.deps).every(dep=>task(ref,dep).state==="accepted")).map(publicTask);
+        .filter(item=>JSON.parse(item.deps).every(dep=>dependencyAccepted(ref,dep))).map(publicTask);
     },
     touch(identity,ref) { member(identity,ref); },
     inspectTask(identity, ref, taskId) { member(identity,ref); return publicTask(task(ref,taskId)); },
@@ -344,7 +358,7 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
         if (t.leader === identity.session) fail("The leader coordinates and reviews; use a worker conversation to claim tasks");
         if (item.state === "claimed" && item.owner === identity.session && item.workspace === workspace) return publicTask(item);
         if (item.state !== "pending" || (item.assignee && item.assignee!==identity.session)) fail("Task is not available to this worker");
-        if (JSON.parse(item.deps).some(dep => task(ref,dep).state !== "accepted")) fail("Task dependencies are not accepted");
+        if (JSON.parse(item.deps).some(dep => !dependencyAccepted(ref,dep))) fail("Task dependencies are not accepted");
         if (this.active(identity)) fail("Finish the current task before claiming another");
         if (item.mode === "readonly" ? workspace !== t.project_ref : workspace === t.project_ref) fail("Task requires its designated workspace mode");
         if (query("SELECT 1 FROM team_cleanup_locks WHERE workspace=?",workspace)) fail("Workspace already reserved for cleanup");
