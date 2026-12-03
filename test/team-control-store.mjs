@@ -6,7 +6,11 @@ const who=session=>({scope:"scope",session});
 const leader=who("leader"),a=who("a"),b=who("b");
 try{
   const team=s.create(leader,{name:"Test",projectRef:"main",memberName:"Lead"}).team.id;
-  for(let i=0;i<16;i++)s.join(who("worker"+i),team,"Worker "+i);
+  assert.equal(s.dashboard(leader,team).members.length,1);
+  for(let i=0;i<16;i++){
+    s.join(who("worker"+i),team,"Worker "+i);
+    if([4,8,16].includes(i+2))assert.equal(s.dashboard(leader,team).members.length,i+2);
+  }
   s.join(a,team,"A");s.join(b,team,"B");
   const task=s.addTask(leader,team,{title:"Research",brief:"Inspect",mode:"readonly",criteria:["Find evidence","Write findings"]});
   s.claim(a,team,task.id,"main");

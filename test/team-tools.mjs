@@ -12,8 +12,8 @@ const {McpServer}=require("@modelcontextprotocol/server");
 const {Client,InMemoryTransport}=require("@modelcontextprotocol/client");
 const temp=await mkdtemp(path.join(os.tmpdir(),"rootbound-teams-tools-"));
 const dir=await realpath(temp);
-const source=path.join(dir,"source"),work=path.join(dir,"work");
-const mainRef="project_"+"a".repeat(20),workRef="project_"+"b".repeat(20);
+const source=path.join(dir,"source"),work=path.join(dir,"work"),work2=path.join(dir,"work2");
+const mainRef="project_"+"a".repeat(20),workRef="project_"+"b".repeat(20),workRef2="project_"+"c".repeat(20);
 const git=(cwd,...args)=>execFileSync("git",["-C",cwd,...args],{stdio:["ignore","pipe","pipe"]}).toString().trim();
 const teams=openTeamStore(path.join(dir,"teams.sqlite"));
 const clients=[];
@@ -21,8 +21,9 @@ try{
   await mkdir(source);git(source,"init");git(source,"config","user.email","test@example.invalid");git(source,"config","user.name","Test");
   await writeFile(path.join(source,"a.txt"),"base");git(source,"add",".");git(source,"commit","-m","base");
   await createSmartWorkspace({source,destination:work,branch:"rootbound-teams/test/worker",mode:"full"});
-  const projects=[{projectRef:mainRef,root:source,trusted:true},{projectRef:workRef,root:work,trusted:true}];
-  let grants=[mainRef,workRef], authorityCalls=0;
+  await createSmartWorkspace({source,destination:work2,branch:"rootbound-teams/test/worker2",mode:"full"});
+  const projects=[{projectRef:mainRef,root:source,trusted:true},{projectRef:workRef,root:work,trusted:true},{projectRef:workRef2,root:work2,trusted:true}];
+  let grants=[mainRef,workRef,workRef2], authorityCalls=0;
   const store={listProjects:()=>projects,getCommand:()=>null};
   const authority={
     async resolveAuthority({cwd}){authorityCalls++;return {trustedAncestor:cwd};},
@@ -39,7 +40,12 @@ try{
   const [ct,st]=InMemoryTransport.createLinkedPair();
   const client=new Client({name:"teams-test-client",version:"1.0.0"});
   await server.connect(st);await client.connect(ct);clients.push(client,server);
-  const names=(await client.listTools()).tools.map(t=>t.name);
+  const descriptors=(await client.listTools()).tools;
+  const names=descriptors.map(t=>t.name);
+  assert.deepEqual(descriptors.find(t=>t.name==="team.dashboard")._meta?.ui?.visibility,["app"]);
+  const resource=await client.readResource({uri:"ui://rootbound/teams-v2.html"});
+  assert.match(resource.contents[0].text,/ui\/initialize/);
+  assert.doesNotMatch(resource.contents[0].text,/ROOTBOUND_TEAMS_SCRIPT/);
   assert.deepEqual(names.sort(),[...TEAM_TOOL_NAMES].sort());
   const ctx=(session,subject="user")=>({mcpReq:{_meta:{"openai/session":session,"openai/subject":subject}}});
   async function call(session,name,args,subject="user"){
@@ -70,12 +76,17 @@ try{
   const gitEvidence=await ok("leader","team.inspect",{teamId,taskId,gitEvidence:true});
   assert.deepEqual(gitEvidence.git.changedPaths,["a.txt"]);
   assert.match(gitEvidence.git.diff,/changed/);
+  const secondId=(await ok("leader","team.tasks",{teamId,action:"add",title:"Other write",brief:"Change a.txt independently",mode:"write"})).id;
+  await ok("worker5","team.claim",{teamId,taskId:secondId,workspaceRef:workRef2});
+  await writeFile(path.join(work2,"a.txt"),"other change");
   const radar=await ok("leader","team.scan",{teamId,kind:"conflicts"});
-  assert.equal(radar.items[0].changedCount,1);
+  assert.equal(radar.items.find(t=>t.taskId===taskId).changedCount,1);
   assert.equal(radar.incomplete,false);
+  assert.deepEqual(radar.overlaps.map(o=>o.file),["a.txt"]);
+  assert.deepEqual(radar.overlaps[0].taskIds.sort(),[taskId,secondId].sort());
   const storage=await ok("leader","team.scan",{teamId,kind:"storage"});
-  assert.equal(storage.items[0].storage.logicalBytes,"changed".length);
-  assert.equal(storage.items[0].storage.uniquePhysicalBytes,null);
+  assert.equal(storage.items.find(t=>t.taskId===taskId).storage.logicalBytes,"changed".length);
+  assert.equal(storage.items.find(t=>t.taskId===taskId).storage.uniquePhysicalBytes,null);
   await bad("worker8","team.scan",{teamId,kind:"conflicts"});
   await bad("leader","team.review",{teamId,taskId,accept:true,note:"not merged"});
   git(source,"fetch","--no-tags",work,"refs/heads/rootbound-teams/test/worker:refs/heads/rootbound-teams/test/worker");
@@ -87,6 +98,8 @@ try{
   assert.equal((await ok("worker8","team.claim",{teamId})).id,readonlyId);
   assert.equal((await runtime.invoke("codex.apply_patch",{patch:"x"},ctx("worker8"),passthrough)).isError,true);
   assert.equal((await runtime.invoke("codex.command_exec",{access:"readOnly"},ctx("worker8"),passthrough)).structuredContent.cwd,source);
+  await bad("foreign","team.dashboard",{teamId},"different-user");
+  assert.equal((await client.callTool({name:"team.dashboard",arguments:{teamId}})).isError,true);
   const before=authorityCalls;
   const snapshot=await ok("leader","team.dashboard",{teamId,taskId:readonlyId});
   assert.equal(authorityCalls,before,"dashboard refresh must not launch authority resolution");

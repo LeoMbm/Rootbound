@@ -84,6 +84,10 @@ try{
   await ui.getByRole("button",{name:"Overview",exact:true}).click();
   await ui.getByRole("button",{name:"Refresh",exact:true}).click();
   await ui.getByRole("heading",{name:"Worker 15",exact:true}).waitFor();
+  await ui.getByRole("button",{name:"Expand",exact:true}).click();
+  await ui.locator("body[data-mode=fullscreen]").waitFor();
+  await ui.getByRole("button",{name:"Inline",exact:true}).click();
+  await ui.locator("body[data-mode=inline]").waitFor();
   await ui.getByRole("button",{name:"Mini view",exact:true}).click();
   await ui.locator("body[data-mode=pip]").waitFor();
   await ui.getByRole("button",{name:"Inline",exact:true}).click();
@@ -95,7 +99,7 @@ try{
 
   await ui.getByRole("button",{name:"Pause",exact:true}).click();
   const calls=await page.evaluate(()=>window.requests.filter(x=>x==="tools/call").length);
-  await page.waitForTimeout(5500);
+  await page.waitForTimeout(16500);
   assert.equal(await page.evaluate(()=>window.requests.filter(x=>x==="tools/call").length),calls);
   rejectRefresh=true;
   await ui.getByRole("button",{name:"Refresh",exact:true}).click();
