@@ -46,6 +46,9 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
     try { const result = fn(); db.exec("COMMIT"); return result; }
     catch (error) { db.exec("ROLLBACK"); throw error; }
   }
+  tx(() => {
+    if (!all("PRAGMA table_info(tasks)").some(column => column.name === "assignee")) db.exec("ALTER TABLE tasks ADD COLUMN assignee TEXT");
+  });
   function team(identity, ref) {
     return query("SELECT * FROM teams WHERE id=? AND scope=?", ref, identity.scope) ?? fail("Team not found on this connection");
   }
@@ -63,9 +66,10 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
     run("INSERT INTO team_events(team,actor,kind,body,created) VALUES(?,?,?,?,?)", ref, identity.session, kind, JSON.stringify(body), now());
   }
   function publicTask(t) {
-    const { owner, ...rest } = t;
+    const { owner, assignee, ...rest } = t;
     const person = owner ? query("SELECT name FROM members WHERE team=? AND session=?", t.team, owner) : null;
-    return { ...rest, owner: person?.name ?? null, deps: JSON.parse(t.deps) };
+    const assigned = assignee ? query("SELECT name FROM members WHERE team=? AND session=?", t.team, assignee) : null;
+    return { ...rest, owner: person?.name ?? null, assignee: assigned?.name ?? null, deps: JSON.parse(t.deps) };
   }
   function snapshot(identity, ref) {
     const t = member(identity, ref);
@@ -97,6 +101,7 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
         const existing = query("SELECT 1 FROM members WHERE team=? AND session=? AND left_at IS NULL", ref, identity.session);
         if (!existing && query("SELECT count(*) AS n FROM members WHERE team=? AND left_at IS NULL", ref).n >= 32) fail("Team member limit reached");
         if (!existing) {
+          if (query("SELECT 1 FROM members WHERE team=? AND name=? AND left_at IS NULL",ref,bounded(name,80))) fail("Member name already in use");
           run("INSERT INTO members(team,session,name,seen) VALUES(?,?,?,?) ON CONFLICT(team,session) DO UPDATE SET name=excluded.name,seen=excluded.seen,left_at=NULL", ref, identity.session, bounded(name,80), now());
           event(identity,ref,"joined",{});
         }
@@ -112,6 +117,7 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
         const t=member(identity,ref);
         if(t.leader===identity.session)fail("Leader cannot leave its team");
         if(this.active(identity)?.team===ref)fail("Release or finish the active task first");
+        run("UPDATE tasks SET assignee=NULL WHERE team=? AND assignee=? AND state='pending'",ref,identity.session);
         run("UPDATE members SET left_at=? WHERE team=? AND session=?",now(),ref,identity.session);
         event(identity,ref,"left",{});
         return {left:true};
@@ -129,6 +135,24 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
         return publicTask(task(ref,taskId));
       });
     },
+    assign(identity, ref, taskId, name) {
+      return tx(() => {
+        const t=member(identity,ref,true);
+        const item=task(ref,taskId);
+        if(item.state!=="pending")fail("Only pending tasks can be assigned");
+        const target=name===null?null:query("SELECT session FROM members WHERE team=? AND name=? AND left_at IS NULL",ref,bounded(name,80));
+        if(name!==null&&(!target||target.session===t.leader))fail("Choose an existing worker");
+        run("UPDATE tasks SET assignee=? WHERE id=?",target?.session??null,taskId);
+        event(identity,ref,"assigned",{taskId,name});
+        return publicTask(task(ref,taskId));
+      });
+    },
+    available(identity,ref) {
+      member(identity,ref);
+      return all("SELECT * FROM tasks WHERE team=? AND state='pending' AND (assignee IS NULL OR assignee=?) ORDER BY created,id",ref,identity.session)
+        .filter(item=>JSON.parse(item.deps).every(dep=>task(ref,dep).state==="accepted")).map(publicTask);
+    },
+    touch(identity,ref) { member(identity,ref); },
     inspectTask(identity, ref, taskId) { member(identity,ref); return publicTask(task(ref,taskId)); },
     active(identity) {
       const row = query("SELECT tasks.* FROM tasks JOIN teams ON teams.id=tasks.team WHERE teams.scope=? AND owner=? AND state IN ('claimed','submitted')", identity.scope,identity.session);
@@ -140,7 +164,7 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
         const item = task(ref,taskId);
         if (t.leader === identity.session) fail("The leader coordinates and reviews; use a worker conversation to claim tasks");
         if (item.state === "claimed" && item.owner === identity.session && item.workspace === workspace) return publicTask(item);
-        if (item.state !== "pending") fail("Task is not available");
+        if (item.state !== "pending" || (item.assignee && item.assignee!==identity.session)) fail("Task is not available to this worker");
         if (JSON.parse(item.deps).some(dep => task(ref,dep).state !== "accepted")) fail("Task dependencies are not accepted");
         if (this.active(identity)) fail("Finish the current task before claiming another");
         if (item.mode === "readonly" ? workspace !== t.project_ref : workspace === t.project_ref) fail("Task requires its designated workspace mode");

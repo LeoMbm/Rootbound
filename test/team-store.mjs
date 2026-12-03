@@ -15,6 +15,11 @@ try {
   const second=store.addTask(leader,team,{title:"Two",brief:"Inspect",mode:"readonly",deps:[first]}).id;
   assert.throws(()=>other.claim(b,team,second,"main"),/dependencies/);
   assert.throws(()=>store.claim(a,team,first,"main"),/workspace/);
+  store.assign(leader,team,first,"A");
+  assert.equal(store.available(a,team)[0].id,first);
+  assert.equal(store.available(b,team).length,0);
+  assert.throws(()=>other.claim(b,team,first,"worktree"),/available/);
+  assert.throws(()=>other.assign(b,team,first,"B"),/leader/);
   store.claim(a,team,first,"worktree");
   assert.throws(()=>other.claim(b,team,first,"worktree"),/available/);
   assert.throws(()=>store.submit(b,team,first,"Done","a".repeat(40)));

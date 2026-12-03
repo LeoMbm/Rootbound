@@ -122,6 +122,7 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
       busy.add(task.id); acquired=true;
       await authorizedTeam(who,task.team);
       const workspace=await project(task.workspace);
+      teams.touch(who,task.team);
       if(args.cwd) {
         const requested=await realpath(path.resolve(workspace.root,args.cwd));
         if(!samePath(requested,workspace.root)) throw new Error("Use the assigned workspace root as cwd");
@@ -159,27 +160,41 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
       }
       await authorizedTeam(who,teamId);return teams.status(who,teamId);
     },true,{ui:{resourceUri:uri,visibility:["model","app"]},"openai/outputTemplate":uri});
-    tool("team.tasks","Leader creates tasks with acceptance criteria in the brief, or owner/leader releases a claimed task without deleting files.",z.discriminatedUnion("action",[
+    tool("team.tasks","Leader creates or assigns tasks; owner/leader releases a claimed task without deleting files.",z.discriminatedUnion("action",[
       obj({...teamField,action:z.literal("add"),title:label,brief:body,mode:z.enum(["readonly","write"]),deps:z.array(ref).max(32).default([])}),
       obj({...teamField,action:z.literal("release"),taskId:ref,note:body}),
+      obj({...teamField,action:z.literal("assign"),taskId:ref,memberName:label.nullable()}),
     ]),async(who,args)=>{
       await authorizedTeam(who,args.teamId);
       if(args.action==="add") return teams.addTask(who,args.teamId,args);
+      if(args.action==="assign") return teams.assign(who,args.teamId,args.taskId,args.memberName);
       return exclusive(args.taskId,()=>teams.release(who,args.teamId,args.taskId,args.note));
     });
-    tool("team.claim","Atomically claim an available task. Write tasks require an already connected, separate Teams worktree. Read-only tasks use the original project.",obj({...teamField,taskId:ref,workspaceRef:projectRef.optional()}),async(who,{teamId,taskId,workspaceRef})=>{
+    tool("team.claim","Atomically claim an available task, optionally choosing the next eligible task and an authorized clean workspace automatically. Read-only tasks use the original project.",obj({...teamField,taskId:ref.optional(),workspaceRef:projectRef.optional()}),async(who,{teamId,taskId,workspaceRef})=>{
       const main=await authorizedTeam(who,teamId);
-      const item=teams.inspectTask(who,teamId,taskId);
       const current=teams.active(who);
-      if(current?.id===taskId && current.state==="claimed" && (item.mode==="readonly"||workspaceRef===current.workspace)) return item;
+      taskId=taskId??(current?.team===teamId?current.id:teams.available(who,teamId)[0]?.id);
+      if(!taskId)throw new Error("No eligible tasks available");
+      const item=teams.inspectTask(who,teamId,taskId);
+      if(current?.id===taskId && current.state==="claimed" && (item.mode==="readonly"||!workspaceRef||workspaceRef===current.workspace)) return item;
       if(item.mode==="readonly") return teams.claim(who,teamId,taskId,main.projectRef);
-      if(!workspaceRef) throw new Error("Create and connect a smart workspace locally before claiming a write task");
       return exclusive(taskId,async()=>{
-        const {candidate,branch}=await worktree(main,workspaceRef);
-        if(await git(candidate,"status","--porcelain=v1","--untracked-files=all")) throw new Error("Workspace must be clean at claim");
-        const baseSha=await git(candidate,"rev-parse","HEAD");
-        await git(main,"merge-base","--is-ancestor",baseSha,"HEAD");
-        return teams.claim(who,teamId,taskId,workspaceRef,{baseSha,branch});
+        const validate=async(ref)=>{
+          const {candidate,branch}=await worktree(main,ref);
+          if(await git(candidate,"status","--porcelain=v1","--untracked-files=all")) throw new Error("Workspace must be clean at claim");
+          const baseSha=await git(candidate,"rev-parse","HEAD");
+          await git(main,"merge-base","--is-ancestor",baseSha,"HEAD");
+          return {baseSha,branch};
+        };
+        if(workspaceRef)return teams.claim(who,teamId,taskId,workspaceRef,await validate(workspaceRef));
+        for(const candidate of (await access()).projectRefs){
+          if(candidate===main.projectRef)continue;
+          let info;
+          try{info=await validate(candidate);}catch{continue;}
+          try{return teams.claim(who,teamId,taskId,candidate,info);}
+          catch(error){if(!String(error.message).includes("Workspace already reserved"))throw error;}
+        }
+        throw new Error("No eligible clean Teams workspace available. Create and connect one locally.");
       });
     });
     tool("team.submit","Submit evidence and test results. For a write task the server independently verifies a clean worktree and records its HEAD commit.",obj({...teamField,taskId:ref,result:body}),async(who,{teamId,taskId,result})=>{

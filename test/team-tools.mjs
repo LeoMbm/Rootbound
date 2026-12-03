@@ -72,7 +72,9 @@ try{
   git(source,"merge","--ff-only","rootbound-teams/test/worker");
   await ok("leader","team.review",{teamId,taskId,accept:true,note:"Verified"});
   const readonlyId=(await ok("leader","team.tasks",{teamId,action:"add",title:"Read",brief:"Inspect",mode:"readonly",deps:[taskId]})).id;
-  await ok("worker8","team.claim",{teamId,taskId:readonlyId});
+  await ok("leader","team.tasks",{teamId,action:"assign",taskId:readonlyId,memberName:"Worker 8"});
+  await bad("worker7","team.claim",{teamId,taskId:readonlyId});
+  assert.equal((await ok("worker8","team.claim",{teamId})).id,readonlyId);
   assert.equal((await runtime.invoke("codex.apply_patch",{patch:"x"},ctx("worker8"),passthrough)).isError,true);
   assert.equal((await runtime.invoke("codex.command_exec",{access:"readOnly"},ctx("worker8"),passthrough)).structuredContent.cwd,source);
   await ok("worker8","team.memory",{teamId,text:"A finding"});
