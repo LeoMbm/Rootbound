@@ -72,6 +72,9 @@ try{
   const radar=await ok("leader","team.scan",{teamId,kind:"conflicts"});
   assert.equal(radar.items[0].changedCount,1);
   assert.equal(radar.incomplete,false);
+  const storage=await ok("leader","team.scan",{teamId,kind:"storage"});
+  assert.equal(storage.items[0].storage.logicalBytes,"changed".length);
+  assert.equal(storage.items[0].storage.uniquePhysicalBytes,null);
   await bad("worker8","team.scan",{teamId,kind:"conflicts"});
   await bad("leader","team.review",{teamId,taskId,accept:true,note:"not merged"});
   git(source,"fetch","--no-tags",work,"refs/heads/rootbound-teams/test/worker:refs/heads/rootbound-teams/test/worker");
