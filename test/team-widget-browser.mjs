@@ -20,14 +20,16 @@ store.criterion(worker,teamId,task.id,criterion.id,"report","Source A");
 store.submit(worker,teamId,task.id,"Research submitted");
 const snapshot=(args={})=>({...store.dashboard(leader,teamId,args),capacity:{configured:4,activeTeamCommands:0}});
 let rejectRefresh=false;
-let browser;
+let browser,page;const diagnostics=[];
 try{
   browser=await chromium.launch({headless:true});
-  const page=await browser.newPage({viewport:{width:1024,height:900}});
+  page=await browser.newPage({viewport:{width:1024,height:900}});
   const errors=[];
   page.on("pageerror",error=>errors.push(error.message));
+  page.on("console",message=>diagnostics.push(message.type()+": "+message.text()));
   await page.exposeFunction("callTeams",async (name,args)=>{
     try{
+      diagnostics.push("Tool: "+name+" "+(args.action??""));
       assert.equal(args.teamId,teamId);
       if(name==="team.dashboard"){if(rejectRefresh)throw new Error("Temporary unavailable");return {structuredContent:snapshot(args)};}
       if(name==="team.control")return {structuredContent:store.criterion(leader,teamId,args.taskId,args.criterionId,args.action,args.note)};
@@ -105,4 +107,9 @@ try{
   await page.evaluate(()=>document.getElementById("app").contentWindow.postMessage({jsonrpc:"2.0",id:"close-test",method:"ui/resource-teardown",params:{}},"*"));
   assert.deepEqual(errors,[]);
   console.log("team-widget-browser: ok (real Chromium, simulated MCP host and real SQLite state)");
+}catch(error){
+  console.error("Browser diagnostics",diagnostics.slice(-30));
+  if(page)console.error("Rendered widget",await page.frameLocator("#app").locator("body").innerText().catch(()=>"(unavailable)"));
+  console.error("Criterion state",store.detail(leader,teamId,task.id).criteria);
+  throw error;
 }finally{await browser?.close();store.close();}

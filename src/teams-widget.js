@@ -120,20 +120,30 @@
   }
   function openForm(config){form=config;render(true);}
   async function mutate(name,args){
-    if(writing)return;writing=true;clearTimeout(timer);
-    try{await call(name,{teamId:data.team.id,...args});form=null;notice();render(true);}
-    catch(e){notice(e.message);throw e;}
-    finally{writing=false;await refresh(true);schedule();}
+    if(writing)throw new Error("Another action is running");
+    writing=true;clearTimeout(timer);let success=false;
+    try{
+      const response=await call(name,{teamId:data.team.id,...args});
+      if(response.id===selected&&Array.isArray(response.criteria))detail=response;
+      form=null;notice();success=true;render(true);
+    }catch(e){notice("Action failed: "+e.message);throw e;}
+    finally{
+      writing=false;
+      if(success){await refresh(true);if(!form)render(true);}
+      else schedule();
+    }
   }
   function formView(){
     const config=form,f=el("form",null,"form");let select=null;
     if(config.options){const l=el("label",config.kind==="message"?"Address to (visible to team)":config.kind==="template"?"Workflow template":"Choose a worker");select=el("select");for(const value of config.options){const o=el("option",value||(config.kind==="message"?"Everyone":"Unassigned"));o.value=value;select.append(o);}l.append(select);f.append(l);}
     const label=el("label",config.kind==="blocker"?"Blocker reason":config.kind==="message"?"Team message":config.kind==="template"?"Scope and context for the workflow":"Evidence or decision note"),note=el("textarea");
     note.required=config.kind!=="assign";note.maxLength=config.kind==="blocker"?1000:config.kind==="template"?6000:8000;label.append(note);if(config.kind!=="assign")f.append(label);
-    const submit=el("button",config.kind==="review"&&config.accept?"Confirm acceptance":"Confirm","primary");submit.type="submit";
+    const submit=el("button",config.kind==="review"&&config.accept?"Confirm acceptance":"Confirm","primary");submit.type="button";
     f.append(row(submit,btn("Cancel",()=>{form=null;render(true);})));
-    f.addEventListener("submit",async e=>{
-      e.preventDefault();submit.disabled=true;
+    const submitAction=async e=>{
+      e.preventDefault();
+      if(submit.disabled||writing||!f.reportValidity())return;
+      submit.disabled=true;
       const args=config.taskId?{taskId:config.taskId}:{},value=note.value.trim();let name;
       switch(config.kind){
         case "message":name="team.messages";args.text=value;if(select.value)args.to=select.value;break;
@@ -146,7 +156,12 @@
         default:name="team.control";Object.assign(args,{action:config.kind,criterionId:config.criterionId,note:value});
       }
       try{await mutate(name,args);}catch{submit.disabled=false;}
-    });return f;
+    };
+    // MCP hosts can sandbox native form submission. Explicit button handling
+    // also works in an allow-scripts-only iframe and never navigates the frame.
+    submit.addEventListener("click",submitAction);
+    f.addEventListener("submit",submitAction);
+    return f;
   }
   function inspector(){
     const t=data.tasks.find(x=>x.id===selected);if(!t)return panel("Task inspector",empty("Select a task to inspect its brief and evidence."));
