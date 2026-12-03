@@ -135,9 +135,10 @@
   }
   function formView(){
     const config=form,f=el("form",null,"form");let select=null;
+    if(config.summary)f.append(el("p",config.summary));
     if(config.options){const l=el("label",config.kind==="message"?"Address to (visible to team)":config.kind==="template"?"Workflow template":"Choose a worker");select=el("select");for(const value of config.options){const o=el("option",value||(config.kind==="message"?"Everyone":"Unassigned"));o.value=value;select.append(o);}l.append(select);f.append(l);}
     const label=el("label",config.kind==="blocker"?"Blocker reason":config.kind==="message"?"Team message":config.kind==="template"?"Scope and context for the workflow":"Evidence or decision note"),note=el("textarea");
-    note.required=config.kind!=="assign";note.maxLength=config.kind==="blocker"?1000:config.kind==="template"?6000:8000;label.append(note);if(config.kind!=="assign")f.append(label);
+    note.required=!["assign","integrate","rollback"].includes(config.kind);note.maxLength=config.kind==="blocker"?1000:config.kind==="template"?6000:8000;label.append(note);if(!["assign","integrate","rollback"].includes(config.kind))f.append(label);
     const submit=el("button",config.kind==="review"&&config.accept?"Confirm acceptance":"Confirm","primary");submit.type="button";
     f.append(row(submit,btn("Cancel",()=>{form=null;render(true);})));
     const submitAction=async e=>{
@@ -150,6 +151,8 @@
         case "template":name="team.tasks";Object.assign(args,{action:"template",template:select.value,brief:value});break;
         case "review":name="team.review";Object.assign(args,{accept:config.accept,note:value});break;
         case "assign":name="team.tasks";Object.assign(args,{action:"assign",memberName:select.value||null});break;
+        case "integrate":name="team.integrate";Object.assign(args,{action:"apply",digest:config.digest,confirmed:true});break;
+        case "rollback":name="team.integrate";Object.assign(args,{action:"rollback",confirmed:true});break;
         case "release":name="team.tasks";Object.assign(args,{action:"release",note:value});break;
         case "transfer":name="team.control";Object.assign(args,{action:"transfer",memberName:select.value,note:value});break;
         case "blocker":name="team.control";Object.assign(args,{action:"blocker",reason:value});break;
@@ -183,6 +186,17 @@
     n.append(criteria);
     if(d.result)n.append(item(el("h3","Submission"),el("p",d.result,"scrolltext")));
     if(d.review)n.append(item(el("h3","Review note"),el("p",d.review,"scrolltext")));
+    if(t.workspace_kind==="files"&&t.managed?.status!=="cleaned")n.append(item(el("h3","File evidence"),muted("Managed "+(t.managed?.mode||"snapshot")+" · no Git commit required"),btn("Inspect file changes",async()=>{
+      try{const id=t.id,result=await call("team.inspect",{teamId:data.team.id,taskId:id,gitEvidence:true});if(selected===id){gitInfo=result;render(true);}}catch(e){notice(e.message);}
+    })));
+    if(gitInfo?.id===t.id&&gitInfo.files){const plan=gitInfo.files;const review=item(el("h3","File integration preview"),muted(plan.totalChanges+" changed files · "+plan.conflicts.length+" conflicts"));
+      for(const change of plan.changes)review.append(row(group(el("p",change.file,"mono")),el("span",change.kind,"status "+(change.kind==="deleted"?"amber":"blue"))));
+      if(plan.conflicts.length)review.append(el("p","Original changed: "+plan.conflicts.join(", "),"amber"));
+      if(plan.truncated)review.append(muted("Preview truncated; inspect remaining files in ChatGPT before integrating."));
+      if(plan.baselineSkipped?.length)review.append(muted("Excluded paths at provisioning: "+plan.baselineSkipped.slice(0,12).join(", ")));
+      if(leader&&t.state==="submitted"&&!t.managed?.integrated&&!plan.conflicts.length&&!plan.truncated&&plan.digest===d.submission_digest&&!d.criteria?.some(c=>c.state!=="verified"))review.append(btn("Integrate reviewed files",()=>openForm({kind:"integrate",taskId:t.id,digest:plan.digest,summary:plan.totalChanges+" files will be applied to the original project. Backups are retained."}),"primary"));
+      n.append(review);
+    }
     if(t.branch)n.append(item(el("h3","Git evidence"),el("p",t.branch,"mono"),muted(d.commit_sha||"No submitted commit"),btn("Inspect committed changes",async()=>{
       try{const id=t.id,result=await call("team.inspect",{teamId:data.team.id,taskId:id,gitEvidence:true});if(selected===id){gitInfo=result;render(true);}}catch(e){notice(e.message);}
     })));
@@ -197,17 +211,31 @@
       if(leader&&eligible.length)controls.append(btn("Transfer task",()=>openForm({kind:"transfer",taskId:t.id,options:eligible})));
     }
     if(leader&&t.state==="submitted"){
-      const accept=btn("Accept",()=>openForm({kind:"review",taskId:t.id,accept:true}),"primary");accept.disabled=d.criteria?.some(c=>c.state!=="verified")||false;
+      const accept=btn("Accept",()=>openForm({kind:"review",taskId:t.id,accept:true}),"primary");accept.disabled=!!d.criteria?.some(c=>c.state!=="verified")||(t.workspace_kind==="files"&&!t.managed?.integrated);
       controls.append(accept,btn("Request changes",()=>openForm({kind:"review",taskId:t.id,accept:false})));
-      if(t.mode==="write")n.append(muted("Acceptance requires the submitted commit already merged. No automatic merge."));
+      if(t.workspace_kind==="files"){
+        n.append(muted("Inspect and integrate the reviewed files before accepting. Backups are retained."));
+        if(t.managed?.integrated)controls.append(btn("Rollback integration",()=>openForm({kind:"rollback",taskId:t.id,summary:"Restore original file versions if they still match the integrated submission."})));
+      }else if(t.mode==="write")n.append(muted("Acceptance requires the submitted commit already merged. No automatic merge."));
     }
     if(controls.childNodes.length)n.append(controls);if(form?.taskId===t.id)n.append(formView());return n;
   }
   function tasksView(review=false){
     const tasks=review?data.tasks.filter(t=>t.state==="submitted"):data.tasks;
     const list=panel(review?"Review queue":"Task board",...(tasks.length?tasks.map(taskRow):[empty(review?"Nothing to review.":"No tasks yet.")]));
-    if(!review&&data.team.role==="leader"){list.append(btn("Add workflow template",()=>openForm({kind:"template",options:["research","delivery","audit"]})));if(form?.kind==="template")list.append(formView());}
+    if(!review&&data.team.role==="leader"){list.append(btn("Invite workers",()=>{tab="invites";render(true);}));list.append(btn("Add workflow template",()=>openForm({kind:"template",options:["research","delivery","audit"]})));if(form?.kind==="template")list.append(formView());}
     return box("columns",list,inspector());
+  }
+  function invites(){
+    const n=panel("Invite workers",muted("Open a new ChatGPT conversation for each task. The prompt contains the exact team and task IDs, so no task can be chosen by mistake."));
+    for(const task of data.tasks.filter(t=>t.state==="pending")){
+      const prompt="Use Rootbound Teams. Join team "+data.team.id+" as "+task.title.slice(0,70)+". Claim task "+task.id+" without selecting a workspace manually. Read its full brief and criteria using team.inspect. Execute only the assigned task, report evidence with team.control, and submit with team.submit. For managed file work, do not initialize Git or commit. Never modify the original project.";
+      const area=el("textarea");area.value=prompt;area.readOnly=true;area.setAttribute("aria-label","Invite prompt for "+task.title);
+      const copy=btn("Copy prompt",async()=>{try{await navigator.clipboard.writeText(prompt);copy.textContent="Copied";}catch{area.focus();area.select();copy.textContent="Selected · copy manually";}});
+      n.append(item(el("h3",task.title),muted(task.mode==="write"?"Automatic isolated workspace when locally enabled":"Read-only · no extra workspace"),area,copy));
+    }
+    n.append(btn("Back to tasks",()=>{tab="tasks";render(true);}));
+    return n;
   }
   function dependencies(){
     const n=panel("Dependency lanes",muted("Tasks are grouped by prerequisite depth. Select a task or its prerequisite to inspect it."));
@@ -222,7 +250,7 @@
     const n=panel("Workspace & execution",muted("Configured capacity: "+(data.capacity?.configured??"—")+" · tracked active long commands: "+(data.capacity?.activeTeamCommands??"—")));
     if(data.capacity?.buffered){const b=data.capacity.buffered;n.append(muted("Runtime buffered commands: "+b.active+"/"+b.concurrency+" active · "+b.queued+"/"+b.queueLimit+" queued"));}
     for(const t of data.tasks.filter(t=>t.workspace)){
-      const line=item(row(group(el("h3",t.title),muted(t.mode==="readonly"?"Original checkout · read-only":t.branch||t.workspace)),status(t)));
+      const line=item(row(group(el("h3",t.title),muted(t.mode==="readonly"?"Original checkout · read-only":t.managed?"Managed "+(t.managed.mode||"snapshot")+" · "+t.managed.status:t.branch||t.workspace)),status(t)));
       for(const c of t.commands||[])line.append(muted(c.id+" · "+c.status+(c.exitCode!=null?" · exit "+c.exitCode:"")));n.append(line);
     }
     if(data.team.role==="leader"){
@@ -265,7 +293,7 @@
     const metrics=$("metrics");metrics.replaceChildren();
     for(const [v,l] of [[data.members.length,"Members"],[data.tasks.filter(t=>t.state==="claimed").length,"Claimed"],[data.tasks.filter(t=>t.blocker||t.state==="submitted").length,"Need attention"],[data.tasks.filter(t=>t.state==="accepted").length+"/"+data.tasks.length,"Accepted"]])metrics.append(box("metric",el("b",v),muted(l)));
     const nav=$("tabs");nav.replaceChildren();for(const [key,label] of views){const b=btn(key==="activity"&&newEvents?label+" · "+newEvents:label,()=>{tab=key;form=null;if(key==="activity")newEvents=0;if(key==="review"&&data.tasks.find(t=>t.id===selected)?.state!=="submitted"){selected=null;detail=null;gitInfo=null;}render(true);});b.setAttribute("aria-selected",String(tab===key));nav.append(b);}
-    body.append(mode==="pip"||tab==="overview"?overview():tab==="activity"?timeline():tab==="dependencies"?dependencies():tab==="resources"?resources():tasksView(tab==="review"));
+    body.append(mode==="pip"||tab==="overview"?overview():tab==="activity"?timeline():tab==="invites"?invites():tab==="dependencies"?dependencies():tab==="resources"?resources():tasksView(tab==="review"));
   }
   $("refresh").addEventListener("click",()=>refresh(true));$("pause").addEventListener("click",()=>{paused=!paused;connection();if(paused)clearTimeout(timer);else refresh(true);});
   $("expand").addEventListener("click",()=>display(mode==="fullscreen"?"inline":"fullscreen"));$("pip").addEventListener("click",()=>display(mode==="pip"?"inline":"pip"));
