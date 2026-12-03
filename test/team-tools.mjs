@@ -68,6 +68,7 @@ try{
   const submitted=await ok(winner,"team.submit",{teamId,taskId,result:"Done"});
   assert.equal(submitted.commit_sha,git(work,"rev-parse","HEAD"));
   await bad("leader","team.review",{teamId,taskId,accept:true,note:"not merged"});
+  git(source,"fetch","--no-tags",work,"refs/heads/rootbound-teams/test/worker:refs/heads/rootbound-teams/test/worker");
   git(source,"merge","--ff-only","rootbound-teams/test/worker");
   await ok("leader","team.review",{teamId,taskId,accept:true,note:"Verified"});
   const readonlyId=(await ok("leader","team.tasks",{teamId,action:"add",title:"Read",brief:"Inspect",mode:"readonly",deps:[taskId]})).id;

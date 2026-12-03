@@ -4,6 +4,7 @@ import { copyFile, mkdir, lstat, chmod, readlink, symlink, realpath, statfs, rea
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { resolveGitExecutable } from "./git-executable.mjs";
+import { createIsolatedGit,listIsolatedWorkspaces,removeIsolatedGit } from "./isolated-workspace.mjs";
 const exec = promisify(execFile);
 const git = async (cwd, ...args) => (await exec(await resolveGitExecutable(), ["-C",cwd,...args], {
   encoding:"buffer", timeout:120_000, maxBuffer:64*1024*1024, windowsHide:true,
@@ -77,9 +78,10 @@ export async function planWorkspace({source,mode="auto",sparse=[]}) {
 }
 
 // Local operator API. Does not grant Rootbound/Codex trust or modify the source.
-export async function createSmartWorkspace({source,destination,branch,mode="auto",sparse=[],maxBytes=null,teamMaxBytes=null}) {
+export async function createSmartWorkspace({source,destination,branch,mode="auto",sparse=[],maxBytes=null,teamMaxBytes=null,layout="isolated"}) {
   const plan=await planWorkspace({source,mode,sparse});
   if (plan.mode==="readonly") return {...plan,path:plan.root,created:false};
+  if(!["isolated","linked"].includes(layout))throw new Error("Invalid Git workspace layout");
   if (typeof branch!=="string" || !/^rootbound-teams\/[a-zA-Z0-9][a-zA-Z0-9._/-]{0,100}$/.test(branch)) throw new Error("Use a rootbound-teams/ branch");
   await git(plan.root,"check-ref-format","--branch",branch);
   if (!destination) throw new Error("Workspace destination required");
@@ -103,6 +105,12 @@ export async function createSmartWorkspace({source,destination,branch,mode="auto
         total+=info.logicalBytes;
       }
     }
+    for(const record of await listIsolatedWorkspaces(plan.root,{text})){
+      if(!("refs/heads/"+record.branch).startsWith(prefix))continue;
+      const info=await inspectWorkspace(record.destination);
+      if(info.truncated)throw new Error("Cannot verify team logical storage budget: inspection limit reached");
+      total+=info.logicalBytes;
+    }
     if(total+plan.trackedBytes>teamMaxBytes)throw new Error("Team logical storage budget exceeded");
   }
   const free=await statfs(parent,{bigint:true});
@@ -113,7 +121,9 @@ export async function createSmartWorkspace({source,destination,branch,mode="auto
     // Untracked files are deliberately excluded; reject tracked modifications.
     if ((await git(plan.root,"status","--porcelain=v1","-z","--untracked-files=no")).length) throw new Error("Commit tracked changes before cloning");
   }
-  await git(plan.root,"-c","core.hooksPath="+(process.platform==="win32"?"NUL":"/dev/null"),"worktree","add","--no-checkout","-b",branch,"--",dest,base);
+  let isolated=null;
+  if(layout==="isolated")isolated=await createIsolatedGit({source:plan.root,destination:dest,branch,base,git,text});
+  else await git(plan.root,"-c","core.hooksPath="+(process.platform==="win32"?"NUL":"/dev/null"),"worktree","add","--no-checkout","-b",branch,"--",dest,base);
   try {
     if (plan.mode==="cow") {
       await cloneTracked(plan.root,dest,await tracked(plan.root,base));
@@ -127,13 +137,16 @@ export async function createSmartWorkspace({source,destination,branch,mode="auto
       await clean(dest);
     }
     if (await text(dest,"rev-parse","HEAD")!==base) throw new Error("Workspace base changed");
-    return {...plan,path:dest,branch,base,created:true,physicalBytes:null};
+    return {...plan,path:dest,branch,base,created:true,layout,physicalBytes:null};
   } catch (error) {
     // Remove only the worktree this call just created. Retain its branch if
     // cleanup fails; do not silently delete any user work.
     try {
-      await git(plan.root,"worktree","remove","--force","--",dest);
-      await git(plan.root,"branch","-d",branch);
+      if(isolated)await isolated.cleanup();
+      else {
+        await git(plan.root,"worktree","remove","--force","--",dest);
+        await git(plan.root,"branch","-d",branch);
+      }
     } catch (cleanup) {
       throw new AggregateError([error,cleanup],"Workspace creation failed; inspect retained worktree and branch");
     }
@@ -147,9 +160,10 @@ export async function removeSmartWorkspace({source,destination}) {
   const branch=await text(dest,"symbolic-ref","--short","HEAD");
   if (!branch.startsWith("rootbound-teams/")) throw new Error("Not a Teams branch");
   const common=await text(root,"rev-parse","--path-format=absolute","--git-common-dir");
-  if (await realpath(common)!==await realpath(await text(dest,"rev-parse","--path-format=absolute","--git-common-dir"))) throw new Error("Not a worktree of source");
+  const linked=await realpath(common)===await realpath(await text(dest,"rev-parse","--path-format=absolute","--git-common-dir"));
   // Include ignored build artefacts in the refusal, rather than silently deleting them.
   if ((await git(dest,"status","--porcelain=v1","-z","--untracked-files=all","--ignored")).length) throw new Error("Remove or preserve workspace changes and ignored files first");
+  if(!linked)return removeIsolatedGit({source:root,destination:dest,branch,git,text});
   await git(root,"merge-base","--is-ancestor",await text(dest,"rev-parse","HEAD"),"HEAD");
   await git(root,"worktree","remove","--",dest);
   return {removed:true,branchRetained:branch};

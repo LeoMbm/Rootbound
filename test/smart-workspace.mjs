@@ -17,7 +17,7 @@ try {
   await writeFile(path.join(source,"untracked-secret"),"not copied");
   const base=git(source,"rev-parse","HEAD");
   const sparse=path.join(dir,"sparse");
-  await createSmartWorkspace({source,destination:sparse,branch:"rootbound-teams/sparse",mode:"sparse",sparse:["src"]});
+  await createSmartWorkspace({source,destination:sparse,branch:"rootbound-teams/sparse",mode:"sparse",sparse:["src"],layout:"linked"});
   assert.equal(await readFile(path.join(sparse,"src","a.txt"),"utf8"),"original");
   assert.equal((await inspectWorkspace(sparse)).logicalBytes, "original".length+"readme".length);
   assert.ok(dependencyInstallArgs().includes("--package-import-method=clone"));
@@ -34,16 +34,24 @@ try {
   await assert.rejects(createSmartWorkspace({source,destination:full,branch:"rootbound-teams/full",mode:"full",maxBytes:1}),/budget/);
   await createSmartWorkspace({source,destination:full,branch:"rootbound-teams/full",mode:"full"});
   assert.equal(await readFile(path.join(full,"assets","large.txt"),"utf8"),"large");
+  assert.notEqual(git(source,"rev-parse","--git-common-dir"),git(full,"rev-parse","--path-format=absolute","--git-common-dir"));
+  const pin=git(full,"config","--get","rootbound.teamsPin");
+  assert.equal(git(source,"rev-parse",pin),base);
+  await writeFile(path.join(full,"src","a.txt"),"independent");
+  git(full,"add",".");git(full,"commit","-m","independent");
+  await assert.rejects(removeSmartWorkspace({source,destination:full}));
+  git(source,"fetch","--no-tags",full,"refs/heads/rootbound-teams/full:refs/heads/rootbound-teams/full");
+  git(source,"merge","--ff-only","rootbound-teams/full");
   await removeSmartWorkspace({source,destination:full});
   if(process.platform==="darwin") {
     const cow=path.join(dir,"cow");
     await createSmartWorkspace({source,destination:cow,branch:"rootbound-teams/cow",mode:"cow"});
     await writeFile(path.join(cow,"src","a.txt"),"changed");
-    assert.equal(await readFile(path.join(source,"src","a.txt"),"utf8"),"original");
-    assert.equal(git(cow,"rev-parse","HEAD"),base);
+    assert.equal(await readFile(path.join(source,"src","a.txt"),"utf8"),"independent");
+    assert.equal(git(cow,"rev-parse","HEAD"),git(source,"rev-parse","HEAD"));
     git(cow,"restore","src/a.txt");
     await removeSmartWorkspace({source,destination:cow});
   }
-  assert.equal(git(source,"rev-parse","HEAD"),base);
+  assert.notEqual(git(source,"rev-parse","HEAD"),base);
 } finally { await rm(dir,{recursive:true,force:true}); }
 console.log("smart-workspace: ok");

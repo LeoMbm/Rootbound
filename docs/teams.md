@@ -17,7 +17,7 @@ In the leader chat: ask Rootbound to create a team and create tasks with scoped 
 
 ## Smart workspaces
 
-Creation runs in the local operator CLI, not an unrestricted MCP filesystem process. This preserves the existing explicit trust boundary. A worktree is created only when a write task requires one. The destination must be outside the source project, with an existing parent directory, and the branch must start with `rootbound-teams/`.
+Creation runs in the local operator CLI, not an unrestricted MCP filesystem process. This preserves the existing explicit trust boundary. A workspace is created only when a write task requires one. By default it has an independent Git index and refs and borrows immutable source Git objects through an alternates file. A source pin keeps the base history reachable across Git GC. This avoids linked-worktree metadata writes outside the workspace sandbox. The local operator can explicitly choose conventional linked worktrees with `ROOTBOUND_TEAM_GIT_LAYOUT=linked` if supported by their sandbox. Never delete a pin while its workspace exists. The destination must be outside the source project, with an existing parent directory, and the branch must start with `rootbound-teams/`.
 
 ```sh
 rootbound team-workspace plan /path/to/project auto
@@ -27,7 +27,7 @@ rootbound connect /path/to/worker
 
 - `readonly`: no checkout, no extra files. Team research uses the original root.
 - `sparse`: Git cone-mode checkout of specified directories (plus root/parent files).
-- `cow`: clones tracked files from a clean source checkout using forced filesystem cloning; a physical-copy fallback is forbidden. Git objects are already shared. The source and destination must support clonefile on the same filesystem. Untracked/ignored files are never copied. Tracked secrets remain tracked; remove them from Git before provisioning if needed. Submodules and unusual index entries are deliberately unsupported.
+- `cow`: clones tracked files from a clean source checkout using forced filesystem cloning; a physical-copy fallback is forbidden. Git objects are already shared by the independent alternate store (or by the linked worktree layout). The source and destination must support clonefile on the same filesystem. Untracked/ignored files are never copied. Tracked secrets remain tracked; remove them from Git before provisioning if needed. Submodules and unusual index entries are deliberately unsupported.
 - `full`: explicit ordinary checkout, never an automatic fallback.
 - `auto`: sparse when directories are supplied, otherwise forced CoW. If cloning fails, choose another strategy explicitly.
 
@@ -43,18 +43,18 @@ The dependency command uses pnpm's own content-addressed store, a separate node_
 
 ## Review and cleanup
 
-Workers commit and submit a concise report and test results. Rootbound verifies clean Git status, the original task branch, and ancestry; records the actual commit SHA, not a model-provided hash. The leader reviews the diff and tests, explicitly merges the worker branch into the original project, and accepts only when the submitted commit is an ancestor of the original HEAD. Merge conflicts are left for explicit resolution. Rejected tasks retain the worker and worktree. Release preserves all worktree files and resets task ownership; workers must claim again or explicitly leave before using normal project tools.
+Workers commit and submit a concise report and test results. Rootbound verifies clean Git status, the original task branch, and ancestry; records the actual commit SHA, not a model-provided hash. The leader reviews the diff and tests, fetches the independent worker branch into the original repository and explicitly merges it, and accepts only when the submitted commit is an ancestor of the original HEAD. For the default isolated layout, fetch with `git fetch --no-tags /path/to/worker refs/heads/rootbound-teams/my-team/frontend:refs/heads/rootbound-teams/my-team/frontend`, then merge the named branch. For linked worktrees no fetch is needed. Merge conflicts are left for explicit resolution. Rejected tasks retain the worker and worktree. Release preserves all worktree files and resets task ownership; workers must claim again or explicitly leave before using normal project tools.
 
 ```sh
 rootbound team-workspace remove /path/to/project /path/to/worker
 rootbound project remove /path/to/worker --remove-trust
 ```
 
-Removal refuses dirty, unmerged, ignored-file-containing, unrelated or non-Teams worktrees, and retains the branch. Clean generated files yourself before removing it. Do not remove a workspace with a claimed/submitted task. No automatic deletion or merge occurs.
+Removal refuses dirty, unmerged, ignored-file-containing, unrelated or non-Teams worktrees, and retains any changed branch in the original repository. An isolated workspace with no new commits does not need a source branch. Its source pin is removed only after successful cleanup. Clean generated files yourself before removing it. Do not remove a workspace with a claimed/submitted task. No automatic deletion or merge occurs.
 
 ## Limits and safety
 
-Task routing and reservation prevent accidental concurrent edits; they are not an adversarial security sandbox between chats of the same authorized user. The existing Codex model-free sandbox is the actual permission authority. Tool arguments are scoped to the assigned root and active commands tracked; other features (rescue, Studio editing, local MCP) are blocked in worker tasks because they do not have task-aware mutation semantics. Unenrolled sessions retain normal Rootbound access. Research is a live read-only view, not a historical snapshot. Shared Git refs and package stores are not isolated against malicious commands. Never execute untrusted repository hooks or build scripts.
+Task routing and reservation prevent accidental concurrent edits; they are not an adversarial security sandbox between chats of the same authorized user. The existing Codex model-free sandbox is the actual permission authority. Tool arguments are scoped to the assigned root and active commands tracked; other features (rescue, Studio editing, local MCP) are blocked in worker tasks because they do not have task-aware mutation semantics. Unenrolled sessions retain normal Rootbound access. Research is a live read-only view, not a historical snapshot. The default isolated Git layout separates refs and index. Borrowed objects and package stores are not designed as an adversarial security boundary. The linked layout still shares refs; some Codex builds deny Git metadata writes in linked worktrees. Never execute untrusted repository hooks or build scripts.
 
 The scheduler admits 1–4 buffered commands and an optional bounded FIFO queue; independent workspace roots use separate bounded authority executors. Teams long commands have an additional capacity check and are associated with their originating task. Dashboard timestamps reflect last observed tool activity, not whether ChatGPT is currently generating. The dashboard is an MCP resource, not a separate Studio companion requirement.
 

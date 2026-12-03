@@ -57,7 +57,15 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
     if(relative!==""&&!relative.startsWith(".."+path.sep)&&relative!==".."&&!path.isAbsolute(relative))throw new Error("Teams workspace must not be nested in the original project");
     const common=await realpath(await git(candidate,"rev-parse","--path-format=absolute","--git-common-dir"));
     const mainCommon=await realpath(await git(main,"rev-parse","--path-format=absolute","--git-common-dir"));
-    if (!samePath(root,candidate.root) || !samePath(common,mainCommon)) throw new Error("Workspace is not a worktree of the team project");
+    if(!samePath(root,candidate.root))throw new Error("Workspace must be an exact Git root");
+    if(!samePath(common,mainCommon)){
+      if(!samePath(common,await realpath(path.join(candidate.root,".git"))))throw new Error("Workspace Git metadata is not independent");
+      const source=await realpath(await git(candidate,"config","--local","--get","rootbound.teamsSource"));
+      const pin=await git(candidate,"config","--local","--get","rootbound.teamsPin");
+      const base=await git(candidate,"config","--local","--get","rootbound.teamsBase");
+      if(!samePath(source,main.root)||!/^refs\/rootbound-teams\/pins\/[0-9a-f-]{36}$/.test(pin)||!/^([0-9a-f]{40}|[0-9a-f]{64})$/.test(base))throw new Error("Workspace is not registered to the team project");
+      if(await git(main,"rev-parse",pin)!==base)throw new Error("Workspace base pin is missing or changed");
+    }
     const branch=await git(candidate,"symbolic-ref","--short","HEAD");
     if (!branch.startsWith("rootbound-teams/")) throw new Error("Workspace must use a rootbound-teams/ branch");
     return {candidate,branch};

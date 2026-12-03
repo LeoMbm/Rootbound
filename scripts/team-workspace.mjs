@@ -8,7 +8,7 @@ try {
   else if(action==="create") {
     const maxBytes=process.env.ROOTBOUND_TEAM_WORKSPACE_MAX_BYTES===undefined?null:Number(process.env.ROOTBOUND_TEAM_WORKSPACE_MAX_BYTES);
     const teamMaxBytes=process.env.ROOTBOUND_TEAM_STORAGE_MAX_BYTES===undefined?null:Number(process.env.ROOTBOUND_TEAM_STORAGE_MAX_BYTES);
-    result=await createSmartWorkspace({source,destination,branch,mode:mode??"auto",sparse:directories,maxBytes,teamMaxBytes});
+    result=await createSmartWorkspace({source,destination,branch,mode:mode??"auto",sparse:directories,maxBytes,teamMaxBytes,layout:process.env.ROOTBOUND_TEAM_GIT_LAYOUT??"isolated"});
   } else if(action==="inspect"&&!destination)result=await inspectWorkspace(source);
   else if(action==="deps"&&!branch)result=await installWorkspaceDependencies(source,destination??"clone");
   else if(action==="remove" && destination && !branch) result=await removeSmartWorkspace({source,destination});
