@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, writeFile, readFile, rm, access } from "node:fs/promises";
+import { mkdtemp, mkdir, writeFile, readFile, rm, access, stat } from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
 import { execFileSync } from "node:child_process";
+import { cloneFilesStrict } from "../src/strict-file-clone.mjs";
 import { createSmartWorkspace, removeSmartWorkspace, inspectWorkspace, dependencyInstallArgs } from "../src/smart-workspace.mjs";
 const dir=await mkdtemp(path.join(os.tmpdir(),"rootbound-workspace-"));
 const source=path.join(dir,"source");
@@ -46,7 +47,12 @@ try {
   if(process.platform==="darwin") {
     const cow=path.join(dir,"cow");
     await createSmartWorkspace({source,destination:cow,branch:"rootbound-teams/cow",mode:"cow"});
-    await writeFile(path.join(cow,"src","a.txt"),"changed");
+    const original=path.join(source,"src","a.txt");
+    const cloned=path.join(cow,"src","a.txt");
+    assert.notEqual((await stat(original)).ino,(await stat(cloned)).ino,"CoW must not be a hard link");
+    await assert.rejects(cloneFilesStrict([{source:original,destination:cloned}]),{code:"WORKSPACE_CLONE_FAILED"});
+    assert.equal(await readFile(cloned,"utf8"),"independent","existing clone must never be overwritten");
+    await writeFile(cloned,"changed");
     assert.equal(await readFile(path.join(source,"src","a.txt"),"utf8"),"independent");
     assert.equal(git(cow,"rev-parse","HEAD"),git(source,"rev-parse","HEAD"));
     git(cow,"restore","src/a.txt");

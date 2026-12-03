@@ -27,7 +27,7 @@ rootbound connect /path/to/worker
 
 - `readonly`: no checkout, no extra files. Team research uses the original root.
 - `sparse`: Git cone-mode checkout of specified directories (plus root/parent files).
-- `cow`: clones tracked files from a clean source checkout using forced filesystem cloning; a physical-copy fallback is forbidden. Git objects are already shared by the independent alternate store (or by the linked worktree layout). The source and destination must support clonefile on the same filesystem. Untracked/ignored files are never copied. Tracked secrets remain tracked; remove them from Git before provisioning if needed. Submodules and unusual index entries are deliberately unsupported.
+- `cow`: clones tracked files from a clean source checkout using forced filesystem cloning; a physical-copy fallback is forbidden. On macOS Rootbound compiles a small bundled clonefile(2) helper once per workspace operation with Xcode Command Line Tools (xcrun clang). Node 22's bundled libuv does not implement this Darwin clone path; cp -c is unsuitable because it may silently copy. If compilation or cloning fails, creation aborts and rolls back. Git objects are already shared by the independent alternate store (or by the linked worktree layout). The source and destination must support clonefile on the same filesystem. Untracked/ignored files are never copied. Tracked secrets remain tracked; remove them from Git before provisioning if needed. Submodules and unusual index entries are deliberately unsupported.
 - `full`: explicit ordinary checkout, never an automatic fallback.
 - `auto`: sparse when directories are supplied, otherwise forced CoW. If cloning fails, choose another strategy explicitly.
 

@@ -1,9 +1,9 @@
 import path from "node:path";
-import { constants } from "node:fs";
-import { copyFile, mkdir, lstat, chmod, readlink, symlink, realpath, statfs, readdir } from "node:fs/promises";
+import { mkdir, lstat, chmod, readlink, symlink, realpath, statfs, readdir } from "node:fs/promises";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { resolveGitExecutable } from "./git-executable.mjs";
+import { cloneFilesStrict } from "./strict-file-clone.mjs";
 import { createIsolatedGit,listIsolatedWorkspaces,removeIsolatedGit } from "./isolated-workspace.mjs";
 const exec = promisify(execFile);
 const git = async (cwd, ...args) => (await exec(await resolveGitExecutable(), ["-C",cwd,...args], {
@@ -38,6 +38,7 @@ async function clean(cwd) {
   if ((await git(cwd,"status","--porcelain=v1","-z","--untracked-files=all")).length) throw new Error("Workspace is not clean");
 }
 async function cloneTracked(source,dest,entries) {
+  const files = [];
   for (const entry of entries) {
     const from=path.join(source,entry.relative), to=path.join(dest,entry.relative);
     // Do not traverse symlink ancestors in the source checkout.
@@ -49,11 +50,11 @@ async function cloneTracked(source,dest,entries) {
       await symlink(await readlink(from),to);
     } else {
       if (!info.isFile() || info.isSymbolicLink()) throw new Error("Tracked file differs from index");
-      // FORCE refuses fallback to physical copying on unsupported filesystems.
-      await copyFile(from,to,constants.COPYFILE_FICLONE_FORCE | constants.COPYFILE_EXCL);
-      await chmod(to,entry.mode==="100755"?0o755:0o644);
+      files.push({ source: from, destination: to, mode: entry.mode });
     }
   }
+  await cloneFilesStrict(files);
+  for (const file of files) await chmod(file.destination,file.mode==="100755"?0o755:0o644);
   // Populate only the index; preserve cloned file data.
   await git(dest,"read-tree","HEAD");
   await clean(dest);
