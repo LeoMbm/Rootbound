@@ -58,7 +58,7 @@ async function fingerprint(file,maxFileBytes=DEFAULT_LIMITS.maxFileBytes){
 const equal=(a,b)=>a===null||b===null?a===b:a.sha===b.sha&&a.size===b.size&&a.mode===b.mode;
 function ordered(entries){return Object.fromEntries(Object.entries(entries).sort(([a],[b])=>a<b?-1:a>b?1:0));}
 export function manifestDigest(entries){return createHash("sha256").update(JSON.stringify(ordered(entries))).digest("hex");}
-export async function scanFiles(root,limits=DEFAULT_LIMITS){
+export async function scanFiles(root,limits=DEFAULT_LIMITS,{rejectLinks=false}={}){
   root=await exactRoot(root);
   const entries=Object.create(null),skipped=[],seen=new Set();
   let bytes=0,count=0;
@@ -69,7 +69,7 @@ export async function scanFiles(root,limits=DEFAULT_LIMITS){
       safeFilePath(relative);
       if(++count>limits.maxFiles)throw new Error("Managed workspace entry limit exceeded");
       const file=path.join(directory,dirent.name),st=await lstat(file);
-      if(st.isSymbolicLink()){if(skipped.length<100)skipped.push(relative);continue;}
+      if(st.isSymbolicLink()){if(rejectLinks)throw new Error("Symlink in managed workspace: "+relative);if(skipped.length<100)skipped.push(relative);continue;}
       if(st.isDirectory()){await visit(file,relative+"/");continue;}
       if(!st.isFile())throw new Error("Unsupported special file: "+relative);
       const folded=relative.normalize("NFC").toLowerCase();
@@ -146,7 +146,7 @@ async function installFile(fromRoot,toRoot,relative,expected,limits){
 }
 export async function inspectChangePlan({source,workspace,baseline,limits=DEFAULT_LIMITS}){
   await exactRoot(source);await exactRoot(workspace);
-  const current=await scanFiles(workspace,limits);
+  const current=await scanFiles(workspace,limits,{rejectLinks:true});
   const changes=diffManifests(baseline.entries,current.entries);
   if(changes.length>1000)throw new Error("Too many changed files for one integration (limit 1000)");
   const conflicts=[];

@@ -39,6 +39,15 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
     CREATE TABLE IF NOT EXISTS team_blockers (
       task TEXT PRIMARY KEY REFERENCES tasks(id), reason TEXT NOT NULL, created INTEGER NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS team_workspace_policies (
+      connection TEXT NOT NULL, project_ref TEXT NOT NULL, policy TEXT NOT NULL,
+      PRIMARY KEY(connection,project_ref)
+    );
+    CREATE TABLE IF NOT EXISTS team_managed_workspaces (
+      task TEXT PRIMARY KEY REFERENCES tasks(id), connection TEXT NOT NULL,
+      project_ref TEXT NOT NULL, workspace_ref TEXT NOT NULL UNIQUE,
+      record TEXT NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS team_cleanup_locks (
       workspace TEXT PRIMARY KEY
     );
@@ -62,6 +71,9 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
   tx(() => {
     if (!all("PRAGMA table_info(tasks)").some(column => column.name === "assignee")) db.exec("ALTER TABLE tasks ADD COLUMN assignee TEXT");
     if (!all("PRAGMA table_info(team_commands)").some(column => column.name === "last_status")) db.exec("ALTER TABLE team_commands ADD COLUMN last_status TEXT");
+    const columns=all("PRAGMA table_info(tasks)");
+    if(!columns.some(c=>c.name==="workspace_kind"))db.exec("ALTER TABLE tasks ADD COLUMN workspace_kind TEXT");
+    if(!columns.some(c=>c.name==="submission_digest"))db.exec("ALTER TABLE tasks ADD COLUMN submission_digest TEXT");
   });
   function team(identity, ref) {
     return query("SELECT * FROM teams WHERE id=? AND scope=?", ref, identity.scope) ?? fail("Team not found on this connection");
@@ -110,6 +122,58 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
   }
   return {
     close() { db.close(); },
+    // Local operator/service methods. These are never directly registered as
+    // remote tools; only the bounded provisioning service calls them.
+    setWorkspacePolicy(connection,projectRef,policy) {
+      run("INSERT INTO team_workspace_policies VALUES(?,?,?) ON CONFLICT(connection,project_ref) DO UPDATE SET policy=excluded.policy",connection,projectRef,JSON.stringify(policy));
+    },
+    workspacePolicy(connection,projectRef) {
+      const row=query("SELECT policy FROM team_workspace_policies WHERE connection=? AND project_ref=?",connection,projectRef);
+      return row?JSON.parse(row.policy):null;
+    },
+    workspacePolicies(connection) {
+      return all("SELECT project_ref,policy FROM team_workspace_policies WHERE connection=?",connection).map(r=>({projectRef:r.project_ref,...JSON.parse(r.policy)}));
+    },
+    hasWorkspacePolicies() {return !!query("SELECT 1 FROM team_workspace_policies WHERE json_extract(policy,'$.enabled')=1 LIMIT 1");},
+    managedWorkspace(taskId) {
+      const row=query("SELECT * FROM team_managed_workspaces WHERE task=?",taskId);
+      return row?{...JSON.parse(row.record),taskId:row.task,connection:row.connection,projectRef:row.project_ref,workspaceRef:row.workspace_ref}:null;
+    },
+    managedWorkspaces(connection,projectRef) {
+      return all("SELECT task FROM team_managed_workspaces WHERE connection=? AND project_ref=?",connection,projectRef).map(r=>this.managedWorkspace(r.task));
+    },
+    managedByRef(workspaceRef) {
+      const row=query("SELECT task FROM team_managed_workspaces WHERE workspace_ref=?",workspaceRef);
+      return row?this.managedWorkspace(row.task):null;
+    },
+    saveManagedWorkspace({taskId,connection,projectRef,workspaceRef,...record}) {
+      const old=this.managedWorkspace(taskId);
+      if(old&&(old.connection!==connection||old.projectRef!==projectRef||old.workspaceRef!==workspaceRef))fail("Managed workspace identity cannot change");
+      run("INSERT INTO team_managed_workspaces VALUES(?,?,?,?,?) ON CONFLICT(task) DO UPDATE SET record=excluded.record",taskId,connection,projectRef,workspaceRef,JSON.stringify(record));
+    },
+    assertLeader(identity,ref) {member(identity,ref,true,false);},
+    taskForClaim(identity,ref,taskId) {
+      const t=member(identity,ref,false,false),item=task(ref,taskId);
+      if(t.leader===identity.session)fail("Leader cannot claim tasks");
+      if(item.state!=="pending"||(item.assignee&&item.assignee!==identity.session))fail("Task is not available to this worker");
+      if(JSON.parse(item.deps).some(dep=>task(ref,dep).state!=="accepted"))fail("Task dependencies are not accepted");
+      if(this.active(identity))fail("Finish the current task before claiming another");
+      return publicTask(item);
+    },
+    assertReviewReady(identity,ref,taskId) {
+      member(identity,ref,true,false);
+      const item=task(ref,taskId);
+      if(item.state!=="submitted")fail("Task must be submitted");
+      if(query("SELECT 1 FROM team_criteria WHERE task=? AND state<>'verified'",taskId))fail("Verify every criterion before integration");
+      return publicTask(item);
+    },
+    coordinationEvent(identity,ref,kind,body) {member(identity,ref,false,false);event(identity,ref,kind,body);},
+    addTasks(identity,ref,specs) {
+      return tx(()=>{
+        if(!Array.isArray(specs)||!specs.length||specs.length>16)fail("Batch requires 1–16 tasks");
+        return {tasks:specs.map(spec=>insertTask(identity,ref,spec))};
+      });
+    },
     lookup(identity, ref) { const t = team(identity, ref); return { projectRef: t.project_ref }; },
     list(identity) { return all("SELECT id,name,project_ref AS projectRef FROM teams WHERE scope=? ORDER BY created DESC LIMIT 100", identity.scope); },
     create(identity, { name, projectRef, memberName }) {
@@ -266,7 +330,7 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
       const row = query("SELECT tasks.* FROM tasks JOIN teams ON teams.id=tasks.team WHERE teams.scope=? AND owner=? AND state IN ('claimed','submitted')", identity.scope,identity.session);
       return row ?? null;
     },
-    claim(identity, ref, taskId, workspace, { baseSha = null, branch = null } = {}) {
+    claim(identity, ref, taskId, workspace, { baseSha = null, branch = null, workspaceKind = null } = {}) {
       return tx(() => {
         const t = member(identity,ref);
         const item = task(ref,taskId);
@@ -278,7 +342,7 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
         if (item.mode === "readonly" ? workspace !== t.project_ref : workspace === t.project_ref) fail("Task requires its designated workspace mode");
         if (query("SELECT 1 FROM team_cleanup_locks WHERE workspace=?",workspace)) fail("Workspace already reserved for cleanup");
         if (item.mode === "write" && query("SELECT 1 FROM tasks WHERE workspace=? AND mode='write' AND state IN ('claimed','submitted')",workspace)) fail("Workspace already reserved");
-        run("UPDATE tasks SET state='claimed',owner=?,workspace=?,base_sha=?,branch=? WHERE id=?",identity.session,workspace,baseSha,branch,taskId);
+        run("UPDATE tasks SET state='claimed',owner=?,workspace=?,base_sha=?,branch=?,workspace_kind=? WHERE id=?",identity.session,workspace,baseSha,branch,workspaceKind,taskId);
         event(identity,ref,"claimed",{taskId});
         return publicTask(task(ref,taskId));
       });
@@ -313,26 +377,28 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
         const t = member(identity,ref);
         const item = task(ref,taskId);
         if (item.state !== "claimed" || (item.owner !== identity.session && t.leader !== identity.session)) fail("Release requires the task owner or leader and a claimed task");
-        run("UPDATE tasks SET state='pending',owner=NULL,workspace=NULL,base_sha=NULL,branch=NULL,result=NULL,commit_sha=NULL,review=NULL WHERE id=?",taskId);
+        run("UPDATE tasks SET state='pending',owner=NULL,workspace=NULL,base_sha=NULL,branch=NULL,result=NULL,commit_sha=NULL,review=NULL,workspace_kind=NULL,submission_digest=NULL WHERE id=?",taskId);
         run("UPDATE team_criteria SET state='pending',evidence=NULL,review=NULL WHERE task=?",taskId);
         run("DELETE FROM team_blockers WHERE task=?",taskId);
         event(identity,ref,"released",{taskId,note:bounded(note)});
         return publicTask(task(ref,taskId));
       });
     },
-    submit(identity,ref,taskId,result,commitSha) {
+    submit(identity,ref,taskId,result,commitSha,submissionDigest=null) {
       return tx(() => {
         member(identity,ref);
         const item = task(ref,taskId);
         if (item.owner !== identity.session || item.state !== "claimed") fail("Only the active task owner can submit");
-        if (item.mode === "write" && !/^[0-9a-f]{40,64}$/.test(commitSha ?? "")) fail("Write task requires a commit");
+        if(item.mode==="write"&&item.workspace_kind==="files"){
+          if(!/^[a-f0-9]{64}$/.test(submissionDigest??""))fail("File task requires a verified manifest digest");
+        }else if (item.mode === "write" && !/^[0-9a-f]{40,64}$/.test(commitSha ?? "")) fail("Write task requires a commit");
         if(query("SELECT 1 FROM team_blockers WHERE task=?",taskId))fail("Resolve the blocker before submission");
         if(query("SELECT 1 FROM team_criteria WHERE task=? AND state='pending'",taskId))fail("Report evidence for every criterion before submission");
-        run("UPDATE tasks SET state='submitted',result=?,commit_sha=? WHERE id=?",bounded(result),commitSha ?? null,taskId);
+        run("UPDATE tasks SET state='submitted',result=?,commit_sha=?,submission_digest=? WHERE id=?",bounded(result),commitSha ?? null,submissionDigest,taskId);
         // A write task is reviewed against its final submitted commit, not a
         // previous working-tree observation. Preserve evidence for rechecking.
         if(item.mode==="write")run("UPDATE team_criteria SET state='reported',review=NULL WHERE task=? AND state='verified'",taskId);
-        event(identity,ref,"submitted",{taskId,commitSha:commitSha??null});
+        event(identity,ref,"submitted",{taskId,commitSha:commitSha??null,submissionDigest});
         return publicTask(task(ref,taskId));
       });
     },
