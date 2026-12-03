@@ -30,6 +30,14 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
     );
     CREATE UNIQUE INDEX IF NOT EXISTS team_one_active ON tasks(owner) WHERE state IN ('claimed','submitted');
     CREATE UNIQUE INDEX IF NOT EXISTS team_one_workspace ON tasks(workspace) WHERE mode='write' AND state IN ('claimed','submitted');
+    CREATE TABLE IF NOT EXISTS team_criteria (
+      id TEXT PRIMARY KEY, task TEXT NOT NULL REFERENCES tasks(id), title TEXT NOT NULL,
+      position INTEGER NOT NULL, state TEXT NOT NULL CHECK(state IN ('pending','reported','verified')),
+      evidence TEXT, review TEXT
+    );
+    CREATE TABLE IF NOT EXISTS team_blockers (
+      task TEXT PRIMARY KEY REFERENCES tasks(id), reason TEXT NOT NULL, created INTEGER NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS team_cleanup_locks (
       workspace TEXT PRIMARY KEY
     );
@@ -40,6 +48,7 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
       seq INTEGER PRIMARY KEY AUTOINCREMENT, team TEXT NOT NULL REFERENCES teams(id), actor TEXT NOT NULL,
       kind TEXT NOT NULL, body TEXT NOT NULL, created INTEGER NOT NULL
     );
+    CREATE INDEX IF NOT EXISTS team_events_cursor ON team_events(team,seq);
   `);
   const query = (sql, ...args) => db.prepare(sql).get(...args);
   const all = (sql, ...args) => db.prepare(sql).all(...args);
@@ -55,11 +64,11 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
   function team(identity, ref) {
     return query("SELECT * FROM teams WHERE id=? AND scope=?", ref, identity.scope) ?? fail("Team not found on this connection");
   }
-  function member(identity, ref, leader = false) {
+  function member(identity, ref, leader = false, touch = true) {
     const t = team(identity, ref);
     if (!query("SELECT 1 FROM members WHERE team=? AND session=? AND left_at IS NULL", ref, identity.session)) fail("Join the team first");
     if (leader && t.leader !== identity.session) fail("Only the team leader can perform this operation");
-    run("UPDATE members SET seen=? WHERE team=? AND session=?", now(), ref, identity.session);
+    if (touch) run("UPDATE members SET seen=? WHERE team=? AND session=?", now(), ref, identity.session);
     return t;
   }
   function task(ref, taskId) {
@@ -74,8 +83,8 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
     const assigned = assignee ? query("SELECT name FROM members WHERE team=? AND session=?", t.team, assignee) : null;
     return { ...rest, owner: person?.name ?? null, assignee: assigned?.name ?? null, deps: JSON.parse(t.deps) };
   }
-  function snapshot(identity, ref) {
-    const t = member(identity, ref);
+  function snapshot(identity, ref, touch = true) {
+    const t = member(identity, ref, false, touch);
     return {
       team: { id: t.id, name: t.name, projectRef: t.project_ref, role: t.leader === identity.session ? "leader" : "worker" },
       members: all("SELECT name,seen,session=? AS self,session=? AS leader FROM members WHERE team=? AND left_at IS NULL ORDER BY seen DESC", identity.session, t.leader, ref),
@@ -126,14 +135,18 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
         return {left:true};
       });
     },
-    addTask(identity, ref, { title, brief, mode, deps = [] }) {
+    addTask(identity, ref, { title, brief, mode, deps = [], criteria = [] }) {
       return tx(() => {
         member(identity, ref, true);
         if (!["readonly","write"].includes(mode) || !Array.isArray(deps) || deps.length > 32 || new Set(deps).size !== deps.length) fail("Invalid task mode or dependencies");
         if (query("SELECT count(*) AS n FROM tasks WHERE team=?",ref).n >= 256) fail("Team task limit reached");
         for (const dep of deps) task(ref, dep);
+        if (!Array.isArray(criteria) || criteria.length > 24) fail("At most 24 criteria per task");
+        const titles = criteria.map(value => bounded(value,240));
+        if (new Set(titles).size !== titles.length) fail("Duplicate criteria");
         const taskId = id();
         run("INSERT INTO tasks(id,team,title,brief,mode,deps,state,created) VALUES(?,?,?,?,?,?,?,?)", taskId,ref,bounded(title,200),bounded(brief),mode,JSON.stringify(deps),"pending",now());
+        titles.forEach((title,index) => run("INSERT INTO team_criteria(id,task,title,position,state) VALUES(?,?,?,?,?)",id(),taskId,title,index,"pending"));
         event(identity,ref,"task_created",{taskId});
         return publicTask(task(ref,taskId));
       });
@@ -157,6 +170,82 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
     },
     touch(identity,ref) { member(identity,ref); },
     inspectTask(identity, ref, taskId) { member(identity,ref); return publicTask(task(ref,taskId)); },
+    detail(identity, ref, taskId) {
+      member(identity,ref,false,false);
+      return { ...publicTask(task(ref,taskId)),
+        criteria: all("SELECT * FROM team_criteria WHERE task=? ORDER BY position",taskId),
+        blocker: query("SELECT reason,created FROM team_blockers WHERE task=?",taskId) ?? null };
+    },
+    dashboard(identity,ref,{after=null,taskId=null}={}) {
+      const state=snapshot(identity,ref,false);
+      const criteria=all("SELECT c.* FROM team_criteria c JOIN tasks t ON t.id=c.task WHERE t.team=? ORDER BY c.position",ref);
+      const blockers=new Map(all("SELECT b.* FROM team_blockers b JOIN tasks t ON t.id=b.task WHERE t.team=?",ref).map(b=>[b.task,b]));
+      const states=new Map(state.tasks.map(t=>[t.id,t.state]));
+      const byTask=new Map();
+      for(const c of criteria) {
+        if(!byTask.has(c.task))byTask.set(c.task,[]);
+        byTask.get(c.task).push(c);
+      }
+      const tasks=state.tasks.map(t=>{
+        const list=byTask.get(t.id)??[];
+        const {brief,result,review,...summary}=t;
+        return {...summary,waitingFor:t.deps.filter(dep=>states.get(dep)!=="accepted"),
+          progress:{total:list.length,reported:list.filter(c=>c.state==="reported").length,verified:list.filter(c=>c.state==="verified").length},
+          blocker:blockers.get(t.id)?.reason??null};
+      });
+      const sql="SELECT e.seq,e.kind,e.body,e.created,m.name FROM team_events e JOIN members m ON m.team=e.team AND m.session=e.actor WHERE e.team=?";
+      const raw=after===null?all(sql+" ORDER BY e.seq DESC LIMIT 50",ref).reverse():all(sql+" AND e.seq>? ORDER BY e.seq LIMIT 101",ref,after);
+      const rows=raw.slice(0,100);
+      return {team:state.team,members:state.members,tasks,events:rows.map(e=>({...e,body:JSON.parse(e.body)})),
+        nextCursor:rows.at(-1)?.seq??after??0,hasMore:raw.length>100,at:now(),detail:taskId?this.detail(identity,ref,taskId):null,modelTurnStarted:false};
+    },
+    criterion(identity,ref,taskId,criterionId,action,note) {
+      return tx(()=>{
+        const t=member(identity,ref),item=task(ref,taskId);
+        const c=query("SELECT * FROM team_criteria WHERE id=? AND task=?",criterionId,taskId);
+        if(!c)fail("Criterion not found");
+        const message=bounded(note);
+        if(action==="report"){
+          if(item.owner!==identity.session||item.state!=="claimed"||c.state==="verified")fail("Only the active worker can report an unverified criterion");
+          run("UPDATE team_criteria SET state='reported',evidence=?,review=NULL WHERE id=?",message,criterionId);
+        }else if(action==="verify"||action==="reopen"){
+          if(t.leader!==identity.session||!["claimed","submitted"].includes(item.state))fail("Only the leader can review an active criterion");
+          if(action==="verify"&&c.state!=="reported")fail("Criterion requires reported evidence");
+          if(action==="reopen"&&c.state==="pending")fail("Criterion is already pending");
+          run("UPDATE team_criteria SET state=?,review=? WHERE id=?",action==="verify"?"verified":"pending",message,criterionId);
+        }else fail("Unknown criterion action");
+        event(identity,ref,"criterion_"+action,{taskId,criterionId});
+        return this.detail(identity,ref,taskId);
+      });
+    },
+    blocker(identity,ref,taskId,reason) {
+      return tx(()=>{
+        const t=member(identity,ref),item=task(ref,taskId);
+        if(item.state!=="claimed"||(item.owner!==identity.session&&t.leader!==identity.session))fail("Only the active worker or leader can update a blocker");
+        if(reason===null)run("DELETE FROM team_blockers WHERE task=?",taskId);
+        else run("INSERT INTO team_blockers VALUES(?,?,?) ON CONFLICT(task) DO UPDATE SET reason=excluded.reason,created=excluded.created",taskId,bounded(reason,1000),now());
+        event(identity,ref,reason===null?"blocker_resolved":"blocked",{taskId});
+        return this.detail(identity,ref,taskId);
+      });
+    },
+    transfer(identity,ref,taskId,memberName,note) {
+      return tx(()=>{
+        const t=member(identity,ref,true),item=task(ref,taskId);
+        if(item.state!=="claimed")fail("Only claimed tasks can be transferred");
+        const target=query("SELECT session FROM members WHERE team=? AND name=? AND left_at IS NULL",ref,bounded(memberName,80));
+        if(!target||target.session===t.leader||target.session===item.owner)fail("Choose a different joined worker");
+        if(this.active({scope:identity.scope,session:target.session}))fail("Target worker already has an active task");
+        run("UPDATE tasks SET owner=?,assignee=? WHERE id=?",target.session,target.session,taskId);
+        event(identity,ref,"transferred",{taskId,to:memberName,note:bounded(note)});
+        return this.detail(identity,ref,taskId);
+      });
+    },
+    recordOperation(identity,taskId,{tool,outcome,durationMs,commandId=null,exitCode=null}) {
+      const current=this.active(identity);
+      if(!current||current.id!==taskId)return;
+      if(!/^codex\.[a-z_]+$/.test(tool)||!["ok","failed","started"].includes(outcome))fail("Invalid operation event");
+      event(identity,current.team,"operation",{taskId,tool,outcome,durationMs:Math.max(0,Math.round(durationMs)),commandId,exitCode});
+    },
     active(identity) {
       const row = query("SELECT tasks.* FROM tasks JOIN teams ON teams.id=tasks.team WHERE teams.scope=? AND owner=? AND state IN ('claimed','submitted')", identity.scope,identity.session);
       return row ?? null;
@@ -200,6 +289,8 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
         const item = task(ref,taskId);
         if (item.state !== "claimed" || (item.owner !== identity.session && t.leader !== identity.session)) fail("Release requires the task owner or leader and a claimed task");
         run("UPDATE tasks SET state='pending',owner=NULL,workspace=NULL,base_sha=NULL,branch=NULL,result=NULL,commit_sha=NULL,review=NULL WHERE id=?",taskId);
+        run("UPDATE team_criteria SET state='pending',evidence=NULL,review=NULL WHERE task=?",taskId);
+        run("DELETE FROM team_blockers WHERE task=?",taskId);
         event(identity,ref,"released",{taskId,note:bounded(note)});
         return publicTask(task(ref,taskId));
       });
@@ -210,6 +301,8 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
         const item = task(ref,taskId);
         if (item.owner !== identity.session || item.state !== "claimed") fail("Only the active task owner can submit");
         if (item.mode === "write" && !/^[0-9a-f]{40,64}$/.test(commitSha ?? "")) fail("Write task requires a commit");
+        if(query("SELECT 1 FROM team_blockers WHERE task=?",taskId))fail("Resolve the blocker before submission");
+        if(query("SELECT 1 FROM team_criteria WHERE task=? AND state='pending'",taskId))fail("Report evidence for every criterion before submission");
         run("UPDATE tasks SET state='submitted',result=?,commit_sha=? WHERE id=?",bounded(result),commitSha ?? null,taskId);
         event(identity,ref,"submitted",{taskId});
         return publicTask(task(ref,taskId));
@@ -220,6 +313,7 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
         member(identity,ref,true);
         const item = task(ref,taskId);
         if (item.state !== "submitted" || item.owner === identity.session) fail("Review requires another member's submitted task");
+        if(accept&&query("SELECT 1 FROM team_criteria WHERE task=? AND state<>'verified'",taskId))fail("Verify every criterion before acceptance");
         run("UPDATE tasks SET state=?,review=? WHERE id=?",accept?"accepted":"claimed",bounded(note),taskId);
         event(identity,ref,accept?"accepted":"changes_requested",{taskId});
         return publicTask(task(ref,taskId));
