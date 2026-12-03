@@ -180,6 +180,7 @@ export async function createPublicRuntime({ env = process.env } = {}) {
     async function close() {
       if (closed) return;
       closed = true;
+      createServer.closeScheduler();
       const autopilotDrain = rescueAutopilot?.close() ?? Promise.resolve();
       try { await commandManager?.close(); }
       finally {

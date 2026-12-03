@@ -18,7 +18,7 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
       leader TEXT NOT NULL, created INTEGER NOT NULL, UNIQUE(scope,name)
     );
     CREATE TABLE IF NOT EXISTS members (
-      team TEXT NOT NULL REFERENCES teams(id), session TEXT NOT NULL, name TEXT NOT NULL, seen INTEGER NOT NULL,
+      team TEXT NOT NULL REFERENCES teams(id), session TEXT NOT NULL, name TEXT NOT NULL, seen INTEGER NOT NULL, left_at INTEGER,
       PRIMARY KEY(team,session)
     );
     CREATE TABLE IF NOT EXISTS tasks (
@@ -50,7 +50,7 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
   }
   function member(identity, ref, leader = false) {
     const t = team(identity, ref);
-    if (!query("SELECT 1 FROM members WHERE team=? AND session=?", ref, identity.session)) fail("Join the team first");
+    if (!query("SELECT 1 FROM members WHERE team=? AND session=? AND left_at IS NULL", ref, identity.session)) fail("Join the team first");
     if (leader && t.leader !== identity.session) fail("Only the team leader can perform this operation");
     run("UPDATE members SET seen=? WHERE team=? AND session=?", now(), ref, identity.session);
     return t;
@@ -70,7 +70,7 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
     const t = member(identity, ref);
     return {
       team: { id: t.id, name: t.name, projectRef: t.project_ref, role: t.leader === identity.session ? "leader" : "worker" },
-      members: all("SELECT name,seen,session=? AS self,session=? AS leader FROM members WHERE team=? ORDER BY seen DESC", identity.session, t.leader, ref),
+      members: all("SELECT name,seen,session=? AS self,session=? AS leader FROM members WHERE team=? AND left_at IS NULL ORDER BY seen DESC", identity.session, t.leader, ref),
       tasks: all("SELECT * FROM tasks WHERE team=? ORDER BY created,id", ref).map(publicTask),
       modelTurnStarted: false,
     };
@@ -81,9 +81,11 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
     list(identity) { return all("SELECT id,name,project_ref AS projectRef FROM teams WHERE scope=? ORDER BY created DESC LIMIT 100", identity.scope); },
     create(identity, { name, projectRef, memberName }) {
       return tx(() => {
+        const existing=query("SELECT * FROM teams WHERE scope=? AND name=?",identity.scope,bounded(name,120));
+        if(existing){if(existing.leader!==identity.session||existing.project_ref!==projectRef)fail("Team name already exists");return snapshot(identity,existing.id);}
         const ref = id();
         run("INSERT INTO teams VALUES(?,?,?,?,?,?)", ref, identity.scope, bounded(name,120), projectRef, identity.session, now());
-        run("INSERT INTO members VALUES(?,?,?,?)", ref, identity.session, bounded(memberName,80), now());
+        run("INSERT INTO members(team,session,name,seen) VALUES(?,?,?,?)", ref, identity.session, bounded(memberName,80), now());
         event(identity, ref, "created", {});
         return snapshot(identity, ref);
       });
@@ -92,15 +94,28 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
       return tx(() => {
         team(identity, ref);
         const existing = query("SELECT 1 FROM members WHERE team=? AND session=?", ref, identity.session);
-        if (!existing && query("SELECT count(*) AS n FROM members WHERE team=?", ref).n >= 32) fail("Team member limit reached");
+        if (!existing && query("SELECT count(*) AS n FROM members WHERE team=? AND left_at IS NULL", ref).n >= 32) fail("Team member limit reached");
         if (!existing) {
-          run("INSERT INTO members VALUES(?,?,?,?)", ref, identity.session, bounded(name,80), now());
+          run("INSERT INTO members(team,session,name,seen) VALUES(?,?,?,?) ON CONFLICT(team,session) DO UPDATE SET name=excluded.name,seen=excluded.seen,left_at=NULL", ref, identity.session, bounded(name,80), now());
           event(identity,ref,"joined",{});
         }
         return snapshot(identity, ref);
       });
     },
     status(identity, ref) { return snapshot(identity, ref); },
+    isWorker(identity) {
+      return !!query("SELECT 1 FROM members JOIN teams ON teams.id=members.team WHERE teams.scope=? AND members.session=? AND members.left_at IS NULL AND teams.leader<>members.session",identity.scope,identity.session);
+    },
+    leave(identity,ref) {
+      return tx(()=>{
+        const t=member(identity,ref);
+        if(t.leader===identity.session)fail("Leader cannot leave its team");
+        if(this.active(identity)?.team===ref)fail("Release or finish the active task first");
+        run("UPDATE members SET left_at=? WHERE team=? AND session=?",now(),ref,identity.session);
+        event(identity,ref,"left",{});
+        return {left:true};
+      });
+    },
     addTask(identity, ref, { title, brief, mode, deps = [] }) {
       return tx(() => {
         member(identity, ref, true);

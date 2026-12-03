@@ -45,7 +45,7 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
     return project(teams.lookup(who,teamId).projectRef);
   }
   async function git(workspace,...args) {
-    const result=await authorityExecutor.exec({command:[await resolveGitExecutable(),...args],cwd:workspace.root,access:"readOnly",timeoutMs:15000});
+    const result=await authorityExecutor.exec({command:[await resolveGitExecutable(),"--no-optional-locks",...args],cwd:workspace.root,access:"readOnly",timeoutMs:15000});
     if(result.exitCode!==0 || result.stdoutTruncated || result.stderrTruncated) throw new Error("Git validation failed: "+args[0]);
     return result.stdout.trim();
   }
@@ -53,6 +53,8 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
     const candidate=await project(ref);
     if (samePath(main.root,candidate.root)) throw new Error("Write tasks require a separate authorized workspace");
     const root=await realpath(await git(candidate,"rev-parse","--show-toplevel"));
+    const relative=path.relative(main.root,root);
+    if(relative!==""&&!relative.startsWith(".."+path.sep)&&relative!==".."&&!path.isAbsolute(relative))throw new Error("Teams workspace must not be nested in the original project");
     const common=await realpath(await git(candidate,"rev-parse","--path-format=absolute","--git-common-dir"));
     const mainCommon=await realpath(await git(main,"rev-parse","--path-format=absolute","--git-common-dir"));
     if (!samePath(root,candidate.root) || !samePath(common,mainCommon)) throw new Error("Workspace is not a worktree of the team project");
@@ -74,9 +76,15 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
   // accidental cross-task operations; it is not a replacement sandbox.
   async function invoke(name,args,ctx,handler) {
     const meta=ctx?.mcpReq?._meta??ctx?._meta;
-    if (!meta?.["openai/session"] || !meta?.["openai/subject"]) return handler(args,ctx);
+    if (!meta?.["openai/session"] || !meta?.["openai/subject"]) {
+      if(commandControls.has(name)&&teams.commandOwner(args.commandId))return typedToolResponse(()=>{throw new Error("Team command requires ChatGPT session metadata");},{operation:name});
+      return handler(args,ctx);
+    }
     let who;
-    try { who=await identity(ctx); } catch { return handler(args,ctx); }
+    try { who=await identity(ctx); } catch(error) {
+      if(commandControls.has(name)&&teams.commandOwner(args.commandId))return typedToolResponse(()=>{throw error;},{operation:name});
+      return handler(args,ctx);
+    }
     return guarded(who,name,args,ctx,handler);
   }
   async function guarded(who,name,args,ctx,handler) {
@@ -93,7 +101,10 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
       }
       return handler(args,ctx);
     }
-    if(!task) return handler(args,ctx);
+    if(!task) {
+      if(teams.isWorker(who)&&name!=="codex.workspace_list")return typedToolResponse(()=>{throw new Error("Claim a Teams task or leave the team before using project tools");},{operation:name});
+      return handler(args,ctx);
+    }
     let acquired=false;
     try {
       if(!readonlyTools.has(name)&&!writeTools.has(name)) throw new Error("This tool is unavailable during an active Teams task; use the assigned workspace tools");
@@ -129,8 +140,8 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
     tool("team.create","Create a persistent model-free team for an already authorized project.",obj({name:label,projectRef,memberName:label}),async(who,args)=>{
       await project(args.projectRef);return teams.create(who,args);
     });
-    tool("team.join","Join an existing team from a separate ChatGPT conversation.",obj({...teamField,name:label}),async(who,{teamId,name})=>{
-      await authorizedTeam(who,teamId);return teams.join(who,teamId,name);
+    tool("team.join","Join an existing team from a separate ChatGPT conversation.",obj({...teamField,name:label.optional(),leave:z.boolean().default(false)}),async(who,{teamId,name,leave})=>{
+      await authorizedTeam(who,teamId);if(leave)return teams.leave(who,teamId);if(!name)throw new Error("Joining requires a member name");return teams.join(who,teamId,name);
     });
     server.registerResource("Rootbound Teams",uri,{title:"Rootbound Teams",mimeType:"text/html;profile=mcp-app"},async()=>({contents:[{uri,mimeType:"text/html;profile=mcp-app",text:readFileSync(new URL("./teams-widget.html",import.meta.url),"utf8")}]}));
     tool("team.status","Discover teams or inspect a joined team's task board and members. Last seen is not model activity.",obj({teamId:ref.optional()}),async(who,{teamId})=>{
@@ -151,6 +162,8 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
     tool("team.claim","Atomically claim an available task. Write tasks require an already connected, separate Teams worktree. Read-only tasks use the original project.",obj({...teamField,taskId:ref,workspaceRef:projectRef.optional()}),async(who,{teamId,taskId,workspaceRef})=>{
       const main=await authorizedTeam(who,teamId);
       const item=teams.inspectTask(who,teamId,taskId);
+      const current=teams.active(who);
+      if(current?.id===taskId && current.state==="claimed" && (item.mode==="readonly"||workspaceRef===current.workspace)) return item;
       if(item.mode==="readonly") return teams.claim(who,teamId,taskId,main.projectRef);
       if(!workspaceRef) throw new Error("Create and connect a smart workspace locally before claiming a write task");
       return exclusive(taskId,async()=>{
@@ -165,7 +178,9 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
       const main=await authorizedTeam(who,teamId);
       return exclusive(taskId,async()=>{
         const current=teams.active(who);
-        if(!current||current.id!==taskId||current.team!==teamId||current.state!=="claimed") throw new Error("Task is not claimed by this session");
+        if(!current||current.id!==taskId||current.team!==teamId) throw new Error("Task is not claimed by this session");
+        if(current.state==="submitted"&&current.result===result.trim())return teams.inspectTask(who,teamId,taskId);
+        if(current.state!=="claimed")throw new Error("Task is already submitted");
         let commit=null;
         if(current.mode==="write"){
           const {candidate,branch}=await worktree(main,current.workspace);

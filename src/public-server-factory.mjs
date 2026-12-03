@@ -45,7 +45,7 @@ export function createPublicServerFactory({ executor, authorityExecutor, publicC
     bindingRef: bindingRefSchema.describe("Optional opaque continuity binding. When supplied, Rootbound scopes execution to the bound project and journals redacted command metadata for the next continuity checkpoint."),
   }).strict();
 
-  return function createServer(requestContext = {}) {
+  function createServer(requestContext = {}) {
     const connectionFallbackKey = requestContext?.requestInfo ? null : `mcp-connection:${randomUUID()}`;
     const getSessionKey = (ctx) => teamsRuntime?.isScopedCall() ? null : requestContext?.requestInfo
       ? null
@@ -114,5 +114,7 @@ export function createPublicServerFactory({ executor, authorityExecutor, publicC
       context: publicContext, authorityExecutor, projectAccessProvider, paths: statePaths,
     });
     return mcpServer;
-  };
+  }
+  createServer.closeScheduler = () => scheduler.close();
+  return createServer;
 }
