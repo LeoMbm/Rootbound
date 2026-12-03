@@ -32,7 +32,7 @@ export async function enableManagedPolicy({teams,store,access,source,allowCopy=f
   const registered=store.getProject(ref);
   if(!registered?.trusted||!access.projectRefs.includes(ref))throw new Error("Connect and trust this project before enabling Teams");
   const old=teams.workspacePolicy(access.connectionId,ref);
-  const parent=path.join(path.dirname(root),".rootbound-teams-"+ref.slice(8));
+  const parent=path.join(path.dirname(root),".rootbound-teams-"+ref.slice(8)+"-"+access.connectionId.slice(-12));
   if(old){
     if(old.source!==root||old.parent!==parent||!sameDirectory(await exactDirectory(parent),old.parentIdentity))throw new Error("Existing managed workspace parent changed; inspect it locally");
   }else await mkdir(parent,{mode:0o700});
@@ -97,7 +97,7 @@ export function createManagedWorkspaceService({teams,store,paths,projectAccessPr
         let record=teams.managedWorkspace(task.id);
         if(record){
           validateRecord(record,main,policy,access);
-          if(record.status!=="ready")throw new Error("Previous managed workspace setup was interrupted; preserve and inspect it locally");
+          if(record.status!=="ready")throw new Error("Previous managed workspace setup was interrupted; inspect with rootbound teams status and recover locally");
           if(!sameDirectory(await exactDirectory(record.root),record.rootIdentity))throw new Error("Managed workspace root was replaced");
           // Do not silently restore a revoked workspace grant.
           if(!access.projectRefs.includes(record.workspaceRef)||!store.getProject(record.workspaceRef)?.trusted)throw new Error("Managed workspace access revoked");
@@ -127,7 +127,9 @@ export function createManagedWorkspaceService({teams,store,paths,projectAccessPr
         }catch(error){
           // Keep the reservation/record for explicit local inspection. Never
           // delete a pre-existing directory or silently reclaim a task root.
-          teams.saveManagedWorkspace({...record,error:String(error.message).slice(0,1000)});
+          let absent=false;try{await lstat(root);}catch(e){if(e.code==="ENOENT")absent=true;}
+          if(absent&&record.status==="provisioning")teams.forgetManagedReservation(task.id,record.workspaceRef);
+          else teams.saveManagedWorkspace({...record,error:String(error.message).slice(0,1000)});
           throw error;
         }
       });
@@ -170,7 +172,7 @@ export function createManagedWorkspaceService({teams,store,paths,projectAccessPr
           try{
             const j=JSON.parse(await readFile(path.join(journal,"journal.json"),"utf8"));
             if(j.status==="rolled_back"){record.integration.status="rolled_back";teams.saveManagedWorkspace(record);}
-          }catch{}
+          }catch(e){if(e.code==="ENOENT"){record.integration.status="not_applied";teams.saveManagedWorkspace(record);}}
           throw error;
         }
       });

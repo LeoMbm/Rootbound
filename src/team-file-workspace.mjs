@@ -8,7 +8,7 @@ export const DEFAULT_LIMITS = Object.freeze({ maxFiles: 30000, maxBytes: 4 * 102
 const excluded = new Set([".git",".hg",".svn",".codex",".rootbound",".ssh",".aws",".gnupg",".npmrc",".netrc",".pypirc","node_modules",".next",".nuxt",".turbo",".cache",".venv","__pycache__","coverage","dist","build","target",".ds_store"]);
 function skip(name) {
   const lower=name.toLowerCase();
-  return excluded.has(lower)||lower===".env"||lower.startsWith(".env.")||/\.(pem|key|p12|pfx|keystore)$/.test(lower);
+  return excluded.has(lower)||lower.startsWith(".rootbound-stage-")||lower.startsWith(".rootbound-teams-")||lower===".env"||lower.startsWith(".env.")||/\.(pem|key|p12|pfx|keystore)$/.test(lower);
 }
 export function safeFilePath(value) {
   if(typeof value!=="string"||!value||value.length>4096||value.includes("\\")||value.includes("\0")||path.isAbsolute(value)||
@@ -47,7 +47,10 @@ async function fingerprint(file,maxFileBytes=DEFAULT_LIMITS.maxFileBytes){
   const handle=await open(file,constants.O_RDONLY|(constants.O_NOFOLLOW??0));
   try{
     const before=await handle.stat();
-    if(!before.isFile()||before.dev!==st.dev||before.ino!==st.ino)throw new Error("File changed while opening");
+    if(!before.isFile()||before.size!==st.size||before.mtimeMs!==st.mtimeMs||
+      (process.platform!=="win32"&&(before.dev!==st.dev||before.ino!==st.ino)))throw new Error("File changed while opening");
+    const opened=await lstat(file);
+    if(!opened.isFile()||opened.isSymbolicLink()||opened.size!==before.size||opened.mtimeMs!==before.mtimeMs)throw new Error("File changed while opening");
     const hash=createHash("sha256");
     for await(const chunk of handle.createReadStream({autoClose:false}))hash.update(chunk);
     const after=await handle.stat();
@@ -136,11 +139,13 @@ export async function provisionFileWorkspace({source,destination,limits=DEFAULT_
 async function currentAt(root,relative,limits){return fingerprint(await targetPath(root,relative),limits.maxFileBytes);}
 async function installFile(fromRoot,toRoot,relative,expected,limits){
   const source=await targetPath(fromRoot,relative),dest=await targetPath(toRoot,relative,{parents:true});
+  if(!equal(await fingerprint(source,limits.maxFileBytes),expected))throw new Error("Input differs from reviewed content");
   const temp=path.join(path.dirname(dest),".rootbound-stage-"+randomUUID());
   try{
     await copyFile(source,temp,constants.COPYFILE_EXCL);
     await chmod(temp,expected.mode);
     if(!equal(await fingerprint(temp,limits.maxFileBytes),expected))throw new Error("Staged content differs from reviewed content");
+    const staged=await open(temp,"r");try{await staged.sync();}finally{await staged.close();}
     await rename(temp,dest);
   }finally{await unlink(temp).catch(e=>{if(e.code!=="ENOENT")throw e;});}
 }

@@ -151,6 +151,10 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
       if(old&&(old.connection!==connection||old.projectRef!==projectRef||old.workspaceRef!==workspaceRef))fail("Managed workspace identity cannot change");
       run("INSERT INTO team_managed_workspaces VALUES(?,?,?,?,?) ON CONFLICT(task) DO UPDATE SET record=excluded.record",taskId,connection,projectRef,workspaceRef,JSON.stringify(record));
     },
+    forgetManagedReservation(taskId,workspaceRef) {
+      const record=this.managedWorkspace(taskId);
+      if(record?.workspaceRef===workspaceRef&&record.status==="provisioning")run("DELETE FROM team_managed_workspaces WHERE task=?",taskId);
+    },
     assertLeader(identity,ref) {member(identity,ref,true,false);},
     taskForClaim(identity,ref,taskId) {
       const t=member(identity,ref,false,false),item=task(ref,taskId);

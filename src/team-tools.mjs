@@ -239,7 +239,7 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
       if(args.action==="assign") return teams.assign(who,args.teamId,args.taskId,args.memberName);
       return exclusive(args.taskId,()=>teams.release(who,args.teamId,args.taskId,args.note));
     },false,interactiveMeta);
-    tool("team.claim","Atomically claim an available task, optionally choosing the next eligible task and an authorized clean workspace automatically. Read-only tasks use the original project. Call team.inspect for the brief and criteria, then report evidence using team.control before submitting.",obj({...teamField,taskId:ref.optional(),workspaceRef:projectRef.optional()}),async(who,{teamId,taskId,workspaceRef})=>{
+    tool("team.claim","Atomically claim a task; automatically provision a locally authorized isolated workspace for write work if enabled. No Git commit is required for file-snapshot tasks. Read-only tasks use the original project. Inspect the brief and criteria, report evidence and submit.",obj({...teamField,taskId:ref.optional(),workspaceRef:projectRef.optional()}),async(who,{teamId,taskId,workspaceRef})=>{
       const main=await authorizedTeam(who,teamId);
       const current=teams.active(who);
       taskId=taskId??(current?.team===teamId?current.id:teams.available(who,teamId)[0]?.id);
@@ -252,7 +252,8 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
         if(!workspaceRef&&managedWorkspaces&&await managedWorkspaces.enabled(main)){
           const record=await managedWorkspaces.provision(main,item);
           await project(record.workspaceRef);
-          return teams.claim(who,teamId,taskId,record.workspaceRef,{baseSha:record.baseline.digest,workspaceKind:"files"});
+          const claimed=teams.claim(who,teamId,taskId,record.workspaceRef,{baseSha:record.baseline.digest,workspaceKind:"files"});
+          return {...claimed,workspaceRoot:record.root,isolation:record.mode,skippedPaths:record.baseline.skipped,submissionInstructions:"Edit in the assigned workspace. No Git commit required; report evidence and call team.submit."};
         }
         const validate=async(ref)=>{
           const {candidate,branch}=await worktree(main,ref);
@@ -272,7 +273,7 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
         throw new Error("No eligible workspace. Enable automatic workspaces once with rootbound teams enable PROJECT, or connect a manual Git workspace.");
       });
     });
-    tool("team.submit","Submit evidence and test results. For a write task the server independently verifies a clean worktree and records its HEAD commit.",obj({...teamField,taskId:ref,result:body}),async(who,{teamId,taskId,result})=>{
+    tool("team.submit","Submit evidence and test results. Managed file tasks are fingerprinted automatically; traditional Git tasks require a clean committed worktree.",obj({...teamField,taskId:ref,result:body}),async(who,{teamId,taskId,result})=>{
       const main=await authorizedTeam(who,teamId);
       return exclusive(taskId,async()=>{
         const current=teams.active(who);
@@ -296,7 +297,7 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
         return teams.submit(who,teamId,taskId,result,commit);
       });
     });
-    tool("team.review","Leader requests changes or accepts work. Acceptance of write tasks requires its submitted commit already merged into the team project.",obj({...teamField,taskId:ref,accept:z.boolean(),note:body}),async(who,{teamId,taskId,accept,note})=>{
+    tool("team.review","Leader requests changes or accepts work. Managed file tasks must be integrated and verified; traditional Git tasks require their submitted commit merged.",obj({...teamField,taskId:ref,accept:z.boolean(),note:body}),async(who,{teamId,taskId,accept,note})=>{
       const main=await authorizedTeam(who,teamId);
       return exclusive(taskId,async()=>{
         const item=teams.inspectTask(who,teamId,taskId);
