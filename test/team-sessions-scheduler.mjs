@@ -11,6 +11,7 @@ assert.throws(() => teamIdentity({}, "connection"));
 assert.throws(() => teamIdentity(ctx("a"), null));
 const scheduler = createCommandScheduler({ concurrency: 2, queueLimit: 2 });
 const r1 = await scheduler.acquire(), r2 = await scheduler.acquire();
+assert.deepEqual(scheduler.snapshot(),{concurrency:2,active:2,queued:0,queueLimit:2});
 let order = [];
 const third = scheduler.acquire().then(r => { order.push(3); return r; });
 const fourth = scheduler.acquire().then(r => { order.push(4); return r; });

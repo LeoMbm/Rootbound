@@ -34,7 +34,7 @@ export function createPublicServerFactory({ executor, authorityExecutor, publicC
   if (!stateStore) throw new Error("Rootbound public server requires stateStore");
   if (!Number.isInteger(maxConcurrent) || maxConcurrent < 1 || maxConcurrent > 4) throw new Error("maxConcurrent must be an integer between 1 and 4");
   const scheduler = createCommandScheduler({ concurrency: maxConcurrent, queueLimit });
-  const teamsRuntime = teamStore ? createTeamsRuntime({ teams: teamStore, store: stateStore, projectAccessProvider, authorityExecutor, maxConcurrent }) : null;
+  const teamsRuntime = teamStore ? createTeamsRuntime({ teams: teamStore, store: stateStore, projectAccessProvider, authorityExecutor, maxConcurrent, commandCapacity: () => scheduler.snapshot() }) : null;
 
   const commandSchema = z.object({
     command: z.array(z.string().max(32_768)).min(1).max(128).describe("argv vector passed to official Codex command/exec under the locally resolved Codex permission profile"),

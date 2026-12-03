@@ -69,6 +69,7 @@ try{
   assert.equal(submitted.commit_sha,git(work,"rev-parse","HEAD"));
   const gitEvidence=await ok("leader","team.inspect",{teamId,taskId,gitEvidence:true});
   assert.deepEqual(gitEvidence.git.changedPaths,["a.txt"]);
+  assert.match(gitEvidence.git.diff,/changed/);
   const radar=await ok("leader","team.scan",{teamId,kind:"conflicts"});
   assert.equal(radar.items[0].changedCount,1);
   assert.equal(radar.incomplete,false);

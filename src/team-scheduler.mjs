@@ -38,6 +38,7 @@ export function createCommandScheduler({concurrency=1,queueLimit=0}={}) {
         signal?.addEventListener("abort",cancel,{once:true});
       });
     },
+    snapshot(){return {concurrency,active,queued:queue.length,queueLimit};},
     close(){
       closed=true;
       for(const waiter of queue.splice(0)){waiter.detach();waiter.reject(new Error("Command scheduler is closed"));}

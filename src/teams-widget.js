@@ -8,10 +8,10 @@
   const panel=(title,...n)=>box("panel",el("h2",title),...n);
   const muted=text=>el("p",text,"muted"),empty=text=>el("p",text,"empty");
   const time=t=>t?new Date(t).toLocaleTimeString([],{hour:"2-digit",minute:"2-digit",second:"2-digit"}):"—";
-  let data=null,events=[],cursor=0,selected=null,detail=null,gitInfo=null,scanInfo=null,tab="overview",form=null,activityFilter="all";
-  let ready=false,legacy=false,closed=false,paused=false,busy=false,writing=false,refreshQueued=false,timer=null,failures=0,errorText="",mode="inline",modes=[],sequence=0;
+  let data=null,events=[],cursor=0,selected=null,detail=null,gitInfo=null,scanInfo=null,tab="overview",form=null,activityFilter="all",newEvents=0;
+  let ready=false,legacy=false,closed=false,paused=false,busy=false,writing=false,refreshQueued=false,intersecting=true,timer=null,failures=0,errorText="",mode="inline",modes=[],sequence=0;
   const pending=new Map(),active=new Set(["starting","running","stopping"]);
-  const views=[["overview","Overview"],["tasks","Tasks"],["activity","Activity"],["review","Review"],["resources","Resources"]];
+  const views=[["overview","Overview"],["tasks","Tasks"],["activity","Activity"],["review","Review"],["dependencies","Dependencies"],["resources","Resources"]];
   function request(method,params,timeout=30000){
     return new Promise((resolve,reject)=>{
       if(closed)return reject(new Error("Widget closed"));
@@ -23,7 +23,7 @@
   }
   function unpack(result){const value=result?.structuredContent??result;if(result?.isError||value?.error)throw new Error(value?.error||"Tool call failed");if(!value||typeof value!=="object")throw new Error("Missing structured response");return value;}
   async function call(name,args){
-    if(ready)return unpack(await request("tools/call",{name,arguments:args}));
+    if(ready)return unpack(await request("tools/call",{name,arguments:args},name==="team.scan"?120000:30000));
     if(legacy&&window.openai?.callTool)return unpack(await window.openai.callTool(name,args));
     throw new Error("Direct calls unavailable. Ask ChatGPT to show team status.");
   }
@@ -46,17 +46,17 @@
   async function display(next){try{const result=ready?await request("ui/request-display-mode",{mode:next}):await window.openai?.requestDisplayMode?.({mode:next});if(result?.mode)hostContext({displayMode:result.mode});}catch(e){notice(e.message);}}
   function schedule(){
     clearTimeout(timer);
-    if(closed||paused||document.hidden||!data?.team||!(ready||legacy))return;
+    if(closed||paused||document.hidden||!intersecting||!data?.team||!(ready||legacy))return;
     const working=data.tasks.some(t=>t.state==="claimed"||t.operation||t.commands?.some(c=>active.has(c.status)));
     timer=setTimeout(()=>refresh(),failures?Math.min(60000,5000*2**failures):working?5000:15000);
   }
   function ingest(payload,reset=false){
     if(!payload?.team){data=payload;events=[];cursor=0;selected=null;detail=null;render(true);return;}
     const changed=data?.team?.id!==payload.team.id;
-    if(changed||reset){events=[];cursor=0;selected=null;detail=null;gitInfo=null;scanInfo=null;form=null;}
+    if(changed||reset){events=[];cursor=0;selected=null;detail=null;gitInfo=null;scanInfo=null;form=null;newEvents=0;}
     data={...payload,tasks:payload.tasks||[],members:payload.members||[]};
     const known=new Set(events.map(e=>e.seq));
-    for(const e of payload.events||[])if(!known.has(e.seq)){events.push(e);known.add(e.seq);}
+    for(const e of payload.events||[])if(!known.has(e.seq)){events.push(e);known.add(e.seq);if(!changed&&!reset&&tab!=="activity"&&["joined","blocked","submitted","transferred","changes_requested"].includes(e.kind))newEvents++;}
     events.sort((a,b)=>a.seq-b.seq);events=events.slice(-250);cursor=Math.max(cursor,payload.nextCursor||0);
     if(payload.detail?.id===selected)detail=payload.detail;
     if(selected&&!data.tasks.some(t=>t.id===selected)){selected=null;detail=null;}
@@ -64,7 +64,7 @@
     render(changed||reset);
   }
   async function refresh(force=false){
-    if(closed||!data?.team||(!force&&(paused||document.hidden)))return;
+    if(closed||!data?.team||(!force&&(paused||document.hidden||!intersecting)))return;
     if(busy||writing){if(force)refreshQueued=true;return;}
     const teamId=data.team.id;busy=true;connection();
     try{
@@ -95,12 +95,16 @@
   }
   function overview(){
     const attention=data.tasks.filter(t=>t.blocker||t.state==="submitted"||t.workspaceAuthorized===false);
-    const alerts=panel("Needs attention",...(attention.length?attention.map(taskRow):[empty("No blockers or submitted tasks.")]));
+    const visibleAttention=mode==="pip"?attention.slice(0,3):attention;
+    const alerts=panel("Needs attention",...(visibleAttention.length?visibleAttention.map(taskRow):[empty("No blockers or submitted tasks.")]));
+    if(attention.length>visibleAttention.length)alerts.append(muted((attention.length-visibleAttention.length)+" more · expand to see all"));
     const members=panel("Members");
-    for(const m of data.members){
+    const displayed=mode==="pip"?data.members.filter(m=>data.tasks.some(t=>t.owner===m.name&&["claimed","submitted"].includes(t.state))).slice(0,4):data.members;
+    for(const m of displayed){
       const tasks=data.tasks.filter(t=>t.owner===m.name&&["claimed","submitted"].includes(t.state));
       members.append(item(row(group(el("h3",m.name+(m.self?" (you)":"")),muted((m.leader?"Leader":"Worker")+" · last observed "+time(m.seen))),el("span",tasks.length?"Assigned":m.leader?"Coordinator":"No active task","status muted")),...tasks.map(taskRow)));
     }
+    if(mode==="pip")members.append(muted(data.members.length+" total members · expand for full roster"));
     return box(mode==="pip"?"stack":"columns",alerts,members);
   }
   function timeline(){
@@ -167,7 +171,7 @@
     if(t.branch)n.append(item(el("h3","Git evidence"),el("p",t.branch,"mono"),muted(d.commit_sha||"No submitted commit"),btn("Inspect committed changes",async()=>{
       try{const id=t.id,result=await call("team.inspect",{teamId:data.team.id,taskId:id,gitEvidence:true});if(selected===id){gitInfo=result;render(true);}}catch(e){notice(e.message);}
     })));
-    if(gitInfo?.id===t.id&&gitInfo.git)n.append(item(muted("Observed HEAD · "+gitInfo.git.head),muted(gitInfo.git.dirty?"Uncommitted changes present":"Clean at inspection"),el("pre",gitInfo.git.stats||"No committed changes","scrolltext")));
+    if(gitInfo?.id===t.id&&gitInfo.git)n.append(item(muted("Observed HEAD · "+gitInfo.git.head),muted(gitInfo.git.dirty?"Uncommitted changes present":"Clean at inspection"),el("pre",gitInfo.git.stats||"No committed changes","scrolltext"),el("pre",gitInfo.git.diff||"No committed diff","scrolltext"),...(gitInfo.git.diffTruncated?[muted("Diff preview truncated; inspect full diff in ChatGPT.")]:[])));
     const controls=box("actions"),workers=data.members.filter(m=>!m.leader).map(m=>m.name);
     if(leader&&t.state==="pending")controls.append(btn("Assign",()=>openForm({kind:"assign",taskId:t.id,options:["",...workers]})));
     if(t.state==="claimed"&&(leader||owner)){
@@ -190,8 +194,18 @@
     if(!review&&data.team.role==="leader"){list.append(btn("Add workflow template",()=>openForm({kind:"template",options:["research","delivery","audit"]})));if(form?.kind==="template")list.append(formView());}
     return box("columns",list,inspector());
   }
+  function dependencies(){
+    const n=panel("Dependency lanes",muted("Tasks are grouped by prerequisite depth. Select a task or its prerequisite to inspect it."));
+    const byId=new Map(data.tasks.map(t=>[t.id,t])),depths=new Map();
+    function depth(t){if(depths.has(t.id))return depths.get(t.id);const d=t.deps?.length?1+Math.max(...t.deps.filter(id=>byId.has(id)).map(id=>depth(byId.get(id))),0):0;depths.set(t.id,d);return d;}
+    const lanes=new Map();for(const t of data.tasks){const d=depth(t);if(!lanes.has(d))lanes.set(d,[]);lanes.get(d).push(t);}
+    const graph=box("lanes");
+    for(const [d,tasks] of [...lanes].sort((a,b)=>a[0]-b[0])){const lane=panel(d===0?"Independent":"Stage "+(d+1));for(const t of tasks){const node=item(row(group(btn(t.title,()=>choose(t.id),"link")),status(t)));for(const dep of t.deps||[]){const parent=byId.get(dep);if(parent)node.append(row(muted("←"),btn(parent.title,()=>choose(parent.id),"link")));}lane.append(node);}graph.append(lane);}
+    if(!lanes.size)n.append(empty("No tasks yet."));else n.append(graph);return n;
+  }
   function resources(){
     const n=panel("Workspace & execution",muted("Configured capacity: "+(data.capacity?.configured??"—")+" · tracked active long commands: "+(data.capacity?.activeTeamCommands??"—")));
+    if(data.capacity?.buffered){const b=data.capacity.buffered;n.append(muted("Runtime buffered commands: "+b.active+"/"+b.concurrency+" active · "+b.queued+"/"+b.queueLimit+" queued"));}
     for(const t of data.tasks.filter(t=>t.workspace)){
       const line=item(row(group(el("h3",t.title),muted(t.mode==="readonly"?"Original checkout · read-only":t.branch||t.workspace)),status(t)));
       for(const c of t.commands||[])line.append(muted(c.id+" · "+c.status+(c.exitCode!=null?" · exit "+c.exitCode:"")));n.append(line);
@@ -235,18 +249,19 @@
     }
     const metrics=$("metrics");metrics.replaceChildren();
     for(const [v,l] of [[data.members.length,"Members"],[data.tasks.filter(t=>t.state==="claimed").length,"Claimed"],[data.tasks.filter(t=>t.blocker||t.state==="submitted").length,"Need attention"],[data.tasks.filter(t=>t.state==="accepted").length+"/"+data.tasks.length,"Accepted"]])metrics.append(box("metric",el("b",v),muted(l)));
-    const nav=$("tabs");nav.replaceChildren();for(const [key,label] of views){const b=btn(label,()=>{tab=key;form=null;render(true);});b.setAttribute("aria-selected",String(tab===key));nav.append(b);}
-    body.append(mode==="pip"||tab==="overview"?overview():tab==="activity"?timeline():tab==="resources"?resources():tasksView(tab==="review"));
+    const nav=$("tabs");nav.replaceChildren();for(const [key,label] of views){const b=btn(key==="activity"&&newEvents?label+" · "+newEvents:label,()=>{tab=key;form=null;if(key==="activity")newEvents=0;if(key==="review"&&data.tasks.find(t=>t.id===selected)?.state!=="submitted"){selected=null;detail=null;gitInfo=null;}render(true);});b.setAttribute("aria-selected",String(tab===key));nav.append(b);}
+    body.append(mode==="pip"||tab==="overview"?overview():tab==="activity"?timeline():tab==="dependencies"?dependencies():tab==="resources"?resources():tasksView(tab==="review"));
   }
   $("refresh").addEventListener("click",()=>refresh(true));$("pause").addEventListener("click",()=>{paused=!paused;connection();if(paused)clearTimeout(timer);else refresh(true);});
   $("expand").addEventListener("click",()=>display(mode==="fullscreen"?"inline":"fullscreen"));$("pip").addEventListener("click",()=>display(mode==="pip"?"inline":"pip"));
   document.addEventListener("visibilitychange",()=>{if(document.hidden)clearTimeout(timer);else refresh();});
+  if(typeof IntersectionObserver==="function"){const observer=new IntersectionObserver(entries=>{intersecting=entries.some(e=>e.isIntersecting);if(!intersecting)clearTimeout(timer);else schedule();});observer.observe(document.querySelector("main"));window.addEventListener("pagehide",()=>observer.disconnect(),{once:true});}
   function teardown(){closed=true;clearTimeout(timer);for(const p of pending.values()){clearTimeout(p.deadline);p.reject(new Error("Widget closed"));}pending.clear();}
   window.addEventListener("pagehide",teardown);
   window.addEventListener("message",e=>{
     if(e.source!==window.parent||e.data?.jsonrpc!=="2.0")return;const m=e.data;
     if(pending.has(m.id)&&!m.method){const p=pending.get(m.id);pending.delete(m.id);clearTimeout(p.deadline);if(m.error)p.reject(new Error(m.error.message||"Host request failed"));else p.resolve(m.result);return;}
-    if(m.method==="ui/notifications/tool-result"){try{ingest(unpack(m.params),true);schedule();}catch(e){notice(e.message);}}
+    if(m.method==="ui/notifications/tool-result"){try{const payload=unpack(m.params);if(payload.team||payload.teams){ingest(payload,true);schedule();}}catch(e){notice(e.message);}}
     else if(m.method==="ui/notifications/host-context-changed")hostContext(m.params);
     else if(m.method==="ui/resource-teardown"){teardown();window.parent.postMessage({jsonrpc:"2.0",id:m.id,result:{}},"*");}
   });
