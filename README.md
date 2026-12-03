@@ -16,7 +16,7 @@ Rootbound connects ChatGPT to real projects on your Mac while keeping Codex as t
 
 ## Experimental Rootbound Teams
 
-Coordinate independent ChatGPT conversations without launching Codex models. Teams is opt-in and provides a durable task board, shared messages, bounded command concurrency and storage-aware Git workspaces. See [the Teams guide](docs/teams.md) for setup, trust, limitations and validation.
+Coordinate independent ChatGPT conversations without launching Codex models. Teams is opt-in and provides a durable task board, shared messages, bounded command concurrency and storage-aware Git workspaces. See [the Teams guide](docs/teams.md) for setup, trust, limitations and validation, and [the Control Center guide](docs/teams-control-center.md) for the interactive supervision workflow.
 
 ## Visual Rootbound Studio inside ChatGPT
 
