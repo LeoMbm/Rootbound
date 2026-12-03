@@ -1,4 +1,5 @@
 import path from "node:path";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { realpath } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { teamIdentity } from "./team-sessions.mjs";
@@ -22,6 +23,7 @@ const activeStatuses=new Set(["starting","running","stopping"]);
 const samePath=(left,right)=>process.platform==="win32"?left.toLowerCase()===right.toLowerCase():left===right;
 
 export function createTeamsRuntime({teams,store,projectAccessProvider,authorityExecutor,maxConcurrent=4}) {
+  const scopedCall=new AsyncLocalStorage();
   const busy=new Set();
   const starting=new Set();
   async function access() {
@@ -106,11 +108,11 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
         if(!samePath(requested,workspace.root)) throw new Error("Use the assigned workspace root as cwd");
       }
       if(name==="codex.command_start") {
-        const active=teams.list(who).flatMap(t=>teams.status(who,t.id).tasks).filter(t=>hasCommands(t.id)).length;
+        const active=teams.commandIds().filter(id=>activeStatuses.has(store.getCommand(id)?.status)).length;
         if(active+starting.size>=maxConcurrent) throw new Error("Teams long-command capacity reached");
         starting.add(task.id);
       }
-      const result=await handler({...args,cwd:workspace.root},ctx);
+      const result=await scopedCall.run(true,()=>handler({...args,cwd:workspace.root},ctx));
       if(name==="codex.command_start" && !result?.isError && result?.structuredContent?.commandId) {
         teams.recordCommand(who,task.id,result.structuredContent.commandId);
       }
@@ -193,5 +195,5 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
       });
     }
   }
-  return {register,invoke};
+  return {register,invoke,isScopedCall:()=>scopedCall.getStore()===true};
 }

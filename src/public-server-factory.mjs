@@ -1,5 +1,7 @@
 import { createRequire } from "node:module";
 import { randomUUID } from "node:crypto";
+import { createCommandScheduler } from "./team-scheduler.mjs";
+import { createTeamsRuntime } from "./team-tools.mjs";
 import { registerBrowserReaderTools } from "./browser-reader-tools.mjs";
 import { registerCommandTools } from "./command-tools.mjs";
 import { registerConstructionTools } from "./construction-tools.mjs";
@@ -21,7 +23,7 @@ const z = require("zod/v4");
 const bindingRefSchema = z.string().regex(/^binding_[0-9a-f-]{36}$/i).optional();
 const rescueRefSchema = z.string().regex(/^rescue_[0-9a-f-]{36}$/i).optional();
 
-export function createPublicServerFactory({ executor, authorityExecutor, publicContext, browserReader, continuityState, rescueManager, rescueAutopilot = null, commandManager, stateStore, projectAccessProvider = null, statePaths = null, maxConcurrent = 1 }) {
+export function createPublicServerFactory({ executor, authorityExecutor, publicContext, browserReader, continuityState, rescueManager, rescueAutopilot = null, commandManager, stateStore, projectAccessProvider = null, statePaths = null, maxConcurrent = 1, queueLimit = 0, teamStore = null }) {
   if (!executor) throw new Error("Rootbound public server requires an authority executor");
   if (!authorityExecutor) throw new Error("Rootbound public server requires authorityExecutor");
   if (!publicContext) throw new Error("Rootbound public server requires publicContext");
@@ -31,7 +33,8 @@ export function createPublicServerFactory({ executor, authorityExecutor, publicC
   if (!commandManager) throw new Error("Rootbound public server requires commandManager");
   if (!stateStore) throw new Error("Rootbound public server requires stateStore");
   if (!Number.isInteger(maxConcurrent) || maxConcurrent < 1 || maxConcurrent > 4) throw new Error("maxConcurrent must be an integer between 1 and 4");
-  let commandInFlight = 0;
+  const scheduler = createCommandScheduler({ concurrency: maxConcurrent, queueLimit });
+  const teamsRuntime = teamStore ? createTeamsRuntime({ teams: teamStore, store: stateStore, projectAccessProvider, authorityExecutor, maxConcurrent }) : null;
 
   const commandSchema = z.object({
     command: z.array(z.string().max(32_768)).min(1).max(128).describe("argv vector passed to official Codex command/exec under the locally resolved Codex permission profile"),
@@ -44,15 +47,20 @@ export function createPublicServerFactory({ executor, authorityExecutor, publicC
 
   return function createServer(requestContext = {}) {
     const connectionFallbackKey = requestContext?.requestInfo ? null : `mcp-connection:${randomUUID()}`;
-    const getSessionKey = (ctx) => requestContext?.requestInfo
+    const getSessionKey = (ctx) => teamsRuntime?.isScopedCall() ? null : requestContext?.requestInfo
       ? null
       : typeof ctx?.sessionId === "string" && ctx.sessionId.trim()
         ? `mcp:${ctx.sessionId}`
         : connectionFallbackKey;
-    const server = new McpServer(
+    const mcpServer = new McpServer(
       { name: "rootbound", title: "Rootbound Local", version: PUBLIC_SERVER_VERSION, description: "ChatGPT-only local coding bridge built on verified model-free Codex App Server primitives." },
       { instructions: "Rootbound Local is a ChatGPT-only, model-free coding surface. ChatGPT itself must reason, plan, inspect, edit, run tests, interpret failures, and decide next steps. This server exposes no Codex model, model catalog, agent delegation, Task Card, or turn/start tool. Rootbound may expose multiple local project workspaces through one runtime. When the intended project is not already explicit from a cwd, bindingRef, rescueRef, or prior workspace result, call codex.workspace_list first and choose only from the returned connection-scoped workspaces. Open the intended project with codex.workspace_open and silently propagate its canonical cwd/project scope on subsequent project operations. Never treat the runtime anchor, most recently used project, or a display name as implicit authority; if Rootbound reports PROJECT_SCOPE_REQUIRED, resolve the intended workspace rather than retrying unscoped. When the user says continue, resume, pick up where Codex stopped, or mentions Codex quota/interruption, call codex.continuity_resume first; do not ask for a thread id unless Rootbound reports genuine ambiguity. continuity_resume may reattach an existing durable rescue from another ChatGPT conversation or consume a pre-armed quota rescue candidate after revalidating the current worktree. Keep the rescueRef returned by continuity_resume in tool state and silently pass it to supported project tools and continuity_handoff/rollback/search whenever present. Never ask the user to copy a rescueRef or bindingRef. A local stdio MCP connection may additionally provide implicit rescue scoping; remote HTTP does not assume that a transport session equals one ChatGPT conversation. Use codex.continuity_handoff to return verified work plus a hashed Rootbound continuity manifest to the original Codex thread, codex.continuity_rollback for guarded rescue-only rollback, codex.continuity_search for cold-memory lookup, and codex.quota_status for advisory quota state. Prefer repo_search/read_many/git_status/git_diff for inspection, apply_patch or precise_edit for edits, command_exec for short buffered tests/builds, and command_start plus command_poll for long-running work. While a long command is active and no immediate output is pending, prefer command_poll waitMs up to 10000 to reduce repeated remote polls. Never attempt to launch Codex CLI through command tools; nested Codex launches are refused. No public tool starts a Codex model turn." }
     );
+    const server = teamsRuntime ? {
+      registerTool(name, definition, handler) { return mcpServer.registerTool(name, definition, (args, ctx) => teamsRuntime.invoke(name, args, ctx, handler)); },
+      registerResource(...args) { return mcpServer.registerResource(...args); },
+    } : mcpServer;
+    if (teamsRuntime) teamsRuntime.register(mcpServer);
     const guardProjectToolScope = createProjectToolScopeGuard({ authorityExecutor });
     const projectScopeGuardedServer = createProjectScopeGuardedServer(server, { guardProjectToolScope });
 
@@ -65,15 +73,7 @@ export function createPublicServerFactory({ executor, authorityExecutor, publicC
         annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
       },
       async ({ command, cwd, access, timeoutMs, rescueRef, bindingRef }, ctx) => typedToolResponse(async () => {
-        if (commandInFlight >= maxConcurrent) {
-          const error = new Error(`bridge concurrency limit reached (${maxConcurrent})`);
-          error.code = "BRIDGE_CONCURRENCY_LIMIT";
-          error.category = "transient";
-          error.retryable = true;
-          error.nextActions = ["Retry after the active command finishes or use command_start for long-running work."];
-          throw error;
-        }
-        commandInFlight += 1;
+        const release = await scheduler.acquire({ signal: ctx?.mcpReq?.signal });
         try {
           await guardProjectToolScope("codex.command_exec", { cwd, bindingRef, rescueRef });
           const resolved = rescueManager.resolveBinding({ sessionKey: getSessionKey(ctx), cwd, explicitBindingRef: bindingRef, rescueRef });
@@ -97,7 +97,7 @@ export function createPublicServerFactory({ executor, authorityExecutor, publicC
           if (effectiveBindingRef) payload.continuityJournaled = true;
           if (resolved.implicit) payload.rescueSession = rescueManager.publicSession(updatedRescue ?? resolved.rescue);
           return payload;
-        } finally { commandInFlight -= 1; }
+        } finally { release(); }
       }, { operation: "command_exec", isError: (payload) => payload?.exitCode !== 0 })
     );
 
@@ -113,6 +113,6 @@ export function createPublicServerFactory({ executor, authorityExecutor, publicC
     if (statePaths && projectAccessProvider) registerLocalMcpTools(server, {
       context: publicContext, authorityExecutor, projectAccessProvider, paths: statePaths,
     });
-    return server;
+    return mcpServer;
   };
 }

@@ -1,4 +1,7 @@
 import path from "node:path";
+import { openTeamStore } from "./team-store.mjs";
+import { TEAM_TOOL_NAMES } from "./team-tools.mjs";
+import { createTeamAuthorityPool } from "./team-authority-pool.mjs";
 import { ACCEPTED_CODEX_VERSIONS, CodexAuthorityExecutor } from "./codex-authority-executor.mjs";
 import { CodexBrowserReaderExecutor } from "./browser-reader-executor.mjs";
 import { resolveCodexExecutable } from "./codex-bin.mjs";
@@ -99,6 +102,11 @@ export async function createPublicRuntime({ env = process.env } = {}) {
   const rescueAutopilotThreshold = envInteger(env, "ROOTBOUND_RESCUE_ARM_PERCENT", 85, 50, 100);
   const rescueAutopilotIntervalMs = envInteger(env, "ROOTBOUND_RESCUE_POLL_MS", 60_000, 10_000, 3_600_000);
 
+  const teamsEnabled = envString(env, "ROOTBOUND_TEAMS", "0") === "1";
+  const maxConcurrent = envInteger(env, "ROOTBOUND_COMMAND_CONCURRENCY", teamsEnabled ? 4 : 1, 1, 4);
+  const queueLimit = envInteger(env, "ROOTBOUND_COMMAND_QUEUE", teamsEnabled ? 16 : 0, 0, 64);
+  let teamStore = null;
+  let authorityPool = null;
   let publicContext = null;
   let stateStore = null;
   let commandManager = null;
@@ -111,7 +119,18 @@ export async function createPublicRuntime({ env = process.env } = {}) {
     const rootboundPaths = resolveRootboundPaths({ env });
     stateStore = await openStateStore({ paths: rootboundPaths });
     const projectAccessProvider = createRuntimeProjectAccessProvider({ store: stateStore, env, paths: rootboundPaths });
-    const scopedAuthorityExecutor = createConnectionScopedAuthorityExecutor({ base: authorityExecutor, store: stateStore, projectAccessProvider });
+    if (teamsEnabled) {
+      teamStore = openTeamStore(path.join(rootboundPaths.stateDir, "teams.sqlite3"));
+      authorityPool = createTeamAuthorityPool({ base: authorityExecutor, limit: maxConcurrent,
+        create: async (cwd) => new CodexAuthorityExecutor({
+          codexBin, defaultCwd: cwd, profileOverride, configOverrides,
+          acceptedCodexVersions: [authorityExecutor.codexVersion],
+          prevalidatedCodexVersion: authorityExecutor.codexVersion,
+          maxTimeoutMs: 120_000, watchdogGraceMs: 5_000, outputBytesCap: 1_048_576,
+        }),
+      });
+    }
+    const scopedAuthorityExecutor = createConnectionScopedAuthorityExecutor({ base: authorityPool ?? authorityExecutor, store: stateStore, projectAccessProvider });
     const scopedPublicContext = createConnectionScopedPublicContext({ base: publicContext, store: stateStore, projectAccessProvider });
 
     const continuityState = createPersistentContinuityState({ store: stateStore });
@@ -155,7 +174,7 @@ export async function createPublicRuntime({ env = process.env } = {}) {
       stateStore,
       projectAccessProvider,
       statePaths: rootboundPaths,
-      maxConcurrent: 1,
+      maxConcurrent, queueLimit, teamStore,
     });
 
     async function close() {
@@ -164,11 +183,12 @@ export async function createPublicRuntime({ env = process.env } = {}) {
       const autopilotDrain = rescueAutopilot?.close() ?? Promise.resolve();
       try { await commandManager?.close(); }
       finally {
-        try { await authorityExecutor?.close?.(); }
+        try { await authorityPool?.close(); await authorityExecutor?.close?.(); }
         finally {
           try { await publicContext?.close(); }
           finally {
             await autopilotDrain.catch(() => {});
+            teamStore?.close();
             stateStore?.close();
           }
         }
@@ -180,7 +200,7 @@ export async function createPublicRuntime({ env = process.env } = {}) {
       close,
       version: PUBLIC_SERVER_VERSION,
       surfaceVersion: PUBLIC_SURFACE_VERSION,
-      toolNames: PUBLIC_TOOL_NAMES,
+      toolNames: teamsEnabled ? [...PUBLIC_TOOL_NAMES, ...TEAM_TOOL_NAMES] : PUBLIC_TOOL_NAMES,
       defaultCwd,
       authorityValidation,
       codexCompatibility,
@@ -190,9 +210,11 @@ export async function createPublicRuntime({ env = process.env } = {}) {
   } catch (error) {
     const autopilotDrain = rescueAutopilot?.close() ?? Promise.resolve();
     await commandManager?.close().catch(() => {});
+    await authorityPool?.close().catch(() => {});
     await authorityExecutor?.close?.().catch(() => {});
     await publicContext?.close().catch(() => {});
     await autopilotDrain.catch(() => {});
+    try { teamStore?.close(); } catch {}
     try { stateStore?.close(); } catch {}
     throw error;
   }

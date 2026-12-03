@@ -140,6 +140,7 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
       run("INSERT INTO team_commands VALUES(?,?,?)",commandId,taskId,identity.session);
     },
     commandOwner(commandId) { return query("SELECT * FROM team_commands WHERE command_id=?", commandId) ?? null; },
+    commandIds() { return all("SELECT command_id FROM team_commands").map(row=>row.command_id); },
     commands(taskId) { return all("SELECT command_id FROM team_commands WHERE task=?",taskId).map(row=>row.command_id); },
     release(identity,ref,taskId,note) {
       return tx(() => {

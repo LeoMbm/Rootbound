@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Rootbound Teams</title>
+<style>
+:root{color-scheme:light dark;font:14px/1.5 system-ui,sans-serif}body{margin:0;padding:16px;color:CanvasText;background:Canvas}h1{font-size:20px;margin:0}h2{font-size:13px;font-weight:600;margin:22px 0 8px}p{margin:4px 0;color:GrayText}.row{display:flex;justify-content:space-between;align-items:flex-start;gap:12px;padding:10px 0;border-bottom:1px solid color-mix(in srgb,CanvasText 15%,transparent)}.tag{font-size:12px;padding:2px 8px;border:1px solid color-mix(in srgb,CanvasText 25%,transparent);border-radius:8px;white-space:nowrap}strong{font-weight:600;overflow-wrap:anywhere}.small{font-size:12px;color:GrayText;overflow-wrap:anywhere}.metrics{display:flex;gap:24px;margin-top:16px}.metric b{display:block;font-size:23px}
+</style></head><body><main id="root" aria-live="polite"><h1>Rootbound Teams</h1><p>Waiting for team status…</p></main>
+<script>
+const root=document.getElementById("root");
+function node(tag,text,cls){const n=document.createElement(tag);if(text!=null)n.textContent=String(text);if(cls)n.className=cls;return n;}
+function render(data){
+ if(!data||typeof data!=="object")return;
+ root.replaceChildren(node("h1",data.team?.name??"Rootbound Teams"));
+ if(data.error){root.append(node("p",data.error));return;}
+ if(!data.team){
+  root.append(node("p","Available teams · use team.join to join from another conversation"));
+  for(const t of data.teams??[]){const row=node("div",null,"row");row.append(node("strong",t.name),node("span",t.projectRef,"small"));root.append(row);}
+  return;
+ }
+ root.append(node("p",data.team.role+" · snapshot of last tool call; not live model activity"));
+ const metrics=node("div",null,"metrics");
+ for(const [label,value] of [["Members",data.members?.length??0],["In progress",(data.tasks??[]).filter(t=>t.state==="claimed").length],["Accepted",(data.tasks??[]).filter(t=>t.state==="accepted").length]]){
+  const item=node("div",null,"metric");item.append(node("b",value),node("span",label,"small"));metrics.append(item);
+ }
+ root.append(metrics,node("h2","Members"));
+ for(const m of data.members??[]){const row=node("div",null,"row");const detail=node("div");detail.append(node("strong",m.name),node("div","Last seen "+new Date(m.seen).toLocaleString(),"small"));row.append(detail,node("span",m.leader?"Leader":"Worker","tag"));root.append(row);}
+ root.append(node("h2","Tasks"));
+ for(const t of data.tasks??[]){const row=node("div",null,"row");const detail=node("div");detail.append(node("strong",t.title),node("div",[t.owner,t.mode,t.branch].filter(Boolean).join(" · "),"small"));row.append(detail,node("span",t.state,"tag"));root.append(row);}
+ root.append(node("p","Refresh by asking ChatGPT for team status. No Codex model turns are launched."));
+}
+let initialized=false;
+function legacy(){if(window.openai?.toolOutput)render(window.openai.toolOutput);}
+window.addEventListener("openai:set_globals",legacy);
+window.addEventListener("message",event=>{
+ if(event.source!==window.parent||!event.data||event.data.jsonrpc!=="2.0")return;
+ const msg=event.data;
+ if(msg.id==="teams-init"&&!initialized&&!msg.error){initialized=true;window.parent.postMessage({jsonrpc:"2.0",method:"ui/notifications/initialized"},"*");}
+ if(msg.method==="ui/notifications/tool-result")render(msg.params?.structuredContent);
+});
+if(window.parent!==window)window.parent.postMessage({jsonrpc:"2.0",id:"teams-init",method:"ui/initialize",params:{appInfo:{name:"Rootbound Teams",version:"1.0.0"},appCapabilities:{},protocolVersion:"2026-01-26"}},"*");
+legacy();
+</script></body></html>
