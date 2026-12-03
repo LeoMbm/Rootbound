@@ -1,0 +1,56 @@
+import assert from "node:assert/strict";
+import { mkdir,mkdtemp,realpath,writeFile,readFile,rm } from "node:fs/promises";
+import path from "node:path";
+import { execFileSync } from "node:child_process";
+import { createSmartWorkspace,removeSmartWorkspace } from "../src/smart-workspace.mjs";
+import { resolveCompatibleCodexRuntime } from "../src/codex-compatibility.mjs";
+import { withRootboundPermissionOverrides } from "../src/rootbound-permission-profile.mjs";
+import { resolveGitExecutable } from "../src/git-executable.mjs";
+
+if(process.platform!=="darwin"||process.arch!=="arm64"){
+  throw new Error("The real Teams authority smoke test requires Apple Silicon macOS");
+}
+// Keep both checkouts outside the system temp directory. The standard
+// workspace sandbox may allow writes to TMPDIR, invalidating a denial test.
+const temp=await mkdtemp(path.join(import.meta.dirname,"..","node_modules",".rootbound-team-authority-"));
+const dir=await realpath(temp);
+const source=path.join(dir,"source"),work=path.join(dir,"work"),home=path.join(dir,"codex");
+const originalHome=process.env.CODEX_HOME;
+const gitBin=await resolveGitExecutable();
+const git=(cwd,...args)=>execFileSync(gitBin,["-C",cwd,...args],{stdio:["ignore","pipe","pipe"]}).toString().trim();
+const branch="rootbound-teams/test/authority";
+let executor;
+try {
+  await mkdir(source);await mkdir(home);
+  git(source,"init");git(source,"config","user.name","Test");git(source,"config","user.email","test@example.invalid");
+  await writeFile(path.join(source,"a.txt"),"base");git(source,"add",".");git(source,"commit","-m","base");
+  await createSmartWorkspace({source,destination:work,branch,mode:"cow"});
+  await writeFile(path.join(home,"config.toml"),[source,work].map(root=>"[projects."+JSON.stringify(root)+"]\ntrust_level = \"trusted\"\n").join("\n"));
+  process.env.CODEX_HOME=home;
+  const runtime=await resolveCompatibleCodexRuntime({
+    cwd:work,profileOverride:"rootbound",
+    configOverrides:withRootboundPermissionOverrides([],{profileOverride:"rootbound"}),
+    maxTimeoutMs:120000,
+  });
+  executor=runtime.executor;
+  assert.equal(runtime.modelTurnStarted,false);
+  const run=command=>executor.exec({cwd:work,access:"inherit",command,timeoutMs:15000});
+  const edit=await run([process.execPath,"-e","require('node:fs').writeFileSync('a.txt','worker')"]);
+  assert.equal(edit.exitCode,0,edit.stderr);
+  const add=await run([gitBin,"add","a.txt"]);assert.equal(add.exitCode,0,add.stderr);
+  const commit=await run([gitBin,"commit","-m","worker"]);assert.equal(commit.exitCode,0,commit.stderr);
+  assert.equal(await readFile(path.join(source,"a.txt"),"utf8"),"base");
+  const forbidden=await run([process.execPath,"-e","require('node:fs').writeFileSync(process.argv[1],'unexpected')",path.join(source,"a.txt")]);
+  assert.notEqual(forbidden.exitCode,0,"worker sandbox must not write the source checkout");
+  assert.equal(await readFile(path.join(source,"a.txt"),"utf8"),"base");
+  git(source,"fetch","--no-tags",work,"refs/heads/"+branch+":refs/heads/"+branch);
+  git(source,"merge","--ff-only",branch);
+  assert.equal(await readFile(path.join(source,"a.txt"),"utf8"),"worker");
+  await executor.close();executor=null;
+  await removeSmartWorkspace({source,destination:work});
+  console.log("team-mac-authority: ok (real model-free App Server, CoW and isolated Git)");
+}finally{
+  await executor?.close();
+  if(originalHome===undefined)delete process.env.CODEX_HOME;else process.env.CODEX_HOME=originalHome;
+  await rm(dir,{recursive:true,force:true});
+}

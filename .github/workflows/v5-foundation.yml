@@ -32,6 +32,9 @@ jobs:
       - name: Report Codex version
         run: codex --version
       - run: npm run test:v5
+      - name: Real Teams sandbox and APFS smoke test
+        if: runner.os == 'macOS' && runner.arch == 'ARM64'
+        run: npm run test:teams:mac
       - name: Syntax-check V5 JavaScript
         run: node scripts/validate-v5-syntax.mjs
       - name: Report lock metadata drift
