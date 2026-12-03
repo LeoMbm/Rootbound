@@ -32,6 +32,8 @@ try{
   s.blocker(b,team,task.id,null);
   s.criterion(b,team,task.id,second.id,"report","findings");
   s.recordOperation(b,task.id,{tool:"codex.read_many",outcome:"ok",durationMs:12});
+  s.recordCommand(b,task.id,"command-observed");
+  s.observeCommand(b,"command-observed","running");s.observeCommand(b,"command-observed","running");s.observeCommand(b,"command-observed","completed",0);
   s.submit(b,team,task.id,"result");
   assert.throws(()=>s.review(leader,team,task.id,true,"not yet"),/criterion/);
   s.criterion(leader,team,task.id,second.id,"verify","checked");
@@ -39,6 +41,7 @@ try{
   const delta=s.dashboard(leader,team,{after:snapshot.nextCursor,taskId:task.id});
   assert.ok(delta.events.some(e=>e.kind==="transferred"));
   assert.ok(delta.events.some(e=>e.kind==="operation"));
+  assert.equal(delta.events.filter(e=>e.kind==="command_state").length,2);
   assert.equal(delta.detail.state,"accepted");
   assert.equal(delta.tasks[0].progress.verified,2);
   assert.equal(s.dashboard(leader,team,{after:delta.nextCursor}).events.length,0);
@@ -48,5 +51,11 @@ try{
   assert.throws(()=>s.publish(b,team,"message","hello","missing"),/Recipient/);
   s.publish(b,team,"message","hello","Lead");
   assert.ok(s.dashboard(leader,team).events.some(e=>e.body.to==="Lead"));
+  const cursor=s.dashboard(leader,team).nextCursor;
+  for(let i=0;i<120;i++)s.publish(b,team,"memory","event "+i);
+  const page=s.dashboard(leader,team,{after:cursor});
+  assert.equal(page.events.length,100);assert.equal(page.hasMore,true);
+  const next=s.dashboard(leader,team,{after:page.nextCursor});
+  assert.equal(next.events.length,20);assert.equal(next.hasMore,false);
 } finally {s.close();}
 console.log("team-control-store: ok");

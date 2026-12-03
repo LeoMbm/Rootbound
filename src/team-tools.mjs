@@ -24,6 +24,21 @@ const readonlyTools=new Set(["codex.repo_search","codex.read_many","codex.git_st
 const commandControls=new Set(["codex.command_poll","codex.command_write","codex.command_terminate"]);
 const writeTools=new Set(["codex.apply_patch","codex.precise_edit","codex.command_start","codex.command_exec"]);
 const activeStatuses=new Set(["starting","running","stopping"]);
+// Deliberately omit raw argv, shell strings, stdout and file contents from telemetry.
+function operationLabel(name,args){
+  if(!Array.isArray(args.command))return null;
+  const bin=path.basename(String(args.command[0]??"")).toLowerCase().replace(/\.(exe|cmd|bat)$/,"");
+  const action=args.command[1]==="run"?args.command[2]:args.command[1];
+  if(["npm","pnpm","yarn","bun"].includes(bin)&&["test","build","lint","typecheck","check"].includes(action))return bin+" "+action;
+  if(bin==="git"&&["commit","status","diff","add","merge","fetch"].includes(action))return "git "+action+" command";
+  if(bin==="pytest")return "pytest";
+  return null;
+}
+function observedEdit(root,payload){
+  if(!payload?.changed||payload.previewOnly||typeof payload.path!=="string")return null;
+  const relative=path.relative(root,payload.path);
+  return relative&&relative!==".."&&!relative.startsWith(".."+path.sep)&&!path.isAbsolute(relative)?relative:null;
+}
 const samePath=(left,right)=>process.platform==="win32"?left.toLowerCase()===right.toLowerCase():left===right;
 
 export function createTeamsRuntime({teams,store,projectAccessProvider,authorityExecutor,maxConcurrent=4,commandCapacity=()=>null}) {
@@ -132,10 +147,15 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
       if(owner) {
         try {
           if(!task || task.id!==owner.task) throw new Error("Command is no longer associated with an active task");
-          await authorizedTeam(who,task.team); await project(task.workspace);
+          await authorizedTeam(who,task.team); await project(task.workspace);teams.touch(who,task.team);
         } catch(error) { return typedToolResponse(()=>{throw error;},{operation:name}); }
       }
-      return handler(args,ctx);
+      const response=await handler(args,ctx);
+      if(owner){
+        const observed=store.getCommand(args.commandId);
+        if(observed)try{teams.observeCommand(who,args.commandId,observed.status,observed.exitCode??null);}catch{}
+      }
+      return response;
     }
     if(!task) {
       if(teams.isWorker(who)&&name!=="codex.workspace_list")return typedToolResponse(()=>{throw new Error("Claim a Teams task or leave the team before using project tools");},{operation:name});
@@ -161,7 +181,8 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
         if(active+starting.size>=maxConcurrent) throw new Error("Teams long-command capacity reached");
         starting.add(task.id);
       }
-      operations.set(task.id,{tool:name,startedAt});
+      const label=operationLabel(name,args);
+      operations.set(task.id,{tool:name,startedAt,label});
       observed=true;
       const result=await scopedCall.run(true,()=>handler({...args,cwd:workspace.root},ctx));
       if(name==="codex.command_start" && !result?.isError && result?.structuredContent?.commandId) {
@@ -170,7 +191,8 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
       if(observed) {
         try {
           teams.recordOperation(who,task.id,{tool:name,outcome:result?.isError?"failed":name==="codex.command_start"?"started":"ok",
-            durationMs:Date.now()-startedAt,commandId:result?.structuredContent?.commandId??null,exitCode:result?.structuredContent?.exitCode??null});
+            durationMs:Date.now()-startedAt,commandId:result?.structuredContent?.commandId??null,exitCode:result?.structuredContent?.exitCode??null,
+            label,file:name==="codex.precise_edit"?observedEdit(workspace.root,result?.structuredContent):null});
         } catch { /* telemetry must not make successful project operations look failed */ }
       }
       return result;

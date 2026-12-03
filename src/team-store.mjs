@@ -61,6 +61,7 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
   }
   tx(() => {
     if (!all("PRAGMA table_info(tasks)").some(column => column.name === "assignee")) db.exec("ALTER TABLE tasks ADD COLUMN assignee TEXT");
+    if (!all("PRAGMA table_info(team_commands)").some(column => column.name === "last_status")) db.exec("ALTER TABLE team_commands ADD COLUMN last_status TEXT");
   });
   function team(identity, ref) {
     return query("SELECT * FROM teams WHERE id=? AND scope=?", ref, identity.scope) ?? fail("Team not found on this connection");
@@ -254,11 +255,12 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
         return this.detail(identity,ref,taskId);
       });
     },
-    recordOperation(identity,taskId,{tool,outcome,durationMs,commandId=null,exitCode=null}) {
+    recordOperation(identity,taskId,{tool,outcome,durationMs,commandId=null,exitCode=null,label=null,file=null}) {
       const current=this.active(identity);
       if(!current||current.id!==taskId)return;
       if(!/^codex\.[a-z_]+$/.test(tool)||!["ok","failed","started"].includes(outcome))fail("Invalid operation event");
-      event(identity,current.team,"operation",{taskId,tool,outcome,durationMs:Math.max(0,Math.round(durationMs)),commandId,exitCode});
+      event(identity,current.team,"operation",{taskId,tool,outcome,durationMs:Math.max(0,Math.round(durationMs)),commandId,exitCode,
+        ...(label?{label:bounded(label,100)}:{}),...(file?{file:bounded(file,4096)}:{})});
     },
     active(identity) {
       const row = query("SELECT tasks.* FROM tasks JOIN teams ON teams.id=tasks.team WHERE teams.scope=? AND owner=? AND state IN ('claimed','submitted')", identity.scope,identity.session);
@@ -292,7 +294,16 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
     recordCommand(identity, taskId, commandId) {
       const current = this.active(identity);
       if (!current || current.id !== taskId || current.state !== "claimed") fail("No matching active task");
-      run("INSERT INTO team_commands VALUES(?,?,?)",commandId,taskId,identity.session);
+      run("INSERT INTO team_commands(command_id,task,session) VALUES(?,?,?)",commandId,taskId,identity.session);
+    },
+    observeCommand(identity,commandId,status,exitCode=null) {
+      return tx(()=>{
+        const row=this.commandOwner(commandId),current=this.active(identity);
+        if(!row||row.session!==identity.session||current?.id!==row.task)return;
+        if(typeof status!=="string"||!status||status.length>32||row.last_status===status)return;
+        run("UPDATE team_commands SET last_status=? WHERE command_id=?",status,commandId);
+        event(identity,current.team,"command_state",{taskId:row.task,commandId,status,exitCode});
+      });
     },
     commandOwner(commandId) { return query("SELECT * FROM team_commands WHERE command_id=?", commandId) ?? null; },
     commandIds() { return all("SELECT command_id FROM team_commands").map(row=>row.command_id); },
@@ -318,7 +329,10 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
         if(query("SELECT 1 FROM team_blockers WHERE task=?",taskId))fail("Resolve the blocker before submission");
         if(query("SELECT 1 FROM team_criteria WHERE task=? AND state='pending'",taskId))fail("Report evidence for every criterion before submission");
         run("UPDATE tasks SET state='submitted',result=?,commit_sha=? WHERE id=?",bounded(result),commitSha ?? null,taskId);
-        event(identity,ref,"submitted",{taskId});
+        // A write task is reviewed against its final submitted commit, not a
+        // previous working-tree observation. Preserve evidence for rechecking.
+        if(item.mode==="write")run("UPDATE team_criteria SET state='reported',review=NULL WHERE task=? AND state='verified'",taskId);
+        event(identity,ref,"submitted",{taskId,commitSha:commitSha??null});
         return publicTask(task(ref,taskId));
       });
     },
@@ -329,6 +343,7 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
         if (item.state !== "submitted" || item.owner === identity.session) fail("Review requires another member's submitted task");
         if(accept&&query("SELECT 1 FROM team_criteria WHERE task=? AND state<>'verified'",taskId))fail("Verify every criterion before acceptance");
         run("UPDATE tasks SET state=?,review=? WHERE id=?",accept?"accepted":"claimed",bounded(note),taskId);
+        if(!accept)run("UPDATE team_criteria SET state='reported',review=NULL WHERE task=? AND state='verified'",taskId);
         event(identity,ref,accept?"accepted":"changes_requested",{taskId});
         return publicTask(task(ref,taskId));
       });

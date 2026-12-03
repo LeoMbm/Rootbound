@@ -91,7 +91,7 @@
     const n=item(row(group(btn(t.title,()=>choose(t.id),"link"),muted((t.owner||t.assignee||"Unassigned")+" · "+(t.mode==="readonly"?"Read-only":"Write workspace"))),status(t)),progress(t));
     if(t.blocker)n.append(el("p",t.blocker,"amber"));
     if(t.waitingFor?.length)n.append(muted("Waiting for "+t.waitingFor.map(id=>data.tasks.find(x=>x.id===id)?.title||id).join(", ")));
-    if(t.operation)n.append(muted("Tool request: "+t.operation.tool));return n;
+    if(t.operation)n.append(muted("Tool request: "+(t.operation.label||t.operation.tool)));return n;
   }
   function overview(){
     const attention=data.tasks.filter(t=>t.blocker||t.state==="submitted"||t.workspaceAuthorized===false);
@@ -113,8 +113,8 @@
     if(!events.length)n.append(empty("No events observed."));
     const names={joined:"Member joined",left:"Member left",created:"Team created",task_created:"Task created",assigned:"Task assigned",claimed:"Task claimed",submitted:"Submitted",accepted:"Accepted",changes_requested:"Changes requested",blocked:"Blocker raised",blocker_resolved:"Blocker resolved",transferred:"Task transferred",criterion_report:"Evidence reported",criterion_verify:"Criterion verified",criterion_reopen:"Criterion reopened",released:"Task released"};
     for(const e of [...events].reverse().filter(e=>activityFilter==="all"||(activityFilter==="messages")===["message","memory"].includes(e.kind))){
-      const b=e.body||{},t=data.tasks.find(x=>x.id===b.taskId),title=e.kind==="operation"?b.tool+" · "+b.outcome:names[e.kind]||e.kind;
-      n.append(box("event",el("span",time(e.created),"muted mono"),group(el("h3",e.name+" · "+title),muted([t?.title,b.to,b.text,b.note,b.durationMs!=null?b.durationMs+" ms":null,b.exitCode!=null?"exit "+b.exitCode:null].filter(Boolean).join(" · ")))));
+      const b=e.body||{},t=data.tasks.find(x=>x.id===b.taskId),title=e.kind==="operation"?(b.label||b.tool)+" · "+b.outcome:e.kind==="command_state"?"Command "+b.status:names[e.kind]||e.kind;
+      n.append(box("event",el("span",time(e.created),"muted mono"),group(el("h3",e.name+" · "+title),muted([t?.title,b.to,b.text,b.note,b.file,b.commitSha?.slice(0,12),b.durationMs!=null?b.durationMs+" ms":null,b.exitCode!=null?"exit "+b.exitCode:null].filter(Boolean).join(" · ")))));
     }
     n.append(btn("Write team message",()=>openForm({kind:"message",options:["",...data.members.filter(m=>!m.self).map(m=>m.name)]})));if(form?.kind==="message")n.append(formView());return n;
   }
