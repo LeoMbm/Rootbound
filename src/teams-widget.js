@@ -1,0 +1,234 @@
+(() => {
+  "use strict";
+  const $ = id => document.getElementById(id);
+  const el = (tag,text,cls) => {const n=document.createElement(tag);if(text!=null)n.textContent=String(text);if(cls)n.className=cls;return n;};
+  const btn = (label,fn,cls) => {const n=el("button",label,cls);n.type="button";n.addEventListener("click",fn);return n;};
+  const box=(cls,...children)=>{const n=el("div",null,cls);n.append(...children);return n;};
+  const row=(...n)=>box("row",...n),group=(...n)=>box("grow",...n),item=(...n)=>box("item",...n);
+  const panel=(title,...n)=>box("panel",el("h2",title),...n);
+  const muted=text=>el("p",text,"muted"),empty=text=>el("p",text,"empty");
+  const time=t=>t?new Date(t).toLocaleTimeString([],{hour:"2-digit",minute:"2-digit",second:"2-digit"}):"—";
+  let data=null,events=[],cursor=0,selected=null,detail=null,gitInfo=null,tab="overview",form=null;
+  let ready=false,legacy=false,closed=false,paused=false,busy=false,writing=false,timer=null,failures=0,errorText="",mode="inline",modes=[],sequence=0;
+  const pending=new Map(),active=new Set(["starting","running","stopping"]);
+  const views=[["overview","Overview"],["tasks","Tasks"],["activity","Activity"],["review","Review"],["resources","Resources"]];
+  function request(method,params,timeout=30000){
+    return new Promise((resolve,reject)=>{
+      if(closed)return reject(new Error("Widget closed"));
+      const id="teams-"+ ++sequence;
+      const deadline=setTimeout(()=>{pending.delete(id);reject(new Error("Host request timed out"));},timeout);
+      pending.set(id,{resolve,reject,deadline});
+      window.parent.postMessage({jsonrpc:"2.0",id,method,params},"*");
+    });
+  }
+  function unpack(result){const value=result?.structuredContent??result;if(result?.isError||value?.error)throw new Error(value?.error||"Tool call failed");if(!value||typeof value!=="object")throw new Error("Missing structured response");return value;}
+  async function call(name,args){
+    if(ready)return unpack(await request("tools/call",{name,arguments:args}));
+    if(legacy&&window.openai?.callTool)return unpack(await window.openai.callTool(name,args));
+    throw new Error("Direct calls unavailable. Ask ChatGPT to show team status.");
+  }
+  function notice(text=""){errorText=text;$("notice").hidden=!text;$("notice").className="notice";$("notice").textContent=text;}
+  function connection(){
+    $("connection").textContent=data?.team?(errorText?"Refresh needs attention":paused?"Updates paused":busy?"Refreshing…":"Snapshot · "+time(data.at))+" · "+data.team.role:"Choose a team";
+    $("refresh").disabled=busy||!data?.team||!(ready||legacy);
+    $("pause").disabled=!data?.team||!(ready||legacy);$("pause").textContent=paused?"Resume":"Pause";
+  }
+  function hostContext(ctx={}){
+    if(["light","dark"].includes(ctx.theme))document.documentElement.dataset.theme=ctx.theme;
+    if(Array.isArray(ctx.availableDisplayModes))modes=ctx.availableDisplayModes;
+    if(ctx.displayMode)mode=ctx.displayMode;
+    document.body.dataset.mode=mode;
+    $("expand").hidden=!modes.includes(mode==="fullscreen"?"inline":"fullscreen");
+    $("expand").textContent=mode==="fullscreen"?"Inline":"Expand";
+    $("pip").hidden=!modes.includes(mode==="pip"?"inline":"pip");$("pip").textContent=mode==="pip"?"Inline":"Mini view";
+    render(true);
+  }
+  async function display(next){try{const result=ready?await request("ui/request-display-mode",{mode:next}):await window.openai?.requestDisplayMode?.({mode:next});if(result?.mode)hostContext({displayMode:result.mode});}catch(e){notice(e.message);}}
+  function schedule(){
+    clearTimeout(timer);
+    if(closed||paused||document.hidden||!data?.team||!(ready||legacy))return;
+    const working=data.tasks.some(t=>t.state==="claimed"||t.operation||t.commands?.some(c=>active.has(c.status)));
+    timer=setTimeout(()=>refresh(),failures?Math.min(60000,5000*2**failures):working?5000:15000);
+  }
+  function ingest(payload,reset=false){
+    if(!payload?.team){data=payload;events=[];cursor=0;selected=null;detail=null;render(true);return;}
+    const changed=data?.team?.id!==payload.team.id;
+    if(changed||reset){events=[];cursor=0;selected=null;detail=null;gitInfo=null;form=null;}
+    data={...payload,tasks:payload.tasks||[],members:payload.members||[]};
+    const known=new Set(events.map(e=>e.seq));
+    for(const e of payload.events||[])if(!known.has(e.seq)){events.push(e);known.add(e.seq);}
+    events.sort((a,b)=>a.seq-b.seq);events=events.slice(-250);cursor=Math.max(cursor,payload.nextCursor||0);
+    if(payload.detail?.id===selected)detail=payload.detail;
+    if(selected&&!data.tasks.some(t=>t.id===selected)){selected=null;detail=null;}
+    if(selected&&data.tasks.find(t=>t.id===selected)?.workspaceAuthorized===false){detail=null;gitInfo=null;}
+    render(changed||reset);
+  }
+  async function refresh(force=false){
+    if(closed||busy||writing||!data?.team||(!force&&(paused||document.hidden)))return;
+    const teamId=data.team.id;busy=true;connection();
+    try{
+      let more=true;
+      for(let i=0;more&&i<4;i++){
+        const result=await call("team.dashboard",{teamId,after:cursor,...(selected?{taskId:selected}:{})});
+        if(closed||data?.team?.id!==teamId)return;
+        ingest(result);more=result.hasMore;
+      }
+      failures=0;notice();
+    }catch(e){failures++;notice("Refresh failed: "+e.message+". Last successful snapshot retained.");if(/session|metadata|authoriz|join the team/i.test(e.message))paused=true;}
+    finally{busy=false;connection();schedule();}
+  }
+  const taskStatus=t=>t.workspaceAuthorized===false?["Access revoked","amber"]:t.blocker?["Blocked","amber"]:t.state==="submitted"?["Needs review","amber"]:t.state==="accepted"?["Accepted","green"]:t.waitingFor?.length?["Waiting on dependency","muted"]:t.state==="claimed"?["Claimed","blue"]:["Available","muted"];
+  const status=t=>{const [label,color]=taskStatus(t);return el("span",label,"status "+color);};
+  function progress(t){
+    const p=t.progress;if(!p?.total)return muted("No explicit criteria");
+    const bar=el("div",null,"bar");bar.setAttribute("role","img");bar.setAttribute("aria-label",p.verified+" verified, "+p.reported+" reported, "+p.total+" total");
+    for(const [count,cls] of [[p.verified,"verified"],[p.reported,"reported"]]){const n=el("span",null,cls);n.style.width=count/p.total*100+"%";bar.append(n);}
+    return box("",bar,muted(p.verified+"/"+p.total+" verified · "+p.reported+" awaiting verification"));
+  }
+  function choose(id){selected=id;detail=null;gitInfo=null;form=null;if(tab!=="review")tab="tasks";render(true);refresh(true);}
+  function taskRow(t){
+    const n=item(row(group(btn(t.title,()=>choose(t.id),"link"),muted((t.owner||t.assignee||"Unassigned")+" · "+(t.mode==="readonly"?"Read-only":"Write workspace"))),status(t)),progress(t));
+    if(t.blocker)n.append(el("p",t.blocker,"amber"));
+    if(t.waitingFor?.length)n.append(muted("Waiting for "+t.waitingFor.map(id=>data.tasks.find(x=>x.id===id)?.title||id).join(", ")));
+    if(t.operation)n.append(muted("Tool request: "+t.operation.tool));return n;
+  }
+  function overview(){
+    const attention=data.tasks.filter(t=>t.blocker||t.state==="submitted"||t.workspaceAuthorized===false);
+    const alerts=panel("Needs attention",...(attention.length?attention.map(taskRow):[empty("No blockers or submitted tasks.")]));
+    const members=panel("Members");
+    for(const m of data.members){
+      const tasks=data.tasks.filter(t=>t.owner===m.name&&["claimed","submitted"].includes(t.state));
+      members.append(item(row(group(el("h3",m.name+(m.self?" (you)":"")),muted((m.leader?"Leader":"Worker")+" · last observed "+time(m.seen))),el("span",tasks.length?"Assigned":m.leader?"Coordinator":"No active task","status muted")),...tasks.map(taskRow)));
+    }
+    return box(mode==="pip"?"stack":"columns",alerts,members);
+  }
+  function timeline(){
+    const n=panel("Activity",muted("Latest 250 observed events · not model-thinking telemetry"));
+    if(!events.length)n.append(empty("No events observed."));
+    const names={joined:"Member joined",left:"Member left",created:"Team created",task_created:"Task created",assigned:"Task assigned",claimed:"Task claimed",submitted:"Submitted",accepted:"Accepted",changes_requested:"Changes requested",blocked:"Blocker raised",blocker_resolved:"Blocker resolved",transferred:"Task transferred",criterion_report:"Evidence reported",criterion_verify:"Criterion verified",criterion_reopen:"Criterion reopened",released:"Task released"};
+    for(const e of [...events].reverse()){
+      const b=e.body||{},t=data.tasks.find(x=>x.id===b.taskId),title=e.kind==="operation"?b.tool+" · "+b.outcome:names[e.kind]||e.kind;
+      n.append(box("event",el("span",time(e.created),"muted mono"),group(el("h3",e.name+" · "+title),muted([t?.title,b.to,b.text,b.note,b.durationMs!=null?b.durationMs+" ms":null,b.exitCode!=null?"exit "+b.exitCode:null].filter(Boolean).join(" · ")))));
+    }
+    n.append(btn("Write team message",()=>openForm({kind:"message"})));if(form?.kind==="message")n.append(formView());return n;
+  }
+  function openForm(config){form=config;render(true);}
+  async function mutate(name,args){
+    if(writing)return;writing=true;clearTimeout(timer);
+    try{await call(name,{teamId:data.team.id,...args});form=null;notice();render(true);}
+    catch(e){notice(e.message);throw e;}
+    finally{writing=false;await refresh(true);schedule();}
+  }
+  function formView(){
+    const config=form,f=el("form",null,"form");let select=null;
+    if(config.options){const l=el("label","Choose a worker");select=el("select");for(const value of config.options){const o=el("option",value||"Unassigned");o.value=value;select.append(o);}l.append(select);f.append(l);}
+    const label=el("label",config.kind==="blocker"?"Blocker reason":config.kind==="message"?"Team message":"Evidence or decision note"),note=el("textarea");
+    note.required=config.kind!=="assign";note.maxLength=config.kind==="blocker"?1000:8000;label.append(note);if(config.kind!=="assign")f.append(label);
+    const submit=el("button",config.kind==="review"&&config.accept?"Confirm acceptance":"Confirm","primary");submit.type="submit";
+    f.append(row(submit,btn("Cancel",()=>{form=null;render(true);})));
+    f.addEventListener("submit",async e=>{
+      e.preventDefault();submit.disabled=true;
+      const args=config.taskId?{taskId:config.taskId}:{},value=note.value.trim();let name;
+      switch(config.kind){
+        case "message":name="team.messages";args.text=value;break;
+        case "review":name="team.review";Object.assign(args,{accept:config.accept,note:value});break;
+        case "assign":name="team.tasks";Object.assign(args,{action:"assign",memberName:select.value||null});break;
+        case "release":name="team.tasks";Object.assign(args,{action:"release",note:value});break;
+        case "transfer":name="team.control";Object.assign(args,{action:"transfer",memberName:select.value,note:value});break;
+        case "blocker":name="team.control";Object.assign(args,{action:"blocker",reason:value});break;
+        default:name="team.control";Object.assign(args,{action:config.kind,criterionId:config.criterionId,note:value});
+      }
+      try{await mutate(name,args);}catch{submit.disabled=false;}
+    });return f;
+  }
+  function inspector(){
+    const t=data.tasks.find(x=>x.id===selected);if(!t)return panel("Task inspector",empty("Select a task to inspect its brief and evidence."));
+    const n=panel(t.title,row(status(t),muted(t.mode)));
+    if(t.workspaceAuthorized===false){n.append(empty("Workspace access revoked."));return n;}
+    if(!detail||detail.id!==t.id){n.append(empty("Loading task details…"));return n;}
+    const d=detail,leader=data.team.role==="leader",owner=data.members.find(m=>m.self)?.name===t.owner;
+    n.append(item(el("h3","Brief"),el("p",d.brief,"scrolltext")));
+    const criteria=item(el("h3","Acceptance criteria"));
+    if(!d.criteria?.length)criteria.append(empty("No explicit criteria."));
+    for(const c of d.criteria||[]){
+      const line=item(row(group(el("h3",c.title),muted(c.state)),el("span",c.state==="verified"?"✓":c.state==="reported"?"●":"○","status")));
+      if(c.evidence)line.append(el("p",c.evidence,"scrolltext muted"));if(c.review)line.append(muted("Review: "+c.review));
+      const actions=box("actions"),add=(label,kind)=>actions.append(btn(label,()=>openForm({kind,taskId:t.id,criterionId:c.id})));
+      if(owner&&t.state==="claimed"&&c.state!=="verified")add("Report evidence","report");
+      if(leader&&["claimed","submitted"].includes(t.state)){if(c.state==="reported")add("Verify","verify");if(c.state!=="pending")add("Reopen","reopen");}
+      if(actions.childNodes.length)line.append(actions);criteria.append(line);
+    }
+    n.append(criteria);
+    if(d.result)n.append(item(el("h3","Submission"),el("p",d.result,"scrolltext")));
+    if(d.review)n.append(item(el("h3","Review note"),el("p",d.review,"scrolltext")));
+    if(t.branch)n.append(item(el("h3","Git evidence"),el("p",t.branch,"mono"),muted(d.commit_sha||"No submitted commit"),btn("Inspect committed changes",async()=>{
+      try{const id=t.id,result=await call("team.inspect",{teamId:data.team.id,taskId:id,gitEvidence:true});if(selected===id){gitInfo=result;render(true);}}catch(e){notice(e.message);}
+    })));
+    if(gitInfo?.id===t.id&&gitInfo.git)n.append(item(muted("Observed HEAD · "+gitInfo.git.head),muted(gitInfo.git.dirty?"Uncommitted changes present":"Clean at inspection"),el("pre",gitInfo.git.stats||"No committed changes","scrolltext")));
+    const controls=box("actions"),workers=data.members.filter(m=>!m.leader).map(m=>m.name);
+    if(leader&&t.state==="pending")controls.append(btn("Assign",()=>openForm({kind:"assign",taskId:t.id,options:["",...workers]})));
+    if(t.state==="claimed"&&(leader||owner)){
+      controls.append(btn(t.blocker?"Update blocker":"Report blocker",()=>openForm({kind:"blocker",taskId:t.id})));
+      if(t.blocker)controls.append(btn("Resolve blocker",()=>mutate("team.control",{action:"blocker",taskId:t.id,reason:null}).catch(()=>{})));
+      controls.append(btn("Release task",()=>openForm({kind:"release",taskId:t.id})));
+      const eligible=workers.filter(name=>name!==t.owner&&!data.tasks.some(x=>x.owner===name&&["claimed","submitted"].includes(x.state)));
+      if(leader&&eligible.length)controls.append(btn("Transfer task",()=>openForm({kind:"transfer",taskId:t.id,options:eligible})));
+    }
+    if(leader&&t.state==="submitted"){
+      const accept=btn("Accept",()=>openForm({kind:"review",taskId:t.id,accept:true}),"primary");accept.disabled=d.criteria?.some(c=>c.state!=="verified")||false;
+      controls.append(accept,btn("Request changes",()=>openForm({kind:"review",taskId:t.id,accept:false})));
+      if(t.mode==="write")n.append(muted("Acceptance requires the submitted commit already merged. No automatic merge."));
+    }
+    if(controls.childNodes.length)n.append(controls);if(form?.taskId===t.id)n.append(formView());return n;
+  }
+  function tasksView(review=false){
+    const tasks=review?data.tasks.filter(t=>t.state==="submitted"):data.tasks;
+    return box("columns",panel(review?"Review queue":"Task board",...(tasks.length?tasks.map(taskRow):[empty(review?"Nothing to review.":"No tasks yet.")])),inspector());
+  }
+  function resources(){
+    const n=panel("Workspace & execution",muted("Configured capacity: "+(data.capacity?.configured??"—")+" · tracked active long commands: "+(data.capacity?.activeTeamCommands??"—")));
+    for(const t of data.tasks.filter(t=>t.workspace)){
+      const line=item(row(group(el("h3",t.title),muted(t.mode==="readonly"?"Original checkout · read-only":t.branch||t.workspace)),status(t)));
+      for(const c of t.commands||[])line.append(muted(c.id+" · "+c.status+(c.exitCode!=null?" · exit "+c.exitCode:"")));n.append(line);
+    }
+    n.append(muted("Inspect storage explicitly with rootbound team-workspace inspect. Unique physical APFS usage is not reported."));return n;
+  }
+  function render(force=false){
+    connection();if(!data)return;
+    // Keep an open form or keyboard focus intact during automatic updates.
+    if(!force&&(form||$("body").contains(document.activeElement)))return;
+    $("heading").textContent=data.team?.name||"Rootbound Teams";
+    $("metrics").hidden=!data.team;$("tabs").hidden=!data.team;
+    const body=$("body");body.replaceChildren();
+    if(!data.team){
+      for(const t of data.teams||[])body.append(item(row(group(el("h3",t.name),muted(t.projectRef)),btn("Open",async()=>{try{ingest(await call("team.dashboard",{teamId:t.id}),true);schedule();}catch(e){notice(e.message);}}))));
+      if(!(data.teams||[]).length)body.append(empty("No teams. Ask ChatGPT to create one."));return;
+    }
+    const metrics=$("metrics");metrics.replaceChildren();
+    for(const [v,l] of [[data.members.length,"Members"],[data.tasks.filter(t=>t.state==="claimed").length,"Claimed"],[data.tasks.filter(t=>t.blocker||t.state==="submitted").length,"Need attention"],[data.tasks.filter(t=>t.state==="accepted").length+"/"+data.tasks.length,"Accepted"]])metrics.append(box("metric",el("b",v),muted(l)));
+    const nav=$("tabs");nav.replaceChildren();for(const [key,label] of views){const b=btn(label,()=>{tab=key;form=null;render(true);});b.setAttribute("aria-selected",String(tab===key));nav.append(b);}
+    body.append(mode==="pip"||tab==="overview"?overview():tab==="activity"?timeline():tab==="resources"?resources():tasksView(tab==="review"));
+  }
+  $("refresh").addEventListener("click",()=>refresh(true));$("pause").addEventListener("click",()=>{paused=!paused;connection();if(paused)clearTimeout(timer);else refresh(true);});
+  $("expand").addEventListener("click",()=>display(mode==="fullscreen"?"inline":"fullscreen"));$("pip").addEventListener("click",()=>display(mode==="pip"?"inline":"pip"));
+  document.addEventListener("visibilitychange",()=>{if(document.hidden)clearTimeout(timer);else refresh();});
+  function teardown(){closed=true;clearTimeout(timer);for(const p of pending.values()){clearTimeout(p.deadline);p.reject(new Error("Widget closed"));}pending.clear();}
+  window.addEventListener("pagehide",teardown);
+  window.addEventListener("message",e=>{
+    if(e.source!==window.parent||e.data?.jsonrpc!=="2.0")return;const m=e.data;
+    if(pending.has(m.id)&&!m.method){const p=pending.get(m.id);pending.delete(m.id);clearTimeout(p.deadline);if(m.error)p.reject(new Error(m.error.message||"Host request failed"));else p.resolve(m.result);return;}
+    if(m.method==="ui/notifications/tool-result"){try{ingest(unpack(m.params),true);schedule();}catch(e){notice(e.message);}}
+    else if(m.method==="ui/notifications/host-context-changed")hostContext(m.params);
+    else if(m.method==="ui/resource-teardown"){teardown();window.parent.postMessage({jsonrpc:"2.0",id:m.id,result:{}},"*");}
+  });
+  function legacyInit(){
+    if(ready||!window.openai?.callTool)return;legacy=true;
+    hostContext({theme:window.openai.theme,displayMode:window.openai.displayMode,availableDisplayModes:window.openai.requestDisplayMode?["inline","fullscreen","pip"]:[]});
+    if(!data&&window.openai.toolOutput)ingest(window.openai.toolOutput,true);schedule();
+  }
+  window.addEventListener("openai:set_globals",legacyInit);
+  if(window.parent!==window)request("ui/initialize",{appInfo:{name:"Rootbound Teams",version:"2.0.0"},appCapabilities:{},protocolVersion:"2026-01-26"},5000).then(result=>{
+    ready=true;legacy=false;window.parent.postMessage({jsonrpc:"2.0",method:"ui/notifications/initialized"},"*");hostContext(result?.hostContext);schedule();
+  }).catch(()=>{legacyInit();if(!legacy)notice("Direct calls unavailable. Ask ChatGPT to show team status.");});
+  legacyInit();
+})();

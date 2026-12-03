@@ -184,12 +184,12 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
     }
     const obj=fields=>z.object(fields).strict();
     tool("team.create","Create a persistent model-free team for an already authorized project.",obj({name:label,projectRef,memberName:label}),async(who,args)=>{
-      await project(args.projectRef);return teams.create(who,args);
-    });
+      await project(args.projectRef);const created=teams.create(who,args);return dashboard(who,created.team.id);
+    },false,widgetMeta);
     tool("team.join","Join an existing team from a separate ChatGPT conversation.",obj({...teamField,name:label.optional(),leave:z.boolean().default(false)}),async(who,{teamId,name,leave})=>{
       await authorizedTeam(who,teamId);if(leave)return teams.leave(who,teamId);if(!name)throw new Error("Joining requires a member name");return teams.join(who,teamId,name);
     });
-    server.registerResource("Rootbound Teams",uri,{title:"Rootbound Teams",mimeType:"text/html;profile=mcp-app"},async()=>({contents:[{uri,mimeType:"text/html;profile=mcp-app",text:readFileSync(new URL("./teams-widget.html",import.meta.url),"utf8")}]}));
+    server.registerResource("Rootbound Teams",uri,{title:"Rootbound Teams",mimeType:"text/html;profile=mcp-app"},async()=>({contents:[{uri,mimeType:"text/html;profile=mcp-app",text:readFileSync(new URL("./teams-widget.html",import.meta.url),"utf8").replace("/* ROOTBOUND_TEAMS_SCRIPT */",()=>readFileSync(new URL("./teams-widget.js",import.meta.url),"utf8")),_meta:{"openai/ui":{availableDisplayModes:["inline","fullscreen","pip"]}}}]}));
     tool("team.status","Discover teams or inspect a joined team's task board and members. Last seen is not model activity.",obj({teamId:ref.optional()}),async(who,{teamId})=>{
       if(!teamId) {
         const current=await access();
