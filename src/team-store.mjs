@@ -11,6 +11,7 @@ const bounded = (value, max = 8000) => {
 export function openTeamStore(filename, { now = Date.now } = {}) {
   const db = new DatabaseSync(filename);
   db.exec(`
+    PRAGMA journal_mode=WAL;
     PRAGMA foreign_keys=ON;
     PRAGMA busy_timeout=5000;
     CREATE TABLE IF NOT EXISTS teams (
@@ -93,7 +94,7 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
     join(identity, ref, name) {
       return tx(() => {
         team(identity, ref);
-        const existing = query("SELECT 1 FROM members WHERE team=? AND session=?", ref, identity.session);
+        const existing = query("SELECT 1 FROM members WHERE team=? AND session=? AND left_at IS NULL", ref, identity.session);
         if (!existing && query("SELECT count(*) AS n FROM members WHERE team=? AND left_at IS NULL", ref).n >= 32) fail("Team member limit reached");
         if (!existing) {
           run("INSERT INTO members(team,session,name,seen) VALUES(?,?,?,?) ON CONFLICT(team,session) DO UPDATE SET name=excluded.name,seen=excluded.seen,left_at=NULL", ref, identity.session, bounded(name,80), now());

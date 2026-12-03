@@ -28,6 +28,10 @@ try {
   store.publish(a,team,"memory","Shared");
   assert.ok(other.events(b,team).events.some(e=>e.body.text==="Shared"));
   assert.equal(store.active(a),null);
+  assert.equal(store.isWorker(a),true);
+  store.leave(a,team);assert.equal(store.isWorker(a),false);
+  store.join(a,team,"A again");assert.equal(store.isWorker(a),true);
+  assert.throws(()=>other.leave(b,team),/active task/);
   store.close(); store=openTeamStore(file);
   assert.equal(store.status(leader,team).tasks.find(t=>t.id===first).state,"accepted");
 } finally { store.close(); other.close(); await rm(dir,{recursive:true,force:true}); }

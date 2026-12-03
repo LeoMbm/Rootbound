@@ -1,0 +1,63 @@
+# Rootbound Teams (experimental, opt-in)
+
+Teams coordinates separate ChatGPT conversations. It never creates or wakes a conversation, calls a Codex model, or uses an OpenAI API key. Model inference remains in ChatGPT. Existing Rootbound exact-root trust and connection project grants still apply. The session and subject metadata correlate tool calls; they are not authentication credentials and do not widen local access.
+
+## Enable
+
+Stop the runtime, then start with the environment option:
+
+```sh
+rootbound stop
+ROOTBOUND_TEAMS=1 ROOTBOUND_COMMAND_CONCURRENCY=4 ROOTBOUND_COMMAND_QUEUE=16 rootbound start /path/to/authorized-project
+```
+
+Refresh the ChatGPT MCP connection to discover nine additional `team.*` tools. Default non-Teams behavior (39 tools, one buffered command) is unchanged. Teams uses a saved connection with enforced project access and requires both `openai/session` and `openai/subject` metadata. If the host/tunnel omits them, Teams refuses to identify the caller; do not synthesize session IDs. Teams state is stored in the private Rootbound state directory (`teams.sqlite3`); raw host identifiers are not persisted.
+
+In the leader chat: ask Rootbound to create a team and create tasks with scoped briefs and acceptance criteria. In separate conversations: list teams, join the selected team, and claim one available task. Research tasks use the original project read-only. Write tasks must use distinct, locally connected Git worktrees. A worker cannot claim a second active task. Dependencies become available when accepted; the leader does not claim work. Use `team.memory` / `team.messages` to publish notes and poll the shared event log. These are stored messages, not model notifications.
+
+## Smart workspaces
+
+Creation runs in the local operator CLI, not an unrestricted MCP filesystem process. This preserves the existing explicit trust boundary. A worktree is created only when a write task requires one. The destination must be outside the source project, with an existing parent directory, and the branch must start with `rootbound-teams/`.
+
+```sh
+rootbound team-workspace plan /path/to/project auto
+rootbound team-workspace create /path/to/project /path/to/worker rootbound-teams/my-team/frontend cow
+rootbound connect /path/to/worker
+```
+
+- `readonly`: no checkout, no extra files. Team research uses the original root.
+- `sparse`: Git cone-mode checkout of specified directories (plus root/parent files).
+- `cow`: clones tracked files from a clean source checkout using forced filesystem cloning; a physical-copy fallback is forbidden. Git objects are already shared. The source and destination must support clonefile on the same filesystem. Untracked/ignored files are never copied. Tracked secrets remain tracked; remove them from Git before provisioning if needed. Submodules and unusual index entries are deliberately unsupported.
+- `full`: explicit ordinary checkout, never an automatic fallback.
+- `auto`: sparse when directories are supplied, otherwise forced CoW. If cloning fails, choose another strategy explicitly.
+
+```sh
+rootbound team-workspace create /path/to/project /path/to/docs rootbound-teams/my-team/docs sparse docs
+rootbound team-workspace inspect /path/to/worker
+rootbound team-workspace deps /path/to/worker clone
+```
+
+The dependency command uses pnpm's own content-addressed store, a separate node_modules layout, a frozen lockfile and disabled lifecycle scripts. Explicit `auto` allows pnpm's normal fallback behavior; no shared mutable node_modules symlink is created. Run required project build scripts separately only after reviewing them. The dependency helper is macOS/Linux; use pnpm manually on Windows.
+
+`ROOTBOUND_TEAM_WORKSPACE_MAX_BYTES` caps the estimated logical tracked bytes at creation. `ROOTBOUND_TEAM_STORAGE_MAX_BYTES` also counts materialized logical bytes of existing worktrees under the same `rootbound-teams/TEAM/` branch prefix. These are admission budgets, not filesystem quotas: build outputs, smudge filters, package installs and later writes can increase usage. Inspection reports logical and allocated bytes (allocated blocks may be shared), volume free bytes and truncation. It never claims to know unique physical APFS usage. External SSDs are supported where the selected Git/filesystem mode works; CoW cannot cross volumes.
+
+## Review and cleanup
+
+Workers commit and submit a concise report and test results. Rootbound verifies clean Git status, the original task branch, and ancestry; records the actual commit SHA, not a model-provided hash. The leader reviews the diff and tests, explicitly merges the worker branch into the original project, and accepts only when the submitted commit is an ancestor of the original HEAD. Merge conflicts are left for explicit resolution. Rejected tasks retain the worker and worktree. Release preserves all worktree files and resets task ownership; workers must claim again or explicitly leave before using normal project tools.
+
+```sh
+rootbound team-workspace remove /path/to/project /path/to/worker
+rootbound project remove /path/to/worker --remove-trust
+```
+
+Removal refuses dirty, unmerged, ignored-file-containing, unrelated or non-Teams worktrees, and retains the branch. Clean generated files yourself before removing it. Do not remove a workspace with a claimed/submitted task. No automatic deletion or merge occurs.
+
+## Limits and safety
+
+Task routing and reservation prevent accidental concurrent edits; they are not an adversarial security sandbox between chats of the same authorized user. The existing Codex model-free sandbox is the actual permission authority. Tool arguments are scoped to the assigned root and active commands tracked; other features (rescue, Studio editing, local MCP) are blocked in worker tasks because they do not have task-aware mutation semantics. Unenrolled sessions retain normal Rootbound access. Research is a live read-only view, not a historical snapshot. Shared Git refs and package stores are not isolated against malicious commands. Never execute untrusted repository hooks or build scripts.
+
+The scheduler admits 1–4 buffered commands and an optional bounded FIFO queue; independent workspace roots use separate bounded authority executors. Teams long commands have an additional capacity check and are associated with their originating task. Dashboard timestamps reflect last observed tool activity, not whether ChatGPT is currently generating. The dashboard is an MCP resource, not a separate Studio companion requirement.
+
+## Validation
+
+`npm run test:teams` exercises metadata, bounded FIFO, cancellation, SQLite task claims/restart/review, concurrent workspace authority, real Git worktrees and the SDK tool integration. The standard PR CI executes this suite on macOS and Windows. A real ChatGPT tunnel smoke test is still necessary before promotion from experimental: four then eight conversations, metadata correlation, read/write routing, independent commands, dependency handoff and permission revocation. Test CoW on the actual APFS volume and confirm disk usage with system tools. No model turn is needed for automated tests.

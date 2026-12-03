@@ -1,0 +1,88 @@
+import assert from "node:assert/strict";
+import { createRequire } from "node:module";
+import { mkdtemp,mkdir,writeFile,rm,realpath } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { execFileSync } from "node:child_process";
+import { createTeamsRuntime,TEAM_TOOL_NAMES } from "../src/team-tools.mjs";
+import { openTeamStore } from "../src/team-store.mjs";
+import { createSmartWorkspace } from "../src/smart-workspace.mjs";
+const require=createRequire(import.meta.url);
+const {McpServer}=require("@modelcontextprotocol/server");
+const {Client,InMemoryTransport}=require("@modelcontextprotocol/client");
+const temp=await mkdtemp(path.join(os.tmpdir(),"rootbound-teams-tools-"));
+const dir=await realpath(temp);
+const source=path.join(dir,"source"),work=path.join(dir,"work");
+const mainRef="project_"+"a".repeat(20),workRef="project_"+"b".repeat(20);
+const git=(cwd,...args)=>execFileSync("git",["-C",cwd,...args],{stdio:["ignore","pipe","pipe"]}).toString().trim();
+const teams=openTeamStore(path.join(dir,"teams.sqlite"));
+const clients=[];
+try{
+  await mkdir(source);git(source,"init");git(source,"config","user.email","test@example.invalid");git(source,"config","user.name","Test");
+  await writeFile(path.join(source,"a.txt"),"base");git(source,"add",".");git(source,"commit","-m","base");
+  await createSmartWorkspace({source,destination:work,branch:"rootbound-teams/test/worker",mode:"full"});
+  const projects=[{projectRef:mainRef,root:source,trusted:true},{projectRef:workRef,root:work,trusted:true}];
+  let grants=[mainRef,workRef];
+  const store={listProjects:()=>projects,getCommand:()=>null};
+  const authority={
+    async resolveAuthority({cwd}){return {trustedAncestor:cwd};},
+    async exec({command,cwd,access}){
+      assert.equal(access,"readOnly");
+      try{return {exitCode:0,stdout:execFileSync(command[0],command.slice(1),{cwd,stdio:["ignore","pipe","pipe"]}).toString()};}
+      catch(e){return {exitCode:e.status??1,stdout:""};}
+    },
+  };
+  const runtime=createTeamsRuntime({teams,store,projectAccessProvider:async()=>({enforced:true,connectionId:"connection-test",projectRefs:grants}),authorityExecutor:authority});
+  // Real SDK transport: the actual v2 handler context must retain custom _meta.
+  const server=new McpServer({name:"teams-test",version:"1.0.0"});
+  runtime.register(server);
+  const [ct,st]=InMemoryTransport.createLinkedPair();
+  const client=new Client({name:"teams-test-client",version:"1.0.0"});
+  await server.connect(st);await client.connect(ct);clients.push(client,server);
+  const names=(await client.listTools()).tools.map(t=>t.name);
+  assert.deepEqual(names.sort(),[...TEAM_TOOL_NAMES].sort());
+  const ctx=(session,subject="user")=>({mcpReq:{_meta:{"openai/session":session,"openai/subject":subject}}});
+  async function call(session,name,args,subject="user"){
+    const response=await client.callTool({name,arguments:args,_meta:{"openai/session":session,"openai/subject":subject}});
+    return response;
+  }
+  async function ok(...args){const r=await call(...args);assert.equal(r.isError??false,false,JSON.stringify(r.structuredContent));return r.structuredContent;}
+  async function bad(...args){const r=await call(...args);assert.equal(r.isError,true,JSON.stringify(r.structuredContent));}
+  const create=await ok("leader","team.create",{name:"Test",projectRef:mainRef,memberName:"Lead"});
+  const teamId=create.team.id;
+  for(let i=1;i<=8;i++)await ok("worker"+i,"team.join",{teamId,name:"Worker "+i});
+  await bad("foreign","team.join",{teamId,name:"Foreign"},"different-user");
+  const taskId=(await ok("leader","team.tasks",{teamId,action:"add",title:"Write",brief:"Change a.txt and commit",mode:"write"})).id;
+  await bad("worker1","team.claim",{teamId,taskId,workspaceRef:mainRef});
+  const attempts=await Promise.all(["worker1","worker2","worker3","worker4"].map(s=>call(s,"team.claim",{teamId,taskId,workspaceRef:workRef})));
+  assert.equal(attempts.filter(r=>!r.isError).length,1);
+  const winner="worker"+(attempts.findIndex(r=>!r.isError)+1);
+  const passthrough=async args=>({structuredContent:args});
+  assert.equal((await runtime.invoke("codex.read_many",{paths:["a.txt"]},ctx(winner),passthrough)).structuredContent.cwd,work);
+  assert.equal((await runtime.invoke("codex.precise_edit",{cwd:source},ctx(winner),passthrough)).isError,true);
+  assert.equal((await runtime.invoke("local_mcp.call_tool",{},ctx(winner),passthrough)).isError,true);
+  assert.equal((await runtime.invoke("codex.command_exec",{cwd:work},ctx("worker8"),passthrough)).isError,true);
+  await writeFile(path.join(work,"a.txt"),"changed");
+  await bad(winner,"team.submit",{teamId,taskId,result:"Done"});
+  git(work,"add",".");git(work,"commit","-m","worker change");
+  const submitted=await ok(winner,"team.submit",{teamId,taskId,result:"Done"});
+  assert.equal(submitted.commit_sha,git(work,"rev-parse","HEAD"));
+  await bad("leader","team.review",{teamId,taskId,accept:true,note:"not merged"});
+  git(source,"merge","--ff-only","rootbound-teams/test/worker");
+  await ok("leader","team.review",{teamId,taskId,accept:true,note:"Verified"});
+  const readonlyId=(await ok("leader","team.tasks",{teamId,action:"add",title:"Read",brief:"Inspect",mode:"readonly",deps:[taskId]})).id;
+  await ok("worker8","team.claim",{teamId,taskId:readonlyId});
+  assert.equal((await runtime.invoke("codex.apply_patch",{patch:"x"},ctx("worker8"),passthrough)).isError,true);
+  assert.equal((await runtime.invoke("codex.command_exec",{access:"readOnly"},ctx("worker8"),passthrough)).structuredContent.cwd,source);
+  await ok("worker8","team.memory",{teamId,text:"A finding"});
+  assert.ok((await ok("leader","team.messages",{teamId})).events.some(e=>e.body.text==="A finding"));
+  grants=[mainRef];
+  await bad("worker1","team.claim",{teamId,taskId,workspaceRef:workRef});
+  grants=[];
+  await bad("leader","team.status",{teamId});
+  assert.deepEqual((await ok("leader","team.status",{})).teams,[]);
+}finally{
+  for(const client of clients)await client.close().catch(()=>{});
+  teams.close();await rm(dir,{recursive:true,force:true});
+}
+console.log("team-tools: ok");
