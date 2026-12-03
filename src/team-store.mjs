@@ -178,7 +178,7 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
     },
     dashboard(identity,ref,{after=null,taskId=null}={}) {
       const state=snapshot(identity,ref,false);
-      const criteria=all("SELECT c.* FROM team_criteria c JOIN tasks t ON t.id=c.task WHERE t.team=? ORDER BY c.position",ref);
+      const criteria=all("SELECT c.task,c.state FROM team_criteria c JOIN tasks t ON t.id=c.task WHERE t.team=? ORDER BY c.position",ref);
       const blockers=new Map(all("SELECT b.* FROM team_blockers b JOIN tasks t ON t.id=b.task WHERE t.team=?",ref).map(b=>[b.task,b]));
       const states=new Map(state.tasks.map(t=>[t.id,t.state]));
       const byTask=new Map();

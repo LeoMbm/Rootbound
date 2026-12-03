@@ -22,10 +22,10 @@ try{
   await writeFile(path.join(source,"a.txt"),"base");git(source,"add",".");git(source,"commit","-m","base");
   await createSmartWorkspace({source,destination:work,branch:"rootbound-teams/test/worker",mode:"full"});
   const projects=[{projectRef:mainRef,root:source,trusted:true},{projectRef:workRef,root:work,trusted:true}];
-  let grants=[mainRef,workRef];
+  let grants=[mainRef,workRef], authorityCalls=0;
   const store={listProjects:()=>projects,getCommand:()=>null};
   const authority={
-    async resolveAuthority({cwd}){return {trustedAncestor:cwd};},
+    async resolveAuthority({cwd}){authorityCalls++;return {trustedAncestor:cwd};},
     async exec({command,cwd,access}){
       assert.equal(access,"readOnly");
       try{return {exitCode:0,stdout:execFileSync(command[0],command.slice(1),{cwd,stdio:["ignore","pipe","pipe"]}).toString()};}
@@ -71,18 +71,33 @@ try{
   git(source,"fetch","--no-tags",work,"refs/heads/rootbound-teams/test/worker:refs/heads/rootbound-teams/test/worker");
   git(source,"merge","--ff-only","rootbound-teams/test/worker");
   await ok("leader","team.review",{teamId,taskId,accept:true,note:"Verified"});
-  const readonlyId=(await ok("leader","team.tasks",{teamId,action:"add",title:"Read",brief:"Inspect",mode:"readonly",deps:[taskId]})).id;
+  const readonlyId=(await ok("leader","team.tasks",{teamId,action:"add",title:"Read",brief:"Inspect",mode:"readonly",deps:[taskId],criteria:["Document findings"]})).id;
   await ok("leader","team.tasks",{teamId,action:"assign",taskId:readonlyId,memberName:"Worker 8"});
   await bad("worker7","team.claim",{teamId,taskId:readonlyId});
   assert.equal((await ok("worker8","team.claim",{teamId})).id,readonlyId);
   assert.equal((await runtime.invoke("codex.apply_patch",{patch:"x"},ctx("worker8"),passthrough)).isError,true);
   assert.equal((await runtime.invoke("codex.command_exec",{access:"readOnly"},ctx("worker8"),passthrough)).structuredContent.cwd,source);
+  const before=authorityCalls;
+  const snapshot=await ok("leader","team.dashboard",{teamId,taskId:readonlyId});
+  assert.equal(authorityCalls,before,"dashboard refresh must not launch authority resolution");
+  const criterionId=snapshot.detail.criteria[0].id;
+  await bad("worker7","team.control",{teamId,taskId:readonlyId,action:"report",criterionId,note:"wrong owner"});
+  await ok("worker8","team.control",{teamId,taskId:readonlyId,action:"report",criterionId,note:"A finding"});
+  await ok("leader","team.control",{teamId,taskId:readonlyId,action:"verify",criterionId,note:"Checked"});
+  await ok("worker8","team.control",{teamId,taskId:readonlyId,action:"blocker",reason:"Need more input"});
+  await ok("leader","team.control",{teamId,taskId:readonlyId,action:"transfer",memberName:"Worker 7",note:"Continue"});
+  await bad("worker8","team.control",{teamId,taskId:readonlyId,action:"blocker",reason:null});
+  await ok("worker7","team.control",{teamId,taskId:readonlyId,action:"blocker",reason:null});
+  const delta=await ok("leader","team.dashboard",{teamId,after:snapshot.nextCursor});
+  assert.ok(delta.events.some(e=>e.kind==="transferred"));
+  assert.equal(delta.tasks.find(t=>t.id===readonlyId).owner,"Worker 7");
   await ok("worker8","team.memory",{teamId,text:"A finding"});
   assert.ok((await ok("leader","team.messages",{teamId})).events.some(e=>e.body.text==="A finding"));
   grants=[mainRef];
   await bad("worker1","team.claim",{teamId,taskId,workspaceRef:workRef});
   grants=[];
   await bad("leader","team.status",{teamId});
+  await bad("leader","team.dashboard",{teamId});
   assert.deepEqual((await ok("leader","team.status",{})).teams,[]);
 }finally{
   for(const client of clients)await client.close().catch(()=>{});

@@ -14,8 +14,11 @@ const projectRef=z.string().regex(/^project_[0-9a-f]{20}$/);
 const label=z.string().min(1).max(120);
 const body=z.string().min(1).max(8000);
 const teamField={teamId:ref};
-export const TEAM_TOOL_NAMES=Object.freeze(["team.create","team.join","team.status","team.tasks","team.claim","team.submit","team.review","team.memory","team.messages"]);
-const uri="ui://rootbound/teams-v1.html";
+export const TEAM_TOOL_NAMES=Object.freeze(["team.create","team.join","team.status","team.tasks","team.claim","team.submit","team.review","team.memory","team.messages","team.dashboard","team.control","team.inspect"]);
+const uri="ui://rootbound/teams-v2.html";
+const widgetMeta={ui:{resourceUri:uri,visibility:["model","app"]},"openai/outputTemplate":uri};
+const appMeta={ui:{visibility:["app"]},"openai/widgetAccessible":true};
+const interactiveMeta={ui:{visibility:["model","app"]},"openai/widgetAccessible":true};
 const readonlyTools=new Set(["codex.repo_search","codex.read_many","codex.git_status","codex.git_diff","codex.project_context","codex.skill_list","codex.skill_read"]);
 const commandControls=new Set(["codex.command_poll","codex.command_write","codex.command_terminate"]);
 const writeTools=new Set(["codex.apply_patch","codex.precise_edit","codex.command_start","codex.command_exec"]);
@@ -26,6 +29,7 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
   const scopedCall=new AsyncLocalStorage();
   const busy=new Set();
   const starting=new Set();
+  const operations=new Map();
   async function access() {
     const current=await projectAccessProvider();
     if (!current?.enforced || !current.connectionId) throw new Error("Teams requires a saved, scoped Rootbound connection");
@@ -43,6 +47,27 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
   }
   async function authorizedTeam(who,teamId) {
     return project(teams.lookup(who,teamId).projectRef);
+  }
+  // Dashboard polling reads only the coordination database and current project
+  // grants. No Git, model, sandbox process, or filesystem contents are read.
+  async function dashboardAccess(who,teamId) {
+    const current=await access();
+    const ref=teams.lookup(who,teamId).projectRef;
+    const project=store.listProjects().find(p=>p.projectRef===ref);
+    if(!project?.trusted||!current.projectRefs.includes(ref))throw new Error("Team project is no longer authorized");
+    return current;
+  }
+  async function dashboard(who,teamId,args={}) {
+    const current=await dashboardAccess(who,teamId);
+    const data=teams.dashboard(who,teamId,args);
+    for(const task of data.tasks){
+      task.operation=operations.get(task.id)??null;
+      task.workspaceAuthorized=!task.workspace||current.projectRefs.includes(task.workspace);
+      task.commands=task.workspaceAuthorized?teams.commands(task.id).slice(-12).map(id=>store.getCommand(id)).filter(Boolean)
+        .map(c=>({id:c.commandId,status:c.status,exitCode:c.exitCode??null,startedAt:c.startedAt,finishedAt:c.finishedAt??null})):[];
+    }
+    if(data.detail?.workspace&&!current.projectRefs.includes(data.detail.workspace))data.detail=null;
+    return {...data,capacity:{configured:maxConcurrent,activeTeamCommands:teams.commandIds().filter(id=>activeStatuses.has(store.getCommand(id)?.status)).length}};
   }
   async function git(workspace,...args) {
     const result=await authorityExecutor.exec({command:[await resolveGitExecutable(),"--no-optional-locks",...args],cwd:workspace.root,access:"readOnly",timeoutMs:15000});
@@ -113,7 +138,8 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
       if(teams.isWorker(who)&&name!=="codex.workspace_list")return typedToolResponse(()=>{throw new Error("Claim a Teams task or leave the team before using project tools");},{operation:name});
       return handler(args,ctx);
     }
-    let acquired=false;
+    let acquired=false, observed=false;
+    const startedAt=Date.now();
     try {
       if(!readonlyTools.has(name)&&!writeTools.has(name)) throw new Error("This tool is unavailable during an active Teams task; use the assigned workspace tools");
       if(args.bindingRef||args.rescueRef) throw new Error("Continuity bindings cannot be combined with a Teams task");
@@ -132,13 +158,24 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
         if(active+starting.size>=maxConcurrent) throw new Error("Teams long-command capacity reached");
         starting.add(task.id);
       }
+      operations.set(task.id,{tool:name,startedAt});
+      observed=true;
       const result=await scopedCall.run(true,()=>handler({...args,cwd:workspace.root},ctx));
       if(name==="codex.command_start" && !result?.isError && result?.structuredContent?.commandId) {
         teams.recordCommand(who,task.id,result.structuredContent.commandId);
       }
+      if(observed) {
+        try {
+          teams.recordOperation(who,task.id,{tool:name,outcome:result?.isError?"failed":name==="codex.command_start"?"started":"ok",
+            durationMs:Date.now()-startedAt,commandId:result?.structuredContent?.commandId??null,exitCode:result?.structuredContent?.exitCode??null});
+        } catch { /* telemetry must not make successful project operations look failed */ }
+      }
       return result;
-    } catch(error) { return typedToolResponse(()=>{throw error;},{operation:name}); }
-    finally { if(acquired){busy.delete(task.id);starting.delete(task.id);} }
+    } catch(error) {
+      if(observed)try{teams.recordOperation(who,task.id,{tool:name,outcome:"failed",durationMs:Date.now()-startedAt});}catch{}
+      return typedToolResponse(()=>{throw error;},{operation:name});
+    }
+    finally { if(acquired){busy.delete(task.id);starting.delete(task.id);operations.delete(task.id);} }
   }
   function register(server) {
     function tool(name,description,schema,fn,readOnly=false,meta=null) {
@@ -158,10 +195,10 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
         const current=await access();
         return {teams:teams.list(who).filter(t=>current.projectRefs.includes(t.projectRef))};
       }
-      await authorizedTeam(who,teamId);return teams.status(who,teamId);
-    },true,{ui:{resourceUri:uri,visibility:["model","app"]},"openai/outputTemplate":uri});
+      return dashboard(who,teamId);
+    },true,widgetMeta);
     tool("team.tasks","Leader creates or assigns tasks; owner/leader releases a claimed task without deleting files.",z.discriminatedUnion("action",[
-      obj({...teamField,action:z.literal("add"),title:label,brief:body,mode:z.enum(["readonly","write"]),deps:z.array(ref).max(32).default([])}),
+      obj({...teamField,action:z.literal("add"),title:label,brief:body,mode:z.enum(["readonly","write"]),deps:z.array(ref).max(32).default([]),criteria:z.array(z.string().min(1).max(240)).max(24).default([])}),
       obj({...teamField,action:z.literal("release"),taskId:ref,note:body}),
       obj({...teamField,action:z.literal("assign"),taskId:ref,memberName:label.nullable()}),
     ]),async(who,args)=>{
@@ -169,7 +206,7 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
       if(args.action==="add") return teams.addTask(who,args.teamId,args);
       if(args.action==="assign") return teams.assign(who,args.teamId,args.taskId,args.memberName);
       return exclusive(args.taskId,()=>teams.release(who,args.teamId,args.taskId,args.note));
-    });
+    },false,interactiveMeta);
     tool("team.claim","Atomically claim an available task, optionally choosing the next eligible task and an authorized clean workspace automatically. Read-only tasks use the original project.",obj({...teamField,taskId:ref.optional(),workspaceRef:projectRef.optional()}),async(who,{teamId,taskId,workspaceRef})=>{
       const main=await authorizedTeam(who,teamId);
       const current=teams.active(who);
@@ -225,12 +262,43 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
         }
         return teams.review(who,teamId,taskId,accept,note);
       });
-    });
+    },false,interactiveMeta);
+    tool("team.dashboard","Refresh the Teams widget from coordination state only. Does not launch model or authority processes.",obj({...teamField,after:z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),taskId:ref.optional()}),async(who,{teamId,after,taskId})=>dashboard(who,teamId,{after:after??null,taskId:taskId??null}),true,appMeta);
+    tool("team.inspect","Read task brief, criteria, evidence, blockers and submission. Optionally inspect actual Git changes in the authorized worker workspace. No merge or write.",obj({...teamField,taskId:ref,gitEvidence:z.boolean().default(false)}),async(who,{teamId,taskId,gitEvidence})=>{
+      const main=await authorizedTeam(who,teamId);
+      const item=teams.detail(who,teamId,taskId);
+      if(!gitEvidence||item.mode!=="write"||!item.workspace||!item.base_sha)return item;
+      const {candidate,branch}=await worktree(main,item.workspace);
+      if(branch!==item.branch)throw new Error("Workspace branch changed");
+      const head=await git(candidate,"rev-parse","HEAD");
+      await git(candidate,"merge-base","--is-ancestor",item.base_sha,head);
+      const changed=await git(candidate,"diff","--name-only",item.base_sha,head,"--");
+      const stats=await git(candidate,"diff","--stat",item.base_sha,head,"--");
+      const dirty=!!await git(candidate,"status","--porcelain=v1","--untracked-files=all");
+      return {...item,git:{head,changedPaths:changed?changed.split("\n"):[],stats,dirty,committedOnly:true}};
+    },true,interactiveMeta);
+    tool("team.control","Report criterion evidence, verify or reopen it as leader, signal/resolve a blocker, or explicitly transfer a claimed task to another joined worker. Transfer preserves workspace and evidence; it does not start a conversation.",z.discriminatedUnion("action",[
+      obj({...teamField,taskId:ref,action:z.enum(["report","verify","reopen"]),criterionId:ref,note:body}),
+      obj({...teamField,taskId:ref,action:z.literal("blocker"),reason:z.string().min(1).max(1000).nullable()}),
+      obj({...teamField,taskId:ref,action:z.literal("transfer"),memberName:label,note:body}),
+    ]),async(who,args)=>{
+      const main=await authorizedTeam(who,args.teamId);
+      if(args.action==="blocker")return teams.blocker(who,args.teamId,args.taskId,args.reason);
+      if(args.action==="transfer")return exclusive(args.taskId,async()=>{
+        const item=teams.detail(who,args.teamId,args.taskId);
+        if(item.mode==="write"){
+          const {branch}=await worktree(main,item.workspace);
+          if(branch!==item.branch)throw new Error("Workspace branch changed");
+        }
+        return teams.transfer(who,args.teamId,args.taskId,args.memberName,args.note);
+      });
+      return teams.criterion(who,args.teamId,args.taskId,args.criterionId,args.action,args.note);
+    },false,interactiveMeta);
     for(const [name,kind] of [["team.memory","memory"],["team.messages","message"]]){
       tool(name,"Publish a concise project note or read the paginated team event log. Does not wake inactive conversations.",obj({...teamField,text:body.optional(),after:z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).default(0)}),async(who,{teamId,text,after})=>{
         await authorizedTeam(who,teamId);
         return text===undefined?teams.events(who,teamId,after):teams.publish(who,teamId,kind,text);
-      });
+      },false,interactiveMeta);
     }
   }
   return {register,invoke,isScopedCall:()=>scopedCall.getStore()===true};
