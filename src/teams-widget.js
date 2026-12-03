@@ -97,6 +97,8 @@
     const attention=data.tasks.filter(t=>t.blocker||t.state==="submitted"||t.workspaceAuthorized===false);
     const visibleAttention=mode==="pip"?attention.slice(0,3):attention;
     const alerts=panel("Needs attention",...(visibleAttention.length?visibleAttention.map(taskRow):[empty("No blockers or submitted tasks.")]));
+    if(data.team.role==="leader"&&data.tasks.some(t=>t.mode==="write"&&t.state==="pending")&&data.setup?.automatic===false)alerts.append(item(el("p","Automatic workspaces are not enabled for this project.","amber"),muted("Run rootbound teams enable PROJECT once locally, then restart Rootbound.")));
+    if(data.team.role==="leader"&&data.tasks.some(t=>t.state==="pending"))alerts.append(btn("Invite workers",()=>{tab="invites";render(true);},"primary"));
     if(attention.length>visibleAttention.length)alerts.append(muted((attention.length-visibleAttention.length)+" more · expand to see all"));
     const members=panel("Members");
     const displayed=mode==="pip"?data.members.filter(m=>data.tasks.some(t=>t.owner===m.name&&["claimed","submitted"].includes(t.state))).slice(0,4):data.members;
@@ -240,7 +242,7 @@
   function invites(){
     const n=panel("Invite workers",muted("Open a new ChatGPT conversation for each task. The prompt contains the exact team and task IDs, so no task can be chosen by mistake."));
     for(const task of data.tasks.filter(t=>t.state==="pending")){
-      const prompt="Use Rootbound Teams. Join team "+data.team.id+" as "+task.title.slice(0,70)+". Claim task "+task.id+" without selecting a workspace manually. Read its full brief and criteria using team.inspect. Execute only the assigned task, report evidence with team.control, and submit with team.submit. For managed file work, do not initialize Git or commit. Never modify the original project.";
+      const prompt="Use Rootbound Teams. Join team "+data.team.id+" as "+(task.assignee||task.title.slice(0,60)+" "+task.id.slice(0,6))+". Claim task "+task.id+" without selecting a workspace manually. Read its full brief and criteria using team.inspect. Execute only the assigned task, report evidence with team.control, and submit with team.submit. For managed file work, do not initialize Git or commit. Never modify the original project.";
       const area=el("textarea");area.value=prompt;area.readOnly=true;area.setAttribute("aria-label","Invite prompt for "+task.title);
       const copy=btn("Copy prompt",async()=>{try{await navigator.clipboard.writeText(prompt);copy.textContent="Copied";}catch{area.focus();area.select();copy.textContent="Selected · copy manually";}});
       n.append(item(el("h3",task.title),muted(task.mode==="write"?"Automatic isolated workspace when locally enabled":"Read-only · no extra workspace"),area,copy));

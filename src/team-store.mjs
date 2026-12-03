@@ -155,6 +155,7 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
       const record=this.managedWorkspace(taskId);
       if(record?.workspaceRef===workspaceRef&&record.status==="provisioning")run("DELETE FROM team_managed_workspaces WHERE task=?",taskId);
     },
+    localTask(taskId) {const row=query("SELECT * FROM tasks WHERE id=?",taskId);return row?publicTask(row):null;},
     assertLeader(identity,ref) {member(identity,ref,true,false);},
     taskForClaim(identity,ref,taskId) {
       const t=member(identity,ref,false,false),item=task(ref,taskId);
@@ -180,7 +181,7 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
     },
     lookup(identity, ref) { const t = team(identity, ref); return { projectRef: t.project_ref }; },
     list(identity) { return all("SELECT id,name,project_ref AS projectRef FROM teams WHERE scope=? ORDER BY created DESC LIMIT 100", identity.scope); },
-    create(identity, { name, projectRef, memberName }) {
+    create(identity, { name, projectRef, memberName, tasks = [] }) {
       return tx(() => {
         const existing=query("SELECT * FROM teams WHERE scope=? AND name=?",identity.scope,bounded(name,120));
         if(existing){if(existing.leader!==identity.session||existing.project_ref!==projectRef)fail("Team name already exists");return snapshot(identity,existing.id);}
@@ -188,6 +189,8 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
         run("INSERT INTO teams VALUES(?,?,?,?,?,?)", ref, identity.scope, bounded(name,120), projectRef, identity.session, now());
         run("INSERT INTO members(team,session,name,seen) VALUES(?,?,?,?)", ref, identity.session, bounded(memberName,80), now());
         event(identity, ref, "created", {});
+        if(!Array.isArray(tasks)||tasks.length>16)fail("At most 16 initial tasks");
+        for(const spec of tasks)insertTask(identity,ref,spec);
         return snapshot(identity, ref);
       });
     },

@@ -15,6 +15,7 @@ const projectRef=z.string().regex(/^project_[0-9a-f]{20}$/);
 const label=z.string().min(1).max(120);
 const body=z.string().min(1).max(8000);
 const teamField={teamId:ref};
+const taskSpec=z.object({title:label,brief:body,mode:z.enum(["readonly","write"]),criteria:z.array(z.string().min(1).max(240)).max(24).default([])}).strict();
 export const TEAM_TOOL_NAMES=Object.freeze(["team.create","team.join","team.status","team.tasks","team.claim","team.submit","team.review","team.memory","team.messages","team.dashboard","team.control","team.inspect","team.scan","team.integrate"]);
 const uri="ui://rootbound/teams-v2.html";
 const widgetMeta={ui:{resourceUri:uri,visibility:["model","app"]},"openai/outputTemplate":uri};
@@ -86,7 +87,8 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
         .map(c=>({id:c.commandId,status:c.status,exitCode:c.exitCode??null,startedAt:c.startedAt,finishedAt:c.finishedAt??null})):[];
     }
     if(data.detail?.workspace&&!current.projectRefs.includes(data.detail.workspace)&&teams.managedWorkspace(data.detail.id)?.status!=="cleaned")data.detail=null;
-    return {...data,capacity:{configured:maxConcurrent,buffered:commandCapacity(),activeTeamCommands:teams.commandIds().filter(id=>activeStatuses.has(store.getCommand(id)?.status)).length}};
+    const policy=teams.workspacePolicy(current.connectionId,data.team.projectRef);
+    return {...data,setup:{automatic:policy?.enabled===true,allowCopy:policy?.allowCopy===true,autoClean:policy?.autoClean===true},capacity:{configured:maxConcurrent,buffered:commandCapacity(),activeTeamCommands:teams.commandIds().filter(id=>activeStatuses.has(store.getCommand(id)?.status)).length}};
   }
   async function gitRaw(workspace,...args) {
     const result=await authorityExecutor.exec({command:[await resolveGitExecutable(),"--no-optional-locks",...args],cwd:workspace.root,access:"readOnly",timeoutMs:15000});
@@ -211,7 +213,7 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
         (args,ctx)=>typedToolResponse(async()=>fn(await identity(ctx),args),{operation:name}));
     }
     const obj=fields=>z.object(fields).strict();
-    tool("team.create","Create a persistent model-free team for an already authorized project.",obj({name:label,projectRef,memberName:label}),async(who,args)=>{
+    tool("team.create","Create a persistent model-free team for an already authorized project, optionally with up to 16 independent tasks in one transaction. The widget generates invitations; agents claim their exact task and automatic workspaces are created on demand.",obj({name:label,projectRef,memberName:label,tasks:z.array(taskSpec).max(16).default([])}),async(who,args)=>{
       await project(args.projectRef);const created=teams.create(who,args);return dashboard(who,created.team.id);
     },false,widgetMeta);
     tool("team.join","Join an existing team from a separate ChatGPT conversation.",obj({...teamField,name:label.optional(),leave:z.boolean().default(false)}),async(who,{teamId,name,leave})=>{
@@ -230,7 +232,7 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
       obj({...teamField,action:z.literal("release"),taskId:ref,note:body}),
       obj({...teamField,action:z.literal("assign"),taskId:ref,memberName:label.nullable()}),
       obj({...teamField,action:z.literal("template"),template:z.enum(TEAM_TEMPLATE_NAMES),brief:z.string().min(1).max(6000)}),
-      obj({...teamField,action:z.literal("batch"),tasks:z.array(obj({title:label,brief:body,mode:z.enum(["readonly","write"]),criteria:z.array(z.string().min(1).max(240)).max(24).default([])})).min(1).max(16)}),
+      obj({...teamField,action:z.literal("batch"),tasks:z.array(taskSpec).min(1).max(16)}),
     ]),async(who,args)=>{
       await authorizedTeam(who,args.teamId);
       if(args.action==="add") return teams.addTask(who,args.teamId,args);

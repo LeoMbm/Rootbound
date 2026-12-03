@@ -37,9 +37,12 @@ try{
   const call=(session,name,args)=>client.callTool({name,arguments:args,_meta:meta(session)});
   async function ok(...args){const result=await call(...args);assert.equal(result.isError,false,JSON.stringify(result.structuredContent));return result.structuredContent;}
   async function bad(...args){const result=await call(...args);assert.equal(result.isError,true,JSON.stringify(result.structuredContent));return result.structuredContent;}
-  const teamId=(await ok("lead","team.create",{name:"Managed",projectRef:main.projectRef,memberName:"Lead"})).team.id;
   const specs=["a","b"].map(x=>({title:"Task "+x,brief:"Edit "+x+".md only",mode:"write",criteria:["Document evidence"]}));
-  const tasks=(await ok("lead","team.tasks",{teamId,action:"batch",tasks:specs})).tasks;
+  const created=await ok("lead","team.create",{name:"Managed",projectRef:main.projectRef,memberName:"Lead",tasks:specs});
+  const teamId=created.team.id;
+  const tasks=specs.map(spec=>created.tasks.find(t=>t.title===spec.title));
+  const retry=await ok("lead","team.create",{name:"Managed",projectRef:main.projectRef,memberName:"Lead",tasks:specs});
+  assert.equal(retry.tasks.length,2);
   await ok("one","team.join",{teamId,name:"One"});await ok("two","team.join",{teamId,name:"Two"});
   await bad("one","team.claim",{teamId,taskId:tasks[0].id});
   await enableManagedPolicy({teams,store,access:await access(),source,allowCopy:true,autoClean:true});
