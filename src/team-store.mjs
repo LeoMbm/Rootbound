@@ -25,10 +25,13 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
       id TEXT PRIMARY KEY, team TEXT NOT NULL REFERENCES teams(id), title TEXT NOT NULL, brief TEXT NOT NULL,
       mode TEXT NOT NULL CHECK(mode IN ('readonly','write')), deps TEXT NOT NULL,
       state TEXT NOT NULL CHECK(state IN ('pending','claimed','submitted','accepted')),
-      owner TEXT, workspace TEXT, result TEXT, commit_sha TEXT, review TEXT, created INTEGER NOT NULL
+      owner TEXT, workspace TEXT, base_sha TEXT, branch TEXT, result TEXT, commit_sha TEXT, review TEXT, created INTEGER NOT NULL
     );
     CREATE UNIQUE INDEX IF NOT EXISTS team_one_active ON tasks(owner) WHERE state IN ('claimed','submitted');
     CREATE UNIQUE INDEX IF NOT EXISTS team_one_workspace ON tasks(workspace) WHERE mode='write' AND state IN ('claimed','submitted');
+    CREATE TABLE IF NOT EXISTS team_commands (
+      command_id TEXT PRIMARY KEY, task TEXT NOT NULL REFERENCES tasks(id), session TEXT NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS team_events (
       seq INTEGER PRIMARY KEY AUTOINCREMENT, team TEXT NOT NULL REFERENCES teams(id), actor TEXT NOT NULL,
       kind TEXT NOT NULL, body TEXT NOT NULL, created INTEGER NOT NULL
@@ -115,18 +118,36 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
       const row = query("SELECT tasks.* FROM tasks JOIN teams ON teams.id=tasks.team WHERE teams.scope=? AND owner=? AND state IN ('claimed','submitted')", identity.scope,identity.session);
       return row ?? null;
     },
-    claim(identity, ref, taskId, workspace) {
+    claim(identity, ref, taskId, workspace, { baseSha = null, branch = null } = {}) {
       return tx(() => {
         const t = member(identity,ref);
         const item = task(ref,taskId);
+        if (t.leader === identity.session) fail("The leader coordinates and reviews; use a worker conversation to claim tasks");
         if (item.state === "claimed" && item.owner === identity.session && item.workspace === workspace) return publicTask(item);
         if (item.state !== "pending") fail("Task is not available");
         if (JSON.parse(item.deps).some(dep => task(ref,dep).state !== "accepted")) fail("Task dependencies are not accepted");
         if (this.active(identity)) fail("Finish the current task before claiming another");
         if (item.mode === "readonly" ? workspace !== t.project_ref : workspace === t.project_ref) fail("Task requires its designated workspace mode");
         if (item.mode === "write" && query("SELECT 1 FROM tasks WHERE workspace=? AND mode='write' AND state IN ('claimed','submitted')",workspace)) fail("Workspace already reserved");
-        run("UPDATE tasks SET state='claimed',owner=?,workspace=? WHERE id=?",identity.session,workspace,taskId);
+        run("UPDATE tasks SET state='claimed',owner=?,workspace=?,base_sha=?,branch=? WHERE id=?",identity.session,workspace,baseSha,branch,taskId);
         event(identity,ref,"claimed",{taskId});
+        return publicTask(task(ref,taskId));
+      });
+    },
+    recordCommand(identity, taskId, commandId) {
+      const current = this.active(identity);
+      if (!current || current.id !== taskId || current.state !== "claimed") fail("No matching active task");
+      run("INSERT INTO team_commands VALUES(?,?,?)",commandId,taskId,identity.session);
+    },
+    commandOwner(commandId) { return query("SELECT * FROM team_commands WHERE command_id=?", commandId) ?? null; },
+    commands(taskId) { return all("SELECT command_id FROM team_commands WHERE task=?",taskId).map(row=>row.command_id); },
+    release(identity,ref,taskId,note) {
+      return tx(() => {
+        const t = member(identity,ref);
+        const item = task(ref,taskId);
+        if (item.state !== "claimed" || (item.owner !== identity.session && t.leader !== identity.session)) fail("Release requires the task owner or leader and a claimed task");
+        run("UPDATE tasks SET state='pending',owner=NULL,workspace=NULL,base_sha=NULL,branch=NULL,result=NULL,commit_sha=NULL,review=NULL WHERE id=?",taskId);
+        event(identity,ref,"released",{taskId,note:bounded(note)});
         return publicTask(task(ref,taskId));
       });
     },

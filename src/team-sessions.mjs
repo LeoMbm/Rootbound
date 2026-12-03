@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 
 // The host metadata correlates conversations; it is not an authorization grant.
 export function teamIdentity(ctx, connectionId) {
-  const meta = ctx?._meta ?? ctx?.request?.params?._meta ?? ctx?.requestInfo?.params?._meta;
+  const meta = ctx?.mcpReq?._meta ?? ctx?._meta;
   const valid = value => typeof value === "string" && value.trim() && value.length <= 2048;
   if (!valid(connectionId) || !valid(meta?.["openai/session"]) || !valid(meta?.["openai/subject"])) {
     throw new Error("Teams requires a scoped connection and ChatGPT session/subject metadata");
