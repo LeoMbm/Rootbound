@@ -1,0 +1,213 @@
+import path from "node:path";
+import { constants, createReadStream } from "node:fs";
+import { mkdir, lstat, realpath, readdir, open, chmod, copyFile, rename, unlink, rmdir, rm, statfs, readFile, writeFile } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { cloneFilesStrict } from "./strict-file-clone.mjs";
+
+export const DEFAULT_LIMITS = Object.freeze({ maxFiles: 30000, maxBytes: 4 * 1024 ** 3, maxFileBytes: 256 * 1024 ** 2 });
+const excluded = new Set([".git",".hg",".svn",".codex",".rootbound",".ssh",".aws",".gnupg",".npmrc",".netrc",".pypirc","node_modules",".next",".nuxt",".turbo",".cache",".venv","__pycache__","coverage","dist","build","target",".ds_store"]);
+function skip(name) {
+  const lower=name.toLowerCase();
+  return excluded.has(lower)||lower===".env"||lower.startsWith(".env.")||/\.(pem|key|p12|pfx|keystore)$/.test(lower);
+}
+export function safeFilePath(value) {
+  if(typeof value!=="string"||!value||value.length>4096||value.includes("\\")||value.includes("\0")||path.isAbsolute(value)||
+    value.split("/").some(part=>!part||part==="."||part===".."||skip(part)||/[\x00-\x1f<>:"|?*]/.test(part)||/[. ]$/.test(part)||/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(part)))throw new Error("Unsupported or excluded managed file path");
+  return value;
+}
+export function inside(root,target){
+  const relative=path.relative(root,target);
+  return relative===""||(!path.isAbsolute(relative)&&relative!==".."&&!relative.startsWith(".."+path.sep));
+}
+async function optionalStat(file){try{return await lstat(file);}catch(e){if(e.code==="ENOENT")return null;throw e;}}
+async function exactRoot(root){
+  const absolute=path.resolve(root), actual=await realpath(absolute);
+  if(actual!==absolute&&!(process.platform==="win32"&&actual.toLowerCase()===absolute.toLowerCase()))throw new Error("Managed root changed or is a symlink");
+  if(!(await lstat(absolute)).isDirectory())throw new Error("Managed root is not a directory");
+  return actual;
+}
+// Refuse symlink ancestors, including a symlink replacing an existing folder.
+async function targetPath(root,relative,{parents=false}={}){
+  const parts=safeFilePath(relative).split("/");
+  let current=root;
+  for(const name of parts.slice(0,-1)){
+    current=path.join(current,name);
+    let st=await optionalStat(current);
+    if(!st&&parents){try{await mkdir(current,{mode:0o700});}catch(e){if(e.code!=="EEXIST")throw e;}st=await optionalStat(current);}
+    if(!st&&!parents)return path.join(root,...parts);
+    if(!st?.isDirectory()||st.isSymbolicLink())throw new Error("Unsafe directory ancestor: "+relative);
+  }
+  return path.join(root,...parts);
+}
+async function fingerprint(file,maxFileBytes=DEFAULT_LIMITS.maxFileBytes){
+  const st=await optionalStat(file);
+  if(!st)return null;
+  if(!st.isFile()||st.isSymbolicLink())throw new Error("Not an ordinary file: "+file);
+  if(st.size>maxFileBytes)throw new Error("File size exceeds managed limit: "+file);
+  const handle=await open(file,constants.O_RDONLY|(constants.O_NOFOLLOW??0));
+  try{
+    const before=await handle.stat();
+    if(!before.isFile()||before.dev!==st.dev||before.ino!==st.ino)throw new Error("File changed while opening");
+    const hash=createHash("sha256");
+    for await(const chunk of handle.createReadStream({autoClose:false}))hash.update(chunk);
+    const after=await handle.stat();
+    if(before.size!==after.size||before.mtimeMs!==after.mtimeMs||before.ctimeMs!==after.ctimeMs)throw new Error("File changed while hashing");
+    return {sha:hash.digest("hex"),size:after.size,mode:after.mode&0o777};
+  }finally{await handle.close();}
+}
+const equal=(a,b)=>a===null||b===null?a===b:a.sha===b.sha&&a.size===b.size&&a.mode===b.mode;
+function ordered(entries){return Object.fromEntries(Object.entries(entries).sort(([a],[b])=>a<b?-1:a>b?1:0));}
+export function manifestDigest(entries){return createHash("sha256").update(JSON.stringify(ordered(entries))).digest("hex");}
+export async function scanFiles(root,limits=DEFAULT_LIMITS){
+  root=await exactRoot(root);
+  const entries=Object.create(null),skipped=[],seen=new Set();
+  let bytes=0,count=0;
+  async function visit(directory,prefix=""){
+    for(const dirent of await readdir(directory,{withFileTypes:true})){
+      const relative=prefix+dirent.name;
+      if(skip(dirent.name)){if(skipped.length<100)skipped.push(relative);continue;}
+      safeFilePath(relative);
+      if(++count>limits.maxFiles)throw new Error("Managed workspace entry limit exceeded");
+      const file=path.join(directory,dirent.name),st=await lstat(file);
+      if(st.isSymbolicLink()){if(skipped.length<100)skipped.push(relative);continue;}
+      if(st.isDirectory()){await visit(file,relative+"/");continue;}
+      if(!st.isFile())throw new Error("Unsupported special file: "+relative);
+      const folded=relative.normalize("NFC").toLowerCase();
+      if(seen.has(folded))throw new Error("Case or Unicode-colliding paths: "+relative);
+      seen.add(folded);
+      const info=await fingerprint(file,limits.maxFileBytes);
+      if(!info)throw new Error("File disappeared during scan");
+      bytes+=info.size;if(bytes>limits.maxBytes)throw new Error("Managed workspace logical budget exceeded");
+      entries[relative]=info;
+    }
+  }
+  await visit(root);
+  return {entries:ordered(entries),bytes,count:Object.keys(entries).length,skipped,digest:manifestDigest(entries)};
+}
+export function diffManifests(before,after){
+  const changes=[];
+  for(const file of [...new Set([...Object.keys(before),...Object.keys(after)])].sort()){
+    const from=Object.hasOwn(before,file)?before[file]:null,to=Object.hasOwn(after,file)?after[file]:null;
+    if(!equal(from,to))changes.push({file,kind:!from?"added":!to?"deleted":"modified",before:from,after:to});
+  }
+  return changes;
+}
+export async function writeJsonAtomic(file,value){
+  const temp=file+"."+randomUUID()+".tmp";
+  const handle=await open(temp,"wx",0o600);
+  try{await handle.writeFile(JSON.stringify(value)+"\n");await handle.sync();}finally{await handle.close();}
+  try{await rename(temp,file);}catch(e){await unlink(temp).catch(()=>{});throw e;}
+}
+export async function provisionFileWorkspace({source,destination,limits=DEFAULT_LIMITS,allowCopy=false,clone=cloneFilesStrict}){
+  source=await exactRoot(source);
+  const parent=await exactRoot(path.dirname(destination));
+  destination=path.join(parent,path.basename(destination));
+  if(inside(source,destination)||inside(destination,source))throw new Error("Workspace must be outside original project");
+  const baseline=await scanFiles(source,limits);
+  const space=await statfs(parent,{bigint:true});
+  await mkdir(destination,{mode:0o700});
+  let mode="cow";
+  try{
+    const pairs=[];
+    for(const relative of Object.keys(baseline.entries)){
+      const from=await targetPath(source,relative),to=await targetPath(destination,relative,{parents:true});
+      if(!equal(await fingerprint(from,limits.maxFileBytes),baseline.entries[relative]))throw new Error("Source changed during provisioning: "+relative);
+      pairs.push({source:from,destination:to});
+    }
+    try{await clone(pairs);}
+    catch(error){
+      if(!allowCopy)throw new Error("Copy-on-Write unavailable. Enable bounded physical copy locally to allow fallback.",{cause:error});
+      if(BigInt(baseline.bytes)>space.bavail*space.bsize)throw new Error("Not enough free space for physical copy");
+      // Only remove files made inside the new, private destination.
+      for(const pair of pairs){if(await optionalStat(pair.destination))await unlink(pair.destination);}
+      for(const pair of pairs)await copyFile(pair.source,pair.destination,constants.COPYFILE_EXCL);
+      mode="copy";
+    }
+    for(const relative of Object.keys(baseline.entries))await chmod(await targetPath(destination,relative),baseline.entries[relative].mode);
+    const actual=await scanFiles(destination,limits);
+    const sourceAfter=await scanFiles(source,limits);
+    if(actual.digest!==baseline.digest||sourceAfter.digest!==baseline.digest)throw new Error("Source or snapshot changed while preparing workspace; retry");
+    return {source,destination,baseline,mode,physicalBytes:null};
+  }catch(error){await rm(destination,{recursive:true,force:true});throw error;}
+}
+// Integrations are optimistic, file-granular transactions. A durable journal
+// outside the project preserves originals and permits explicit crash recovery.
+// The user must not modify the same paths from an external process mid-apply.
+async function currentAt(root,relative,limits){return fingerprint(await targetPath(root,relative),limits.maxFileBytes);}
+async function installFile(fromRoot,toRoot,relative,expected,limits){
+  const source=await targetPath(fromRoot,relative),dest=await targetPath(toRoot,relative,{parents:true});
+  const temp=path.join(path.dirname(dest),".rootbound-stage-"+randomUUID());
+  try{
+    await copyFile(source,temp,constants.COPYFILE_EXCL);
+    await chmod(temp,expected.mode);
+    if(!equal(await fingerprint(temp,limits.maxFileBytes),expected))throw new Error("Staged content differs from reviewed content");
+    await rename(temp,dest);
+  }finally{await unlink(temp).catch(e=>{if(e.code!=="ENOENT")throw e;});}
+}
+export async function inspectChangePlan({source,workspace,baseline,limits=DEFAULT_LIMITS}){
+  await exactRoot(source);await exactRoot(workspace);
+  const current=await scanFiles(workspace,limits);
+  const changes=diffManifests(baseline.entries,current.entries);
+  if(changes.length>1000)throw new Error("Too many changed files for one integration (limit 1000)");
+  const conflicts=[];
+  for(const change of changes){
+    try{if(!equal(await currentAt(source,change.file,limits),change.before))conflicts.push(change.file);}
+    catch{conflicts.push(change.file);}
+  }
+  return {digest:current.digest,changes,conflicts,skipped:current.skipped};
+}
+export async function applyChangePlan({source,workspace,baseline,expectedDigest,journal,limits=DEFAULT_LIMITS}){
+  const plan=await inspectChangePlan({source,workspace,baseline,limits});
+  if(plan.digest!==expectedDigest)throw new Error("Workspace changed since submission");
+  if(!plan.changes.length)throw new Error("No changes to integrate");
+  if(plan.conflicts.length)throw new Error("Original project changed: "+plan.conflicts.join(", "));
+  await mkdir(journal,{mode:0o700});
+  const backup=path.join(journal,"backup");await mkdir(backup,{mode:0o700});
+  const record={version:1,source,workspace,digest:expectedDigest,changes:plan.changes,status:"prepared",applied:[]};
+  const file=path.join(journal,"journal.json");
+  // Preserve all original bytes before touching the source, then recheck.
+  for(const change of plan.changes)if(change.before)await installFile(source,backup,change.file,change.before,limits);
+  await writeJsonAtomic(file,record);
+  try{
+    for(const change of plan.changes){
+      if(!equal(await currentAt(source,change.file,limits),change.before))throw new Error("Original changed during integration: "+change.file);
+      // Persist intent before mutation so interrupted writes can be recovered.
+      record.status="applying";record.inFlight=change.file;await writeJsonAtomic(file,record);
+      if(change.after)await installFile(workspace,source,change.file,change.after,limits);
+      else await unlink(await targetPath(source,change.file));
+      record.applied.push(change.file);record.inFlight=null;await writeJsonAtomic(file,record);
+    }
+    record.status="applied";await writeJsonAtomic(file,record);
+    return {digest:plan.digest,changes:plan.changes.length,journal};
+  }catch(error){
+    try{await rollbackChangePlan({journal,source,limits});}catch(rollback){throw new AggregateError([error,rollback],"Integration failed; recovery required. Backups retained: "+journal);}
+    throw error;
+  }
+}
+export async function rollbackChangePlan({journal,source,limits=DEFAULT_LIMITS}){
+  const file=path.join(journal,"journal.json"),record=JSON.parse(await readFile(file,"utf8"));
+  if(record.version!==1||record.source!==await exactRoot(source)||!["prepared","applying","applied","rolling_back","rolled_back"].includes(record.status))throw new Error("Invalid recovery journal");
+  if(record.status==="rolled_back")return {rolledBack:true};
+  const affected=new Set([...record.applied,...(record.inFlight?[record.inFlight]:[])]);
+  const changes=record.changes.filter(c=>affected.has(c.file)).reverse();
+  // Never overwrite unrelated changes made after integration.
+  for(const change of changes){
+    const current=await currentAt(source,change.file,limits);
+    if(!equal(current,change.before)&&!equal(current,change.after))throw new Error("Rollback conflict: "+change.file);
+    if(change.before&&!equal(await currentAt(path.join(journal,"backup"),change.file,limits),change.before))throw new Error("Rollback backup is invalid");
+  }
+  record.status="rolling_back";await writeJsonAtomic(file,record);
+  for(const change of changes){
+    const current=await currentAt(source,change.file,limits);
+    if(equal(current,change.before))continue;
+    if(!equal(current,change.after))throw new Error("Rollback conflict: "+change.file);
+    if(change.before)await installFile(path.join(journal,"backup"),source,change.file,change.before,limits);
+    else await unlink(await targetPath(source,change.file));
+  }
+  record.status="rolled_back";await writeJsonAtomic(file,record);
+  return {rolledBack:true};
+}
+export async function verifyIntegrated({source,changes,limits=DEFAULT_LIMITS}){
+  for(const c of changes)if(!equal(await currentAt(source,c.file,limits),c.after))return false;
+  return true;
+}

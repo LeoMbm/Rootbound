@@ -1,0 +1,37 @@
+import assert from "node:assert/strict";
+import os from "node:os";
+import path from "node:path";
+import {mkdtemp,mkdir,writeFile,readFile,rm,realpath,symlink,lstat,unlink} from "node:fs/promises";
+import {provisionFileWorkspace,inspectChangePlan,applyChangePlan,rollbackChangePlan,verifyIntegrated,scanFiles} from "../src/team-file-workspace.mjs";
+const temp=await realpath(await mkdtemp(path.join(os.tmpdir(),"rootbound-file-team-")));
+try{
+  const source=path.join(temp,"source"),workspace=path.join(temp,"worker"),journal=path.join(temp,"journal");
+  await mkdir(source);await writeFile(path.join(source,"a.md"),"original");await writeFile(path.join(source,"delete.md"),"old");
+  await writeFile(path.join(source,".env"),"secret");await mkdir(path.join(source,"node_modules"));await writeFile(path.join(source,"node_modules","x"),"ignored");
+  const failClone=async()=>{throw new Error("no clone")};
+  await assert.rejects(provisionFileWorkspace({source,destination:workspace,clone:failClone}),/Copy-on-Write unavailable/);
+  const result=await provisionFileWorkspace({source,destination:workspace,clone:failClone,allowCopy:true});
+  assert.equal(result.mode,"copy");assert.equal(result.baseline.count,2);
+  await assert.rejects(lstat(path.join(workspace,".git")),/ENOENT/);
+  await assert.rejects(lstat(path.join(workspace,".env")),/ENOENT/);
+  await writeFile(path.join(workspace,"a.md"),"updated");await unlink(path.join(workspace,"delete.md"));await writeFile(path.join(workspace,"new.md"),"new");
+  assert.equal(await readFile(path.join(source,"a.md"),"utf8"),"original");
+  let plan=await inspectChangePlan({source,workspace,baseline:result.baseline});
+  assert.equal(plan.changes.length,3);assert.equal(plan.conflicts.length,0);
+  await writeFile(path.join(source,"a.md"),"external");
+  assert.deepEqual((await inspectChangePlan({source,workspace,baseline:result.baseline})).conflicts,["a.md"]);
+  await assert.rejects(applyChangePlan({source,workspace,baseline:result.baseline,expectedDigest:plan.digest,journal}),/Original project changed/);
+  await writeFile(path.join(source,"a.md"),"original");
+  await applyChangePlan({source,workspace,baseline:result.baseline,expectedDigest:plan.digest,journal});
+  assert.equal(await verifyIntegrated({source,changes:plan.changes}),true);
+  assert.equal(await readFile(path.join(source,"a.md"),"utf8"),"updated");
+  await writeFile(path.join(source,"new.md"),"unrelated edit");
+  await assert.rejects(rollbackChangePlan({source,journal}),/Rollback conflict/);
+  await writeFile(path.join(source,"new.md"),"new");
+  await rollbackChangePlan({source,journal});
+  assert.equal(await readFile(path.join(source,"a.md"),"utf8"),"original");
+  assert.equal(await readFile(path.join(source,"delete.md"),"utf8"),"old");
+  await assert.rejects(lstat(path.join(source,"new.md")),/ENOENT/);
+  assert.equal((await scanFiles(source)).digest,result.baseline.digest);
+  console.log("team-file-workspace: ok");
+}finally{await rm(temp,{recursive:true,force:true});}
