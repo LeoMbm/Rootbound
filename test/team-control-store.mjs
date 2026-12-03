@@ -42,5 +42,11 @@ try{
   assert.equal(delta.detail.state,"accepted");
   assert.equal(delta.tasks[0].progress.verified,2);
   assert.equal(s.dashboard(leader,team,{after:delta.nextCursor}).events.length,0);
+  assert.throws(()=>s.addTemplate(b,team,"research","scope"),/leader/);
+  const workflow=s.addTemplate(leader,team,"research","scope").tasks;
+  assert.equal(workflow.length,3);assert.deepEqual(workflow[2].deps,workflow.slice(0,2).map(t=>t.id));
+  assert.throws(()=>s.publish(b,team,"message","hello","missing"),/Recipient/);
+  s.publish(b,team,"message","hello","Lead");
+  assert.ok(s.dashboard(leader,team).events.some(e=>e.body.to==="Lead"));
 } finally {s.close();}
 console.log("team-control-store: ok");

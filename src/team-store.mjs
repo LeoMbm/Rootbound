@@ -1,5 +1,6 @@
 import { DatabaseSync } from "node:sqlite";
 import { randomUUID } from "node:crypto";
+import { teamTemplate } from "./team-templates.mjs";
 
 const fail = message => { throw new Error(message); };
 const id = () => randomUUID();
@@ -92,6 +93,20 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
       modelTurnStarted: false,
     };
   }
+  function insertTask(identity, ref, { title, brief, mode, deps = [], criteria = [] }) {
+    member(identity, ref, true);
+    if (!["readonly","write"].includes(mode) || !Array.isArray(deps) || deps.length > 32 || new Set(deps).size !== deps.length) fail("Invalid task mode or dependencies");
+    if (query("SELECT count(*) AS n FROM tasks WHERE team=?",ref).n >= 256) fail("Team task limit reached");
+    for (const dep of deps) task(ref, dep);
+    if (!Array.isArray(criteria) || criteria.length > 24) fail("At most 24 criteria per task");
+    const titles = criteria.map(value => bounded(value,240));
+    if (new Set(titles).size !== titles.length) fail("Duplicate criteria");
+    const taskId = id();
+    run("INSERT INTO tasks(id,team,title,brief,mode,deps,state,created) VALUES(?,?,?,?,?,?,?,?)", taskId,ref,bounded(title,200),bounded(brief),mode,JSON.stringify(deps),"pending",now());
+    titles.forEach((title,index) => run("INSERT INTO team_criteria(id,task,title,position,state) VALUES(?,?,?,?,?)",id(),taskId,title,index,"pending"));
+    event(identity,ref,"task_created",{taskId});
+    return publicTask(task(ref,taskId));
+  }
   return {
     close() { db.close(); },
     lookup(identity, ref) { const t = team(identity, ref); return { projectRef: t.project_ref }; },
@@ -135,20 +150,19 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
         return {left:true};
       });
     },
-    addTask(identity, ref, { title, brief, mode, deps = [], criteria = [] }) {
-      return tx(() => {
-        member(identity, ref, true);
-        if (!["readonly","write"].includes(mode) || !Array.isArray(deps) || deps.length > 32 || new Set(deps).size !== deps.length) fail("Invalid task mode or dependencies");
-        if (query("SELECT count(*) AS n FROM tasks WHERE team=?",ref).n >= 256) fail("Team task limit reached");
-        for (const dep of deps) task(ref, dep);
-        if (!Array.isArray(criteria) || criteria.length > 24) fail("At most 24 criteria per task");
-        const titles = criteria.map(value => bounded(value,240));
-        if (new Set(titles).size !== titles.length) fail("Duplicate criteria");
-        const taskId = id();
-        run("INSERT INTO tasks(id,team,title,brief,mode,deps,state,created) VALUES(?,?,?,?,?,?,?,?)", taskId,ref,bounded(title,200),bounded(brief),mode,JSON.stringify(deps),"pending",now());
-        titles.forEach((title,index) => run("INSERT INTO team_criteria(id,task,title,position,state) VALUES(?,?,?,?,?)",id(),taskId,title,index,"pending"));
-        event(identity,ref,"task_created",{taskId});
-        return publicTask(task(ref,taskId));
+    addTask(identity, ref, spec) { return tx(()=>insertTask(identity,ref,spec)); },
+    addTemplate(identity,ref,name,brief) {
+      return tx(()=>{
+        member(identity,ref,true);
+        const context=bounded(brief,6000);
+        const created=[];
+        for(const entry of teamTemplate(name)){
+          const {deps,...spec}=entry;
+          created.push(insertTask(identity,ref,{...spec,brief:context+"\n\nTask: "+entry.title,
+            deps:deps.map(index=>created[index].id)}));
+        }
+        event(identity,ref,"template_added",{name,taskIds:created.map(t=>t.id)});
+        return {tasks:created,template:name};
       });
     },
     assign(identity, ref, taskId, name) {
@@ -319,11 +333,12 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
         return publicTask(task(ref,taskId));
       });
     },
-    publish(identity,ref,kind,body) {
+    publish(identity,ref,kind,body,to=null) {
       return tx(() => {
         member(identity,ref);
         if (!["memory","message","blocker"].includes(kind)) fail("Invalid team event");
-        event(identity,ref,kind,{text:bounded(body)});
+        if(to!==null&&!query("SELECT 1 FROM members WHERE team=? AND name=? AND left_at IS NULL",ref,bounded(to,80)))fail("Recipient is not a joined member");
+        event(identity,ref,kind,{text:bounded(body),...(to?{to}:{})});
         return { published:true };
       });
     },

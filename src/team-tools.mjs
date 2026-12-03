@@ -3,6 +3,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { realpath } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { teamIdentity } from "./team-sessions.mjs";
+import { TEAM_TEMPLATE_NAMES } from "./team-templates.mjs";
 import { typedToolResponse } from "./tool-errors.mjs";
 import { resolveGitExecutable } from "./git-executable.mjs";
 import { resolveProjectScope } from "./project-scope.mjs";
@@ -203,9 +204,11 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
       obj({...teamField,action:z.literal("add"),title:label,brief:body,mode:z.enum(["readonly","write"]),deps:z.array(ref).max(32).default([]),criteria:z.array(z.string().min(1).max(240)).max(24).default([])}),
       obj({...teamField,action:z.literal("release"),taskId:ref,note:body}),
       obj({...teamField,action:z.literal("assign"),taskId:ref,memberName:label.nullable()}),
+      obj({...teamField,action:z.literal("template"),template:z.enum(TEAM_TEMPLATE_NAMES),brief:z.string().min(1).max(6000)}),
     ]),async(who,args)=>{
       await authorizedTeam(who,args.teamId);
       if(args.action==="add") return teams.addTask(who,args.teamId,args);
+      if(args.action==="template") return teams.addTemplate(who,args.teamId,args.template,args.brief);
       if(args.action==="assign") return teams.assign(who,args.teamId,args.taskId,args.memberName);
       return exclusive(args.taskId,()=>teams.release(who,args.teamId,args.taskId,args.note));
     },false,interactiveMeta);
@@ -337,9 +340,9 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
       return teams.criterion(who,args.teamId,args.taskId,args.criterionId,args.action,args.note);
     },false,interactiveMeta);
     for(const [name,kind] of [["team.memory","memory"],["team.messages","message"]]){
-      tool(name,"Publish a concise project note or read the paginated team event log. Does not wake inactive conversations.",obj({...teamField,text:body.optional(),after:z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).default(0)}),async(who,{teamId,text,after})=>{
+      tool(name,"Publish a concise project note or read the paginated team event log. Does not wake inactive conversations.",obj({...teamField,text:body.optional(),to:label.optional(),after:z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).default(0)}),async(who,{teamId,text,to,after})=>{
         await authorizedTeam(who,teamId);
-        return text===undefined?teams.events(who,teamId,after):teams.publish(who,teamId,kind,text);
+        return text===undefined?teams.events(who,teamId,after):teams.publish(who,teamId,kind,text,to??null);
       },false,interactiveMeta);
     }
   }

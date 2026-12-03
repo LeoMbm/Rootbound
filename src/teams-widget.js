@@ -8,8 +8,8 @@
   const panel=(title,...n)=>box("panel",el("h2",title),...n);
   const muted=text=>el("p",text,"muted"),empty=text=>el("p",text,"empty");
   const time=t=>t?new Date(t).toLocaleTimeString([],{hour:"2-digit",minute:"2-digit",second:"2-digit"}):"—";
-  let data=null,events=[],cursor=0,selected=null,detail=null,gitInfo=null,scanInfo=null,tab="overview",form=null;
-  let ready=false,legacy=false,closed=false,paused=false,busy=false,writing=false,timer=null,failures=0,errorText="",mode="inline",modes=[],sequence=0;
+  let data=null,events=[],cursor=0,selected=null,detail=null,gitInfo=null,scanInfo=null,tab="overview",form=null,activityFilter="all";
+  let ready=false,legacy=false,closed=false,paused=false,busy=false,writing=false,refreshQueued=false,timer=null,failures=0,errorText="",mode="inline",modes=[],sequence=0;
   const pending=new Map(),active=new Set(["starting","running","stopping"]);
   const views=[["overview","Overview"],["tasks","Tasks"],["activity","Activity"],["review","Review"],["resources","Resources"]];
   function request(method,params,timeout=30000){
@@ -64,7 +64,8 @@
     render(changed||reset);
   }
   async function refresh(force=false){
-    if(closed||busy||writing||!data?.team||(!force&&(paused||document.hidden)))return;
+    if(closed||!data?.team||(!force&&(paused||document.hidden)))return;
+    if(busy||writing){if(force)refreshQueued=true;return;}
     const teamId=data.team.id;busy=true;connection();
     try{
       let more=true;
@@ -75,7 +76,7 @@
       }
       failures=0;notice();
     }catch(e){failures++;notice("Refresh failed: "+e.message+". Last successful snapshot retained.");if(/session|metadata|authoriz|join the team/i.test(e.message)){paused=true;detail=null;gitInfo=null;scanInfo=null;if(/authoriz|join the team/i.test(e.message)){data=null;events=[];cursor=0;$("body").replaceChildren(empty("Team access unavailable. Reopen from ChatGPT."));$("metrics").hidden=true;$("tabs").hidden=true;}}}
-    finally{busy=false;connection();schedule();}
+    finally{busy=false;connection();if(refreshQueued){refreshQueued=false;queueMicrotask(()=>refresh(true));}else schedule();}
   }
   const taskStatus=t=>t.workspaceAuthorized===false?["Access revoked","amber"]:t.blocker?["Blocked","amber"]:t.state==="submitted"?["Needs review","amber"]:t.state==="accepted"?["Accepted","green"]:t.waitingFor?.length?["Waiting on dependency","muted"]:t.state==="claimed"?["Claimed","blue"]:["Available","muted"];
   const status=t=>{const [label,color]=taskStatus(t);return el("span",label,"status "+color);};
@@ -104,13 +105,14 @@
   }
   function timeline(){
     const n=panel("Activity",muted("Latest 250 observed events · not model-thinking telemetry"));
+    const filters=box("actions");for(const [key,label] of [["all","All"],["messages","Messages & memory"],["work","Work events"]]){const b=btn(label,()=>{activityFilter=key;render(true);});b.setAttribute("aria-pressed",String(key===activityFilter));filters.append(b);}n.append(filters);
     if(!events.length)n.append(empty("No events observed."));
     const names={joined:"Member joined",left:"Member left",created:"Team created",task_created:"Task created",assigned:"Task assigned",claimed:"Task claimed",submitted:"Submitted",accepted:"Accepted",changes_requested:"Changes requested",blocked:"Blocker raised",blocker_resolved:"Blocker resolved",transferred:"Task transferred",criterion_report:"Evidence reported",criterion_verify:"Criterion verified",criterion_reopen:"Criterion reopened",released:"Task released"};
-    for(const e of [...events].reverse()){
+    for(const e of [...events].reverse().filter(e=>activityFilter==="all"||(activityFilter==="messages")===["message","memory"].includes(e.kind))){
       const b=e.body||{},t=data.tasks.find(x=>x.id===b.taskId),title=e.kind==="operation"?b.tool+" · "+b.outcome:names[e.kind]||e.kind;
       n.append(box("event",el("span",time(e.created),"muted mono"),group(el("h3",e.name+" · "+title),muted([t?.title,b.to,b.text,b.note,b.durationMs!=null?b.durationMs+" ms":null,b.exitCode!=null?"exit "+b.exitCode:null].filter(Boolean).join(" · ")))));
     }
-    n.append(btn("Write team message",()=>openForm({kind:"message"})));if(form?.kind==="message")n.append(formView());return n;
+    n.append(btn("Write team message",()=>openForm({kind:"message",options:["",...data.members.filter(m=>!m.self).map(m=>m.name)]})));if(form?.kind==="message")n.append(formView());return n;
   }
   function openForm(config){form=config;render(true);}
   async function mutate(name,args){
@@ -121,16 +123,17 @@
   }
   function formView(){
     const config=form,f=el("form",null,"form");let select=null;
-    if(config.options){const l=el("label","Choose a worker");select=el("select");for(const value of config.options){const o=el("option",value||"Unassigned");o.value=value;select.append(o);}l.append(select);f.append(l);}
-    const label=el("label",config.kind==="blocker"?"Blocker reason":config.kind==="message"?"Team message":"Evidence or decision note"),note=el("textarea");
-    note.required=config.kind!=="assign";note.maxLength=config.kind==="blocker"?1000:8000;label.append(note);if(config.kind!=="assign")f.append(label);
+    if(config.options){const l=el("label",config.kind==="message"?"Address to (visible to team)":config.kind==="template"?"Workflow template":"Choose a worker");select=el("select");for(const value of config.options){const o=el("option",value||(config.kind==="message"?"Everyone":"Unassigned"));o.value=value;select.append(o);}l.append(select);f.append(l);}
+    const label=el("label",config.kind==="blocker"?"Blocker reason":config.kind==="message"?"Team message":config.kind==="template"?"Scope and context for the workflow":"Evidence or decision note"),note=el("textarea");
+    note.required=config.kind!=="assign";note.maxLength=config.kind==="blocker"?1000:config.kind==="template"?6000:8000;label.append(note);if(config.kind!=="assign")f.append(label);
     const submit=el("button",config.kind==="review"&&config.accept?"Confirm acceptance":"Confirm","primary");submit.type="submit";
     f.append(row(submit,btn("Cancel",()=>{form=null;render(true);})));
     f.addEventListener("submit",async e=>{
       e.preventDefault();submit.disabled=true;
       const args=config.taskId?{taskId:config.taskId}:{},value=note.value.trim();let name;
       switch(config.kind){
-        case "message":name="team.messages";args.text=value;break;
+        case "message":name="team.messages";args.text=value;if(select.value)args.to=select.value;break;
+        case "template":name="team.tasks";Object.assign(args,{action:"template",template:select.value,brief:value});break;
         case "review":name="team.review";Object.assign(args,{accept:config.accept,note:value});break;
         case "assign":name="team.tasks";Object.assign(args,{action:"assign",memberName:select.value||null});break;
         case "release":name="team.tasks";Object.assign(args,{action:"release",note:value});break;
@@ -183,7 +186,9 @@
   }
   function tasksView(review=false){
     const tasks=review?data.tasks.filter(t=>t.state==="submitted"):data.tasks;
-    return box("columns",panel(review?"Review queue":"Task board",...(tasks.length?tasks.map(taskRow):[empty(review?"Nothing to review.":"No tasks yet.")])),inspector());
+    const list=panel(review?"Review queue":"Task board",...(tasks.length?tasks.map(taskRow):[empty(review?"Nothing to review.":"No tasks yet.")]));
+    if(!review&&data.team.role==="leader"){list.append(btn("Add workflow template",()=>openForm({kind:"template",options:["research","delivery","audit"]})));if(form?.kind==="template")list.append(formView());}
+    return box("columns",list,inspector());
   }
   function resources(){
     const n=panel("Workspace & execution",muted("Configured capacity: "+(data.capacity?.configured??"—")+" · tracked active long commands: "+(data.capacity?.activeTeamCommands??"—")));
