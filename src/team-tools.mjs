@@ -14,7 +14,7 @@ const projectRef=z.string().regex(/^project_[0-9a-f]{20}$/);
 const label=z.string().min(1).max(120);
 const body=z.string().min(1).max(8000);
 const teamField={teamId:ref};
-export const TEAM_TOOL_NAMES=Object.freeze(["team.create","team.join","team.status","team.tasks","team.claim","team.submit","team.review","team.memory","team.messages","team.dashboard","team.control","team.inspect"]);
+export const TEAM_TOOL_NAMES=Object.freeze(["team.create","team.join","team.status","team.tasks","team.claim","team.submit","team.review","team.memory","team.messages","team.dashboard","team.control","team.inspect","team.scan"]);
 const uri="ui://rootbound/teams-v2.html";
 const widgetMeta={ui:{resourceUri:uri,visibility:["model","app"]},"openai/outputTemplate":uri};
 const appMeta={ui:{visibility:["app"]},"openai/widgetAccessible":true};
@@ -30,6 +30,7 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
   const busy=new Set();
   const starting=new Set();
   const operations=new Map();
+  const scans=new Set();
   async function access() {
     const current=await projectAccessProvider();
     if (!current?.enforced || !current.connectionId) throw new Error("Teams requires a saved, scoped Rootbound connection");
@@ -69,11 +70,12 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
     if(data.detail?.workspace&&!current.projectRefs.includes(data.detail.workspace))data.detail=null;
     return {...data,capacity:{configured:maxConcurrent,activeTeamCommands:teams.commandIds().filter(id=>activeStatuses.has(store.getCommand(id)?.status)).length}};
   }
-  async function git(workspace,...args) {
+  async function gitRaw(workspace,...args) {
     const result=await authorityExecutor.exec({command:[await resolveGitExecutable(),"--no-optional-locks",...args],cwd:workspace.root,access:"readOnly",timeoutMs:15000});
     if(result.exitCode!==0 || result.stdoutTruncated || result.stderrTruncated) throw new Error("Git validation failed: "+args[0]);
-    return result.stdout.trim();
+    return result.stdout;
   }
+  async function git(workspace,...args) {return (await gitRaw(workspace,...args)).trim();}
   async function worktree(main,ref) {
     const candidate=await project(ref);
     if (samePath(main.root,candidate.root)) throw new Error("Write tasks require a separate authorized workspace");
@@ -207,7 +209,7 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
       if(args.action==="assign") return teams.assign(who,args.teamId,args.taskId,args.memberName);
       return exclusive(args.taskId,()=>teams.release(who,args.teamId,args.taskId,args.note));
     },false,interactiveMeta);
-    tool("team.claim","Atomically claim an available task, optionally choosing the next eligible task and an authorized clean workspace automatically. Read-only tasks use the original project.",obj({...teamField,taskId:ref.optional(),workspaceRef:projectRef.optional()}),async(who,{teamId,taskId,workspaceRef})=>{
+    tool("team.claim","Atomically claim an available task, optionally choosing the next eligible task and an authorized clean workspace automatically. Read-only tasks use the original project. Call team.inspect for the brief and criteria, then report evidence using team.control before submitting.",obj({...teamField,taskId:ref.optional(),workspaceRef:projectRef.optional()}),async(who,{teamId,taskId,workspaceRef})=>{
       const main=await authorizedTeam(who,teamId);
       const current=teams.active(who);
       taskId=taskId??(current?.team===teamId?current.id:teams.available(who,teamId)[0]?.id);
@@ -272,10 +274,50 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
       if(branch!==item.branch)throw new Error("Workspace branch changed");
       const head=await git(candidate,"rev-parse","HEAD");
       await git(candidate,"merge-base","--is-ancestor",item.base_sha,head);
-      const changed=await git(candidate,"diff","--name-only",item.base_sha,head,"--");
+      const changed=await gitRaw(candidate,"diff","--name-only","-z",item.base_sha,head,"--");
       const stats=await git(candidate,"diff","--stat",item.base_sha,head,"--");
       const dirty=!!await git(candidate,"status","--porcelain=v1","--untracked-files=all");
-      return {...item,git:{head,changedPaths:changed?changed.split("\n"):[],stats,dirty,committedOnly:true}};
+      return {...item,git:{head,changedPaths:changed.split("\0").filter(Boolean),stats,dirty,committedOnly:true}};
+    },true,interactiveMeta);
+    tool("team.scan","Explicitly inspect authorized team workspaces for potentially overlapping changes or logical/allocated storage. Bounded read-only scan; never performs a merge, copy or cleanup.",obj({...teamField,kind:z.enum(["conflicts","storage"])}),async(who,{teamId,kind})=>{
+      const main=await authorizedTeam(who,teamId);
+      const snapshot=teams.dashboard(who,teamId);
+      if(snapshot.team.role!=="leader")throw new Error("Only the team leader can scan all workspaces");
+      if(scans.has(teamId))throw new Error("A workspace scan is already running");
+      scans.add(teamId);
+      try{
+        const tasks=snapshot.tasks.filter(t=>t.mode==="write"&&t.workspace&&["claimed","submitted"].includes(t.state));
+        const items=[],paths=new Map();
+        for(const t of tasks.slice(0,16)){
+          const entry={taskId:t.id,title:t.title,owner:t.owner,workspace:t.workspace,branch:t.branch};
+          try{
+            const {candidate,branch}=await worktree(main,t.workspace);
+            if(branch!==t.branch)throw new Error("Workspace branch changed");
+            if(kind==="conflicts"){
+              const head=await git(candidate,"rev-parse","HEAD");
+              await git(candidate,"merge-base","--is-ancestor",t.base_sha,head);
+              const changed=await gitRaw(candidate,"diff","--name-only","-z",t.base_sha,"--");
+              const untracked=await gitRaw(candidate,"ls-files","--others","--exclude-standard","-z");
+              const files=[...new Set((changed+untracked).split("\0").filter(Boolean))];
+              entry.head=head;entry.changedCount=files.length;entry.truncated=files.length>5000;
+              for(const file of files.slice(0,5000)){
+                if(!paths.has(file))paths.set(file,[]);
+                paths.get(file).push(t.id);
+              }
+            }else{
+              const script="import {inspectWorkspace} from "+JSON.stringify(new URL("./smart-workspace.mjs",import.meta.url).href)+"; console.log(JSON.stringify(await inspectWorkspace(process.cwd(),{maxEntries:20000})));";
+              const result=await authorityExecutor.exec({command:[process.execPath,"--input-type=module","-e",script],cwd:candidate.root,access:"readOnly",timeoutMs:15000});
+              if(result.exitCode!==0||result.stdoutTruncated)throw new Error("Storage inspection unavailable");
+              const storage=JSON.parse(result.stdout);
+              entry.storage={logicalBytes:storage.logicalBytes,allocatedBytes:storage.allocatedBytes,uniquePhysicalBytes:null,freeVolumeBytes:storage.freeVolumeBytes,truncated:storage.truncated};
+            }
+          }catch(error){entry.error=error.message;}
+          items.push(entry);
+        }
+        const overlaps=[...paths].filter(([,ids])=>ids.length>1).map(([file,taskIds])=>({file,taskIds}));
+        return {kind,at:Date.now(),items,overlaps:overlaps.slice(0,200),overlapCount:overlaps.length,
+          incomplete:tasks.length>16||items.some(x=>x.error||x.truncated||x.storage?.truncated)||overlaps.length>200,modelTurnStarted:false};
+      }finally{scans.delete(teamId);}
     },true,interactiveMeta);
     tool("team.control","Report criterion evidence, verify or reopen it as leader, signal/resolve a blocker, or explicitly transfer a claimed task to another joined worker. Transfer preserves workspace and evidence; it does not start a conversation.",z.discriminatedUnion("action",[
       obj({...teamField,taskId:ref,action:z.enum(["report","verify","reopen"]),criterionId:ref,note:body}),

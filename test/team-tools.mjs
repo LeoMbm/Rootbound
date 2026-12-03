@@ -67,6 +67,12 @@ try{
   git(work,"add",".");git(work,"commit","-m","worker change");
   const submitted=await ok(winner,"team.submit",{teamId,taskId,result:"Done"});
   assert.equal(submitted.commit_sha,git(work,"rev-parse","HEAD"));
+  const gitEvidence=await ok("leader","team.inspect",{teamId,taskId,gitEvidence:true});
+  assert.deepEqual(gitEvidence.git.changedPaths,["a.txt"]);
+  const radar=await ok("leader","team.scan",{teamId,kind:"conflicts"});
+  assert.equal(radar.items[0].changedCount,1);
+  assert.equal(radar.incomplete,false);
+  await bad("worker8","team.scan",{teamId,kind:"conflicts"});
   await bad("leader","team.review",{teamId,taskId,accept:true,note:"not merged"});
   git(source,"fetch","--no-tags",work,"refs/heads/rootbound-teams/test/worker:refs/heads/rootbound-teams/test/worker");
   git(source,"merge","--ff-only","rootbound-teams/test/worker");

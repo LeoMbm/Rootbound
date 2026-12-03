@@ -8,7 +8,7 @@
   const panel=(title,...n)=>box("panel",el("h2",title),...n);
   const muted=text=>el("p",text,"muted"),empty=text=>el("p",text,"empty");
   const time=t=>t?new Date(t).toLocaleTimeString([],{hour:"2-digit",minute:"2-digit",second:"2-digit"}):"—";
-  let data=null,events=[],cursor=0,selected=null,detail=null,gitInfo=null,tab="overview",form=null;
+  let data=null,events=[],cursor=0,selected=null,detail=null,gitInfo=null,scanInfo=null,tab="overview",form=null;
   let ready=false,legacy=false,closed=false,paused=false,busy=false,writing=false,timer=null,failures=0,errorText="",mode="inline",modes=[],sequence=0;
   const pending=new Map(),active=new Set(["starting","running","stopping"]);
   const views=[["overview","Overview"],["tasks","Tasks"],["activity","Activity"],["review","Review"],["resources","Resources"]];
@@ -53,7 +53,7 @@
   function ingest(payload,reset=false){
     if(!payload?.team){data=payload;events=[];cursor=0;selected=null;detail=null;render(true);return;}
     const changed=data?.team?.id!==payload.team.id;
-    if(changed||reset){events=[];cursor=0;selected=null;detail=null;gitInfo=null;form=null;}
+    if(changed||reset){events=[];cursor=0;selected=null;detail=null;gitInfo=null;scanInfo=null;form=null;}
     data={...payload,tasks:payload.tasks||[],members:payload.members||[]};
     const known=new Set(events.map(e=>e.seq));
     for(const e of payload.events||[])if(!known.has(e.seq)){events.push(e);known.add(e.seq);}
@@ -74,7 +74,7 @@
         ingest(result);more=result.hasMore;
       }
       failures=0;notice();
-    }catch(e){failures++;notice("Refresh failed: "+e.message+". Last successful snapshot retained.");if(/session|metadata|authoriz|join the team/i.test(e.message))paused=true;}
+    }catch(e){failures++;notice("Refresh failed: "+e.message+". Last successful snapshot retained.");if(/session|metadata|authoriz|join the team/i.test(e.message)){paused=true;detail=null;gitInfo=null;scanInfo=null;if(/authoriz|join the team/i.test(e.message)){data=null;events=[];cursor=0;$("body").replaceChildren(empty("Team access unavailable. Reopen from ChatGPT."));$("metrics").hidden=true;$("tabs").hidden=true;}}}
     finally{busy=false;connection();schedule();}
   }
   const taskStatus=t=>t.workspaceAuthorized===false?["Access revoked","amber"]:t.blocker?["Blocked","amber"]:t.state==="submitted"?["Needs review","amber"]:t.state==="accepted"?["Accepted","green"]:t.waitingFor?.length?["Waiting on dependency","muted"]:t.state==="claimed"?["Claimed","blue"]:["Available","muted"];
@@ -191,7 +191,31 @@
       const line=item(row(group(el("h3",t.title),muted(t.mode==="readonly"?"Original checkout · read-only":t.branch||t.workspace)),status(t)));
       for(const c of t.commands||[])line.append(muted(c.id+" · "+c.status+(c.exitCode!=null?" · exit "+c.exitCode:"")));n.append(line);
     }
-    n.append(muted("Inspect storage explicitly with rootbound team-workspace inspect. Unique physical APFS usage is not reported."));return n;
+    if(data.team.role==="leader"){
+      const scan=async kind=>{
+        try{const teamId=data.team.id;const result=await call("team.scan",{teamId,kind});if(data?.team?.id===teamId){scanInfo=result;render(true);}}
+        catch(e){notice(e.message);}
+      };
+      n.append(box("actions",btn("Check overlapping changes",()=>scan("conflicts")),btn("Inspect storage",()=>scan("storage"))));
+      if(scanInfo){
+        const result=panel(scanInfo.kind==="conflicts"?"Conflict radar":"Storage inspection",muted("Observed "+time(scanInfo.at)+(scanInfo.incomplete?" · Partial scan":"")));
+        if(scanInfo.kind==="conflicts"){
+          result.append(muted("Overlapping changed paths are a risk signal, not proof of a Git merge conflict."));
+          if(!scanInfo.overlaps.length)result.append(empty("No overlapping paths found in scanned workspaces."));
+          for(const overlap of scanInfo.overlaps)result.append(item(el("p",overlap.file,"mono"),muted(overlap.taskIds.map(id=>data.tasks.find(t=>t.id===id)?.title||id).join(" · "))));
+        }
+        const bytes=value=>Number.isFinite(value)?(value/1048576).toFixed(1)+" MiB":"Unknown";
+        for(const x of scanInfo.items){
+          const line=item(el("h3",x.title));
+          if(x.error)line.append(muted(x.error));
+          else if(x.storage)line.append(muted("Logical "+bytes(x.storage.logicalBytes)+" · allocated "+bytes(x.storage.allocatedBytes)+(x.storage.truncated?" · truncated":"")));
+          else line.append(muted(x.changedCount+" observed changed paths"));
+          result.append(line);
+        }
+        n.append(result);
+      }
+    }
+    n.append(muted("Read-only tasks create no extra checkout. Allocated blocks may be shared on APFS; unique physical usage is unknown."));return n;
   }
   function render(force=false){
     connection();if(!data)return;
