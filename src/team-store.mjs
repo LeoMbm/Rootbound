@@ -30,6 +30,9 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
     );
     CREATE UNIQUE INDEX IF NOT EXISTS team_one_active ON tasks(owner) WHERE state IN ('claimed','submitted');
     CREATE UNIQUE INDEX IF NOT EXISTS team_one_workspace ON tasks(workspace) WHERE mode='write' AND state IN ('claimed','submitted');
+    CREATE TABLE IF NOT EXISTS team_cleanup_locks (
+      workspace TEXT PRIMARY KEY
+    );
     CREATE TABLE IF NOT EXISTS team_commands (
       command_id TEXT PRIMARY KEY, task TEXT NOT NULL REFERENCES tasks(id), session TEXT NOT NULL
     );
@@ -168,12 +171,21 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
         if (JSON.parse(item.deps).some(dep => task(ref,dep).state !== "accepted")) fail("Task dependencies are not accepted");
         if (this.active(identity)) fail("Finish the current task before claiming another");
         if (item.mode === "readonly" ? workspace !== t.project_ref : workspace === t.project_ref) fail("Task requires its designated workspace mode");
+        if (query("SELECT 1 FROM team_cleanup_locks WHERE workspace=?",workspace)) fail("Workspace already reserved for cleanup");
         if (item.mode === "write" && query("SELECT 1 FROM tasks WHERE workspace=? AND mode='write' AND state IN ('claimed','submitted')",workspace)) fail("Workspace already reserved");
         run("UPDATE tasks SET state='claimed',owner=?,workspace=?,base_sha=?,branch=? WHERE id=?",identity.session,workspace,baseSha,branch,taskId);
         event(identity,ref,"claimed",{taskId});
         return publicTask(task(ref,taskId));
       });
     },
+    reserveCleanup(workspace) {
+      return tx(()=>{
+        if(query("SELECT 1 FROM tasks WHERE workspace=? AND state IN ('claimed','submitted')",workspace))fail("Workspace has an active Teams task");
+        if(query("SELECT 1 FROM team_cleanup_locks WHERE workspace=?",workspace))fail("Workspace cleanup already reserved");
+        run("INSERT INTO team_cleanup_locks VALUES(?)",workspace);
+      });
+    },
+    releaseCleanup(workspace) { run("DELETE FROM team_cleanup_locks WHERE workspace=?",workspace); },
     recordCommand(identity, taskId, commandId) {
       const current = this.active(identity);
       if (!current || current.id !== taskId || current.state !== "claimed") fail("No matching active task");

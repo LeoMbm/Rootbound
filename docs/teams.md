@@ -50,7 +50,7 @@ rootbound team-workspace remove /path/to/project /path/to/worker
 rootbound project remove /path/to/worker --remove-trust
 ```
 
-Removal refuses dirty, unmerged, ignored-file-containing, unrelated or non-Teams worktrees, and retains any changed branch in the original repository. An isolated workspace with no new commits does not need a source branch. Its source pin is removed only after successful cleanup. Clean generated files yourself before removing it. Do not remove a workspace with a claimed/submitted task. No automatic deletion or merge occurs.
+Removal refuses dirty, unmerged, ignored-file-containing, unrelated or non-Teams worktrees, and retains any changed branch in the original repository. An isolated workspace with no new commits does not need a source branch. Its source pin is removed only after successful cleanup. Clean generated files yourself before removing it. The local removal command checks the Teams database, refuses workspaces with a claimed/submitted task, and holds a cleanup reservation against concurrent task claims. An interrupted cleanup can leave a reservation behind; stop the runtime and inspect the workspace and state database before recovering it. No automatic deletion or merge occurs.
 
 ## Limits and safety
 

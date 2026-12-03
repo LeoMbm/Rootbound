@@ -20,7 +20,12 @@ try {
   assert.equal(store.available(b,team).length,0);
   assert.throws(()=>other.claim(b,team,first,"worktree"),/available/);
   assert.throws(()=>other.assign(b,team,first,"B"),/leader/);
+  store.reserveCleanup("worktree");
+  assert.throws(()=>other.claim(a,team,first,"worktree"),/reserved for cleanup/);
+  assert.throws(()=>other.reserveCleanup("worktree"),/already reserved/);
+  store.releaseCleanup("worktree");
   store.claim(a,team,first,"worktree");
+  assert.throws(()=>other.reserveCleanup("worktree"),/active Teams task/);
   assert.throws(()=>other.claim(b,team,first,"worktree"),/available/);
   assert.throws(()=>store.submit(b,team,first,"Done","a".repeat(40)));
   store.submit(a,team,first,"Done","a".repeat(40));
