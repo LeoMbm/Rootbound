@@ -1,4 +1,6 @@
 import path from "node:path";
+import { existsSync } from "node:fs";
+import { createManagedWorkspaceService } from "./team-managed-workspaces.mjs";
 import { openTeamStore } from "./team-store.mjs";
 import { TEAM_TOOL_NAMES } from "./team-tools.mjs";
 import { createTeamAuthorityPool } from "./team-authority-pool.mjs";
@@ -102,7 +104,14 @@ export async function createPublicRuntime({ env = process.env } = {}) {
   const rescueAutopilotThreshold = envInteger(env, "ROOTBOUND_RESCUE_ARM_PERCENT", 85, 50, 100);
   const rescueAutopilotIntervalMs = envInteger(env, "ROOTBOUND_RESCUE_POLL_MS", 60_000, 10_000, 3_600_000);
 
-  const teamsEnabled = envString(env, "ROOTBOUND_TEAMS", "0") === "1";
+  const rootboundPaths = resolveRootboundPaths({ env });
+  const teamDbPath = path.join(rootboundPaths.stateDir,"teams.sqlite3");
+  let persistentTeams=false;
+  if(env.ROOTBOUND_TEAMS!=="0"&&existsSync(teamDbPath)){
+    const settings=openTeamStore(teamDbPath);
+    try{persistentTeams=settings.hasWorkspacePolicies();}finally{settings.close();}
+  }
+  const teamsEnabled = env.ROOTBOUND_TEAMS!=="0" && (env.ROOTBOUND_TEAMS==="1"||persistentTeams);
   const maxConcurrent = envInteger(env, "ROOTBOUND_COMMAND_CONCURRENCY", teamsEnabled ? 4 : 1, 1, 4);
   const queueLimit = envInteger(env, "ROOTBOUND_COMMAND_QUEUE", teamsEnabled ? 16 : 0, 0, 64);
   let teamStore = null;
@@ -116,7 +125,6 @@ export async function createPublicRuntime({ env = process.env } = {}) {
   try {
     publicContext = new CodexPublicContextExecutor({ codexBin, defaultCwd, configOverrides });
     await publicContext.start();
-    const rootboundPaths = resolveRootboundPaths({ env });
     stateStore = await openStateStore({ paths: rootboundPaths });
     const projectAccessProvider = createRuntimeProjectAccessProvider({ store: stateStore, env, paths: rootboundPaths });
     if (teamsEnabled) {
@@ -162,6 +170,7 @@ export async function createPublicRuntime({ env = process.env } = {}) {
       rescueAutopilot.start();
     }
 
+    const managedWorkspaces=teamStore?createManagedWorkspaceService({teams:teamStore,store:stateStore,paths:rootboundPaths,projectAccessProvider,env}):null;
     const createServer = createPublicServerFactory({
       executor: scopedAuthorityExecutor,
       authorityExecutor: scopedAuthorityExecutor,
@@ -174,7 +183,7 @@ export async function createPublicRuntime({ env = process.env } = {}) {
       stateStore,
       projectAccessProvider,
       statePaths: rootboundPaths,
-      maxConcurrent, queueLimit, teamStore,
+      maxConcurrent, queueLimit, teamStore, managedWorkspaces,
     });
 
     async function close() {

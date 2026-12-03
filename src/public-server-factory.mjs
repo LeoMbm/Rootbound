@@ -23,7 +23,7 @@ const z = require("zod/v4");
 const bindingRefSchema = z.string().regex(/^binding_[0-9a-f-]{36}$/i).optional();
 const rescueRefSchema = z.string().regex(/^rescue_[0-9a-f-]{36}$/i).optional();
 
-export function createPublicServerFactory({ executor, authorityExecutor, publicContext, browserReader, continuityState, rescueManager, rescueAutopilot = null, commandManager, stateStore, projectAccessProvider = null, statePaths = null, maxConcurrent = 1, queueLimit = 0, teamStore = null }) {
+export function createPublicServerFactory({ executor, authorityExecutor, publicContext, browserReader, continuityState, rescueManager, rescueAutopilot = null, commandManager, stateStore, projectAccessProvider = null, statePaths = null, maxConcurrent = 1, queueLimit = 0, teamStore = null, managedWorkspaces = null }) {
   if (!executor) throw new Error("Rootbound public server requires an authority executor");
   if (!authorityExecutor) throw new Error("Rootbound public server requires authorityExecutor");
   if (!publicContext) throw new Error("Rootbound public server requires publicContext");
@@ -34,7 +34,7 @@ export function createPublicServerFactory({ executor, authorityExecutor, publicC
   if (!stateStore) throw new Error("Rootbound public server requires stateStore");
   if (!Number.isInteger(maxConcurrent) || maxConcurrent < 1 || maxConcurrent > 4) throw new Error("maxConcurrent must be an integer between 1 and 4");
   const scheduler = createCommandScheduler({ concurrency: maxConcurrent, queueLimit });
-  const teamsRuntime = teamStore ? createTeamsRuntime({ teams: teamStore, store: stateStore, projectAccessProvider, authorityExecutor, maxConcurrent, commandCapacity: () => scheduler.snapshot() }) : null;
+  const teamsRuntime = teamStore ? createTeamsRuntime({ teams: teamStore, store: stateStore, projectAccessProvider, authorityExecutor, maxConcurrent, commandCapacity: () => scheduler.snapshot(), managedWorkspaces }) : null;
 
   const commandSchema = z.object({
     command: z.array(z.string().max(32_768)).min(1).max(128).describe("argv vector passed to official Codex command/exec under the locally resolved Codex permission profile"),

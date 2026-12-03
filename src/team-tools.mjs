@@ -15,7 +15,7 @@ const projectRef=z.string().regex(/^project_[0-9a-f]{20}$/);
 const label=z.string().min(1).max(120);
 const body=z.string().min(1).max(8000);
 const teamField={teamId:ref};
-export const TEAM_TOOL_NAMES=Object.freeze(["team.create","team.join","team.status","team.tasks","team.claim","team.submit","team.review","team.memory","team.messages","team.dashboard","team.control","team.inspect","team.scan"]);
+export const TEAM_TOOL_NAMES=Object.freeze(["team.create","team.join","team.status","team.tasks","team.claim","team.submit","team.review","team.memory","team.messages","team.dashboard","team.control","team.inspect","team.scan","team.integrate"]);
 const uri="ui://rootbound/teams-v2.html";
 const widgetMeta={ui:{resourceUri:uri,visibility:["model","app"]},"openai/outputTemplate":uri};
 const appMeta={ui:{visibility:["app"]},"openai/widgetAccessible":true};
@@ -41,7 +41,7 @@ function observedEdit(root,payload){
 }
 const samePath=(left,right)=>process.platform==="win32"?left.toLowerCase()===right.toLowerCase():left===right;
 
-export function createTeamsRuntime({teams,store,projectAccessProvider,authorityExecutor,maxConcurrent=4,commandCapacity=()=>null}) {
+export function createTeamsRuntime({teams,store,projectAccessProvider,authorityExecutor,maxConcurrent=4,commandCapacity=()=>null,managedWorkspaces=null}) {
   const scopedCall=new AsyncLocalStorage();
   const busy=new Set();
   const starting=new Set();
@@ -79,11 +79,13 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
     const data=teams.dashboard(who,teamId,args);
     for(const task of data.tasks){
       task.operation=operations.get(task.id)??null;
-      task.workspaceAuthorized=!task.workspace||current.projectRefs.includes(task.workspace);
+      const managed=teams.managedWorkspace(task.id);
+      task.managed=managed?{mode:managed.mode,status:managed.status,integrated:managed.integration?.status==="applied",skipped:managed.baseline?.skipped?.length??0}:null;
+      task.workspaceAuthorized=!task.workspace||current.projectRefs.includes(task.workspace)||managed?.status==="cleaned";
       task.commands=task.workspaceAuthorized?teams.commands(task.id).slice(-12).map(id=>store.getCommand(id)).filter(Boolean)
         .map(c=>({id:c.commandId,status:c.status,exitCode:c.exitCode??null,startedAt:c.startedAt,finishedAt:c.finishedAt??null})):[];
     }
-    if(data.detail?.workspace&&!current.projectRefs.includes(data.detail.workspace))data.detail=null;
+    if(data.detail?.workspace&&!current.projectRefs.includes(data.detail.workspace)&&teams.managedWorkspace(data.detail.id)?.status!=="cleaned")data.detail=null;
     return {...data,capacity:{configured:maxConcurrent,buffered:commandCapacity(),activeTeamCommands:teams.commandIds().filter(id=>activeStatuses.has(store.getCommand(id)?.status)).length}};
   }
   async function gitRaw(workspace,...args) {
@@ -171,6 +173,7 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
       busy.add(task.id); acquired=true;
       await authorizedTeam(who,task.team);
       const workspace=await project(task.workspace);
+      if(task.workspace_kind==="files"&&managedWorkspaces&&!await managedWorkspaces.enabled(await authorizedTeam(who,task.team)))throw new Error("Managed workspace permission is disabled");
       teams.touch(who,task.team);
       if(args.cwd) {
         const requested=await realpath(path.resolve(workspace.root,args.cwd));
@@ -227,10 +230,12 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
       obj({...teamField,action:z.literal("release"),taskId:ref,note:body}),
       obj({...teamField,action:z.literal("assign"),taskId:ref,memberName:label.nullable()}),
       obj({...teamField,action:z.literal("template"),template:z.enum(TEAM_TEMPLATE_NAMES),brief:z.string().min(1).max(6000)}),
+      obj({...teamField,action:z.literal("batch"),tasks:z.array(obj({title:label,brief:body,mode:z.enum(["readonly","write"]),criteria:z.array(z.string().min(1).max(240)).max(24).default([])})).min(1).max(16)}),
     ]),async(who,args)=>{
       await authorizedTeam(who,args.teamId);
       if(args.action==="add") return teams.addTask(who,args.teamId,args);
       if(args.action==="template") return teams.addTemplate(who,args.teamId,args.template,args.brief);
+      if(args.action==="batch") return teams.addTasks(who,args.teamId,args.tasks);
       if(args.action==="assign") return teams.assign(who,args.teamId,args.taskId,args.memberName);
       return exclusive(args.taskId,()=>teams.release(who,args.teamId,args.taskId,args.note));
     },false,interactiveMeta);
@@ -243,6 +248,12 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
       if(current?.id===taskId && current.state==="claimed" && (item.mode==="readonly"||!workspaceRef||workspaceRef===current.workspace)) return item;
       if(item.mode==="readonly") return teams.claim(who,teamId,taskId,main.projectRef);
       return exclusive(taskId,async()=>{
+        teams.taskForClaim(who,teamId,taskId);
+        if(!workspaceRef&&managedWorkspaces&&await managedWorkspaces.enabled(main)){
+          const record=await managedWorkspaces.provision(main,item);
+          await project(record.workspaceRef);
+          return teams.claim(who,teamId,taskId,record.workspaceRef,{baseSha:record.baseline.digest,workspaceKind:"files"});
+        }
         const validate=async(ref)=>{
           const {candidate,branch}=await worktree(main,ref);
           if(await git(candidate,"status","--porcelain=v1","--untracked-files=all")) throw new Error("Workspace must be clean at claim");
@@ -258,7 +269,7 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
           try{return teams.claim(who,teamId,taskId,candidate,info);}
           catch(error){if(!String(error.message).includes("Workspace already reserved"))throw error;}
         }
-        throw new Error("No eligible clean Teams workspace available. Create and connect one locally.");
+        throw new Error("No eligible workspace. Enable automatic workspaces once with rootbound teams enable PROJECT, or connect a manual Git workspace.");
       });
     });
     tool("team.submit","Submit evidence and test results. For a write task the server independently verifies a clean worktree and records its HEAD commit.",obj({...teamField,taskId:ref,result:body}),async(who,{teamId,taskId,result})=>{
@@ -269,6 +280,12 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
         if(current.state==="submitted"&&current.result===result.trim())return teams.inspectTask(who,teamId,taskId);
         if(current.state!=="claimed")throw new Error("Task is already submitted");
         let commit=null;
+        if(current.workspace_kind==="files"){
+          if(!managedWorkspaces)throw new Error("Managed workspace service unavailable");
+          await project(current.workspace);
+          const plan=await managedWorkspaces.submit(main,current);
+          return teams.submit(who,teamId,taskId,result,null,plan.digest);
+        }
         if(current.mode==="write"){
           const {candidate,branch}=await worktree(main,current.workspace);
           if(branch!==current.branch||await git(candidate,"status","--porcelain=v1","--untracked-files=all")) throw new Error("Workspace branch changed or has uncommitted changes");
@@ -283,11 +300,19 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
       const main=await authorizedTeam(who,teamId);
       return exclusive(taskId,async()=>{
         const item=teams.inspectTask(who,teamId,taskId);
-        if(accept&&item.mode==="write"){
+        if(accept&&item.workspace_kind==="files"){
+          teams.assertReviewReady(who,teamId,taskId);
+          if(!managedWorkspaces||!await managedWorkspaces.verified(main,item))throw new Error("Integrate the reviewed file submission before acceptance");
+        }else if(accept&&item.mode==="write"){
           if(!item.commit_sha) throw new Error("No submitted commit");
           await git(main,"merge-base","--is-ancestor",item.commit_sha,"HEAD");
         }
-        return teams.review(who,teamId,taskId,accept,note);
+        if(!accept&&item.workspace_kind==="files"&&teams.managedWorkspace(taskId)?.integration?.status==="applied")throw new Error("Roll back the integrated submission before requesting changes");
+        const reviewed=teams.review(who,teamId,taskId,accept,note);
+        if(accept&&item.workspace_kind==="files"){
+          try{reviewed.cleanup=await managedWorkspaces.cleanup(main,reviewed);}catch(error){reviewed.cleanup={retained:true,reason:error.message};}
+        }
+        return reviewed;
       });
     },false,interactiveMeta);
     tool("team.dashboard","Refresh the Teams widget from coordination state only. Does not launch model or authority processes.",obj({...teamField,after:z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),taskId:ref.optional()}),async(who,{teamId,after,taskId})=>dashboard(who,teamId,{after:after??null,taskId:taskId??null}),true,appMeta);
@@ -295,6 +320,11 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
       const main=await authorizedTeam(who,teamId);
       const item=teams.detail(who,teamId,taskId);
       if(item.workspace&&!(await access()).projectRefs.includes(item.workspace))throw new Error("Task workspace is no longer authorized");
+      if(item.workspace_kind==="files"&&gitEvidence){
+        if(!managedWorkspaces)throw new Error("Managed workspace service unavailable");
+        const plan=await managedWorkspaces.plan(main,item);
+        return {...item,files:{...plan,changes:plan.changes.slice(0,200),totalChanges:plan.changes.length,truncated:plan.changes.length>200}};
+      }
       if(!gitEvidence||item.mode!=="write"||!item.workspace||!item.base_sha)return item;
       const {candidate,branch}=await worktree(main,item.workspace);
       if(branch!==item.branch)throw new Error("Workspace branch changed");
@@ -321,7 +351,14 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
           if(Date.now()>deadline)break;
           const entry={taskId:t.id,title:t.title,owner:t.owner,workspace:t.workspace,branch:t.branch};
           try{
-            const {candidate,branch}=await worktree(main,t.workspace);
+            if(t.workspace_kind==="files"&&managedWorkspaces&&kind==="conflicts"){
+              const plan=await managedWorkspaces.plan(main,t);
+              entry.changedCount=plan.changes.length;
+              entry.sourceConflicts=plan.conflicts;
+              for(const change of plan.changes){if(!paths.has(change.file))paths.set(change.file,[]);paths.get(change.file).push(t.id);}
+              items.push(entry);continue;
+            }
+            const {candidate,branch}=t.workspace_kind==="files"?{candidate:await project(t.workspace),branch:null}:await worktree(main,t.workspace);
             if(branch!==t.branch)throw new Error("Workspace branch changed");
             if(kind==="conflicts"){
               const head=await git(candidate,"rev-parse","HEAD");
@@ -358,13 +395,32 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
       if(args.action==="blocker")return teams.blocker(who,args.teamId,args.taskId,args.reason);
       if(args.action==="transfer")return exclusive(args.taskId,async()=>{
         const item=teams.detail(who,args.teamId,args.taskId);
-        if(item.mode==="write"){
+        if(item.workspace_kind==="files"){
+          await project(item.workspace);
+          if(!managedWorkspaces||!await managedWorkspaces.enabled(main))throw new Error("Managed workspace permission disabled");
+        }else if(item.mode==="write"){
           const {branch}=await worktree(main,item.workspace);
           if(branch!==item.branch)throw new Error("Workspace branch changed");
         }
         return teams.transfer(who,args.teamId,args.taskId,args.memberName,args.note);
       });
       return teams.criterion(who,args.teamId,args.taskId,args.criterionId,args.action,args.note);
+    },false,interactiveMeta);
+    tool("team.integrate","Leader integrates a reviewed managed file submission into the original project, after explicit user approval of the preview and digest. Backups and recovery journal are retained. Rollback is available before acceptance. Never auto-integrates.",z.discriminatedUnion("action",[
+      obj({...teamField,taskId:ref,action:z.literal("apply"),digest:z.string().regex(/^[a-f0-9]{64}$/),confirmed:z.literal(true)}),
+      obj({...teamField,taskId:ref,action:z.literal("rollback"),confirmed:z.literal(true)}),
+    ]),async(who,args)=>{
+      if(!managedWorkspaces)throw new Error("Managed workspace service unavailable");
+      const main=await authorizedTeam(who,args.teamId);
+      teams.assertLeader(who,args.teamId);
+      return exclusive(args.taskId,async()=>{
+        const item=args.action==="apply"?teams.assertReviewReady(who,args.teamId,args.taskId):teams.inspectTask(who,args.teamId,args.taskId);
+        if(item.workspace_kind!=="files")throw new Error("This is not a managed file task");
+        await project(item.workspace);
+        const result=args.action==="apply"?await managedWorkspaces.integrate(main,item,args.digest):await managedWorkspaces.rollback(main,item);
+        teams.coordinationEvent(who,args.teamId,args.action==="apply"?"integrated":"integration_rolled_back",{taskId:args.taskId});
+        return result;
+      });
     },false,interactiveMeta);
     for(const [name,kind] of [["team.memory","memory"],["team.messages","message"]]){
       tool(name,"Publish a concise project note or read the paginated team event log. Does not wake inactive conversations.",obj({...teamField,text:body.optional(),to:label.optional(),after:z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).default(0)}),async(who,{teamId,text,to,after})=>{
