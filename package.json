@@ -81,6 +81,7 @@
     "EXPORT_SYNC.md",
     "THIRD_PARTY_NOTICES.md",
     "docs/teams.md",
-    "docs/teams-control-center.md"
+    "docs/teams-control-center.md",
+    "docs/teams-automation.md"
   ]
 }
