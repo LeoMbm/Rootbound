@@ -48,6 +48,10 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
       project_ref TEXT NOT NULL, workspace_ref TEXT NOT NULL UNIQUE,
       record TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS team_provisioning (
+      task TEXT PRIMARY KEY REFERENCES tasks(id), state TEXT NOT NULL, detail TEXT NOT NULL,
+      updated INTEGER NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS team_cleanup_locks (
       workspace TEXT PRIMARY KEY
     );
@@ -127,7 +131,24 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
     // Local operator/service methods. These are never directly registered as
     // remote tools; only the bounded provisioning service calls them.
     setWorkspacePolicy(connection,projectRef,policy) {
-      run("INSERT INTO team_workspace_policies VALUES(?,?,?) ON CONFLICT(connection,project_ref) DO UPDATE SET policy=excluded.policy",connection,projectRef,JSON.stringify(policy));
+      return tx(()=>{
+        const old=this.workspacePolicy(connection,projectRef);
+        // Existing workspaces must retain the previous policy, not inherit new exclusions.
+        if(old?.limits)run("UPDATE team_managed_workspaces SET record=json_set(record,'$.snapshotLimits',json(?)) WHERE connection=? AND project_ref=? AND json_type(record,'$.baseline')='object' AND json_type(record,'$.snapshotLimits') IS NULL",JSON.stringify(old.limits),connection,projectRef);
+        run("INSERT INTO team_workspace_policies VALUES(?,?,?) ON CONFLICT(connection,project_ref) DO UPDATE SET policy=excluded.policy",connection,projectRef,JSON.stringify(policy));
+      });
+    },
+    provisioning(taskId) {
+      const row=query("SELECT state,detail,updated FROM team_provisioning WHERE task=?",taskId);
+      return row?{...JSON.parse(row.detail),state:row.state,updated:row.updated}:null;
+    },
+    provisioningStatus(identity,ref,taskId,state,detail={}) {
+      member(identity,ref,false,false);task(ref,taskId);
+      if(!["queued","provisioning","retrying","failed","ready"].includes(state))fail("Invalid provisioning state");
+      const actor=query("SELECT name FROM members WHERE team=? AND session=?",ref,identity.session)?.name;
+      const data={...detail,worker:actor};
+      run("INSERT INTO team_provisioning VALUES(?,?,?,?) ON CONFLICT(task) DO UPDATE SET state=excluded.state,detail=excluded.detail,updated=excluded.updated",taskId,state,JSON.stringify(data),now());
+      if(["queued","retrying","failed","ready"].includes(state))event(identity,ref,"provisioning_"+state,{taskId,...data});
     },
     workspacePolicy(connection,projectRef) {
       const row=query("SELECT policy FROM team_workspace_policies WHERE connection=? AND project_ref=?",connection,projectRef);

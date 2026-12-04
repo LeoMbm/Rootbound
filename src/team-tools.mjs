@@ -47,6 +47,7 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
   const busy=new Set();
   const starting=new Set();
   const operations=new Map();
+  const claiming=new Set();
   const scans=new Set();
   async function access() {
     const current=await projectAccessProvider();
@@ -81,6 +82,7 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
     for(const task of data.tasks){
       task.operation=operations.get(task.id)??null;
       const managed=teams.managedWorkspace(task.id);
+      task.provisioning=teams.provisioning(task.id);
       task.managed=managed?{mode:managed.mode,status:managed.status,integrated:managed.integration?.status==="applied",skipped:managed.baseline?.skipped?.length??0}:null;
       task.workspaceAuthorized=!task.workspace||current.projectRefs.includes(task.workspace)||managed?.status==="cleaned";
       task.commands=task.workspaceAuthorized?teams.commands(task.id).slice(-12).map(id=>store.getCommand(id)).filter(Boolean)
@@ -88,7 +90,7 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
     }
     if(data.detail?.workspace&&!current.projectRefs.includes(data.detail.workspace)&&teams.managedWorkspace(data.detail.id)?.status!=="cleaned")data.detail=null;
     const policy=teams.workspacePolicy(current.connectionId,data.team.projectRef);
-    return {...data,setup:{automatic:policy?.enabled===true,allowCopy:policy?.allowCopy===true,autoClean:policy?.autoClean===true},capacity:{configured:maxConcurrent,buffered:commandCapacity(),activeTeamCommands:teams.commandIds().filter(id=>activeStatuses.has(store.getCommand(id)?.status)).length}};
+    return {...data,setup:{automatic:policy?.enabled===true,allowCopy:policy?.allowCopy===true,autoClean:policy?.autoClean===true,exclude:policy?.limits?.exclude??[],allowUiExclusions:policy?.allowUiExclusions===true},capacity:{configured:maxConcurrent,buffered:commandCapacity(),activeTeamCommands:teams.commandIds().filter(id=>activeStatuses.has(store.getCommand(id)?.status)).length}};
   }
   async function gitRaw(workspace,...args) {
     const result=await authorityExecutor.exec({command:[await resolveGitExecutable(),"--no-optional-locks",...args],cwd:workspace.root,access:"readOnly",timeoutMs:15000});
@@ -253,14 +255,24 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
       if(!taskId)throw new Error("No eligible tasks available");
       const item=teams.inspectTask(who,teamId,taskId);
       if(current?.id===taskId && current.state==="claimed" && (item.mode==="readonly"||!workspaceRef||workspaceRef===current.workspace)) return item;
+      if(claiming.has(who.session))throw new Error("This session already has a claim in progress");
+      claiming.add(who.session);
+      try{
       if(item.mode==="readonly") return teams.claim(who,teamId,taskId,main.projectRef);
-      return exclusive(taskId,async()=>{
+      return await exclusive(taskId,async()=>{
         teams.taskForClaim(who,teamId,taskId);
         if(!workspaceRef&&managedWorkspaces&&await managedWorkspaces.enabled(main)){
-          const record=await managedWorkspaces.provision(main,item);
-          await project(record.workspaceRef);
-          const claimed=teams.claim(who,teamId,taskId,record.workspaceRef,{baseSha:record.baseline.digest,workspaceKind:"files"});
-          return {...claimed,workspaceRoot:record.root,isolation:record.mode,skippedPaths:record.baseline.skipped,submissionInstructions:"Edit in the assigned workspace. No Git commit required; report evidence and call team.submit."};
+          teams.provisioningStatus(who,teamId,taskId,"queued");
+          try{
+            const record=await managedWorkspaces.provision(main,item,progress=>teams.provisioningStatus(who,teamId,taskId,progress.phase==="retrying"?"retrying":"provisioning",progress));
+            await project(record.workspaceRef);
+            const claimed=teams.claim(who,teamId,taskId,record.workspaceRef,{baseSha:record.baseline.digest,workspaceKind:"files"});
+            teams.provisioningStatus(who,teamId,taskId,"ready",{mode:record.mode});
+            return {...claimed,workspaceRoot:record.root,isolation:record.mode,skippedPaths:record.baseline.skipped,submissionInstructions:"Edit in the assigned workspace. No Git commit required; report evidence and call team.submit."};
+          }catch(error){
+            teams.provisioningStatus(who,teamId,taskId,"failed",{code:error.code??"PROVISIONING_FAILED",message:String(error.message).slice(0,1000),paths:(error.paths??[]).slice(0,12)});
+            throw error;
+          }
         }
         const validate=async(ref)=>{
           const {candidate,branch}=await worktree(main,ref);
@@ -279,6 +291,7 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
         }
         throw new Error("No eligible workspace. Enable automatic workspaces once with rootbound teams enable PROJECT, or connect a manual Git workspace.");
       });
+      }finally{claiming.delete(who.session);}
     });
     tool("team.submit","Submit evidence and test results. Managed file tasks are fingerprinted automatically; traditional Git tasks require a clean committed worktree.",obj({...teamField,taskId:ref,result:body}),async(who,{teamId,taskId,result})=>{
       const main=await authorizedTeam(who,teamId);
@@ -405,8 +418,17 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
       obj({...teamField,taskId:ref,action:z.enum(["report","verify","reopen"]),criterionId:ref,note:body}),
       obj({...teamField,taskId:ref,action:z.literal("blocker"),reason:z.string().min(1).max(1000).nullable()}),
       obj({...teamField,taskId:ref,action:z.literal("transfer"),memberName:label,note:body}),
+      obj({...teamField,taskId:ref,action:z.literal("exclude_future"),relative:z.string().min(1).max(4096),confirmed:z.literal(true)}),
     ]),async(who,args)=>{
       const main=await authorizedTeam(who,args.teamId);
+      if(args.action==="exclude_future"){
+        teams.assertLeader(who,args.teamId);
+        teams.inspectTask(who,args.teamId,args.taskId);
+        if(!managedWorkspaces)throw new Error("Managed workspace service unavailable");
+        const result=await managedWorkspaces.appendExclusion(main,args.relative);
+        teams.coordinationEvent(who,args.teamId,"future_exclusion_added",{taskId:args.taskId,relative:args.relative});
+        return result;
+      }
       if(args.action==="blocker")return teams.blocker(who,args.teamId,args.taskId,args.reason);
       if(args.action==="transfer")return exclusive(args.taskId,async()=>{
         const item=teams.detail(who,args.teamId,args.taskId);

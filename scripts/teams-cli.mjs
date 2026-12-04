@@ -25,6 +25,10 @@ try{
     for(const flag of flags){
       if(flag==="--allow-copy")options.allowCopy=true;
       else if(flag==="--keep-workspaces")options.autoClean=false;
+      else if(flag==="--auto-clean")options.autoClean=true;
+      else if(flag==="--strict-cow")options.allowCopy=false;
+      else if(flag==="--allow-ui-exclusions")options.allowUiExclusions=true;
+      else if(flag==="--deny-ui-exclusions")options.allowUiExclusions=false;
       else if(flag.startsWith("--exclude="))exclude.push(flag.slice(10));
       else if(flag.startsWith("--max-gb="))options.maxBytes=Math.floor(Number(flag.slice(9))*1024**3);
       else if(flag.startsWith("--max-total-gb="))options.maxTotalBytes=Math.floor(Number(flag.slice(15))*1024**3);
@@ -32,7 +36,7 @@ try{
       else throw new Error("Unknown flag: "+flag);
     }
     const result=await enableManagedPolicy({teams,store,access,source:input,exclude,...options});
-    console.log(JSON.stringify({enabled:true,project:result.source,workspaceParent:result.parent,allowCopy:result.allowCopy,autoClean:result.autoClean,next:"Restart Rootbound once, then refresh the ChatGPT connector. Automatic workspaces are now persistently authorized for this project and connection."},null,2));
+    console.log(JSON.stringify({enabled:true,project:result.source,workspaceParent:result.parent,allowCopy:result.allowCopy,autoClean:result.autoClean,exclude:result.limits.exclude,allowUiExclusions:result.allowUiExclusions,next:"Restart Rootbound once, then refresh the ChatGPT connector. Automatic workspaces are now persistently authorized for this project and connection."},null,2));
   }else if(action==="recover"){
     const status=await runtimeStatus(paths);
     if(status.running||[status.state?.mcpPid,status.state?.tunnelPid].some(isProcessAlive))throw new Error("Stop Rootbound before local recovery");

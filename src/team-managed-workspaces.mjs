@@ -28,7 +28,7 @@ function validatePolicy(p){
   for(const entry of p.limits.exclude??[])safeFilePath(entry);
   return p;
 }
-export async function enableManagedPolicy({teams,store,access,source,allowCopy=false,autoClean=true,maxBytes=DEFAULT_LIMITS.maxBytes,maxWorkspaces=8,maxTotalBytes=16*1024**3,exclude=[]}){
+export async function enableManagedPolicy({teams,store,access,source,allowCopy,autoClean,maxBytes,maxWorkspaces,maxTotalBytes,exclude=[],allowUiExclusions}){
   if(!access?.enforced||!access.connectionId)throw new Error("Use a saved scoped Rootbound connection");
   const resolved=await resolveProjectRoot(source),root=resolved.root,ref=projectRefForRoot(root);
   const registered=store.getProject(ref);
@@ -39,7 +39,7 @@ export async function enableManagedPolicy({teams,store,access,source,allowCopy=f
     if(old.source!==root||old.parent!==parent||!sameDirectory(await exactDirectory(parent),old.parentIdentity))throw new Error("Existing managed workspace parent changed; inspect it locally");
   }else await mkdir(parent,{mode:0o700});
   const policy=validatePolicy({version:1,enabled:true,source:root,parent,parentIdentity:await exactDirectory(parent),sourceIdentity:await exactDirectory(root),
-    allowCopy:!!allowCopy,autoClean:!!autoClean,maxWorkspaces,maxTotalBytes,limits:{...DEFAULT_LIMITS,maxBytes,exclude:[...new Set(exclude.map(safeFilePath))]}});
+    allowCopy:allowCopy??old?.allowCopy??false,autoClean:autoClean??old?.autoClean??true,allowUiExclusions:allowUiExclusions??old?.allowUiExclusions??false,maxWorkspaces:maxWorkspaces??old?.maxWorkspaces??8,maxTotalBytes:maxTotalBytes??old?.maxTotalBytes??16*1024**3,limits:{...DEFAULT_LIMITS,...old?.limits,maxBytes:maxBytes??old?.limits?.maxBytes??DEFAULT_LIMITS.maxBytes,exclude:[...new Set([...(old?.limits?.exclude??[]),...exclude.map(safeFilePath)])]}});
   teams.setWorkspacePolicy(access.connectionId,ref,policy);
   return {projectRef:ref,...policy};
 }
@@ -79,7 +79,7 @@ export function createManagedWorkspaceService({teams,store,paths,projectAccessPr
     if(record.status!=="ready"||task.workspace&&task.workspace!==record.workspaceRef)throw new Error("Managed workspace not ready");
     if(!sameDirectory(await exactDirectory(record.root),record.rootIdentity))throw new Error("Managed workspace root was replaced");
     if(!context.access.projectRefs.includes(record.workspaceRef)||!store.getProject(record.workspaceRef)?.trusted)throw new Error("Managed workspace authorization revoked");
-    return {...context,record};
+    return {...context,record,limits:record.snapshotLimits??context.policy.limits};
   }
   async function ensureRegistration(record,access){
     const cpaths=await connectionPaths(access.connectionId);
@@ -92,7 +92,17 @@ export function createManagedWorkspaceService({teams,store,paths,projectAccessPr
   return {
     async enabled(main){return !!await currentPolicy(main);},
     async check(main,task){await recordFor(main,task);},
-    async provision(main,task){
+    async appendExclusion(main,relative){
+      return serialized(async()=>{
+        const context=await currentPolicy(main);
+        if(!context?.policy.allowUiExclusions)throw new Error("Locally enable UI exclusions with rootbound teams enable PROJECT --allow-ui-exclusions");
+        const {policy,access}=context;
+        const updated=validatePolicy({...policy,limits:{...policy.limits,exclude:[...new Set([...(policy.limits.exclude??[]),safeFilePath(relative)])]}});
+        teams.setWorkspacePolicy(access.connectionId,main.projectRef,updated);
+        return {exclude:updated.limits.exclude,futureWorkspacesOnly:true};
+      });
+    },
+    async provision(main,task,onProgress=()=>{}){
       return serialized(async()=>{
         const context=await currentPolicy(main);
         if(!context)throw new Error("Enable automatic workspaces once locally: rootbound teams enable PROJECT");
@@ -110,16 +120,19 @@ export function createManagedWorkspaceService({teams,store,paths,projectAccessPr
         if(retained.length>=policy.maxWorkspaces)throw new Error("Managed workspace count limit reached");
         let used=0;
         for(const entry of retained){
-          if(entry.status!=="ready")throw new Error("Resolve interrupted workspace provisioning before allocating another");
-          used+=(await scanFiles(entry.root,policy.limits)).bytes;
+          // Never hash a live worker workspace to admit another task. This is
+          // a logical initial-snapshot admission budget, not a disk quota.
+          used+=entry.baseline?.bytes??entry.snapshotLimits?.maxBytes??policy.limits.maxBytes;
         }
         if(used>=policy.maxTotalBytes)throw new Error("Managed workspace total logical budget reached");
         const root=path.join(policy.parent,task.id),workspaceRef=projectRefForRoot(root);
-        record={taskId:task.id,connection:access.connectionId,projectRef:main.projectRef,workspaceRef,source:policy.source,root,status:"provisioning",createdAt:Date.now()};
+        const snapshotLimits={...policy.limits,maxBytes:Math.min(policy.limits.maxBytes,policy.maxTotalBytes-used)};
+        record={taskId:task.id,connection:access.connectionId,projectRef:main.projectRef,workspaceRef,source:policy.source,root,status:"provisioning",createdAt:Date.now(),snapshotLimits};
         teams.saveManagedWorkspace(record);
         try{
-          const created=await provisionFileWorkspace({source:policy.source,destination:root,allowCopy:policy.allowCopy,limits:{...policy.limits,maxBytes:Math.min(policy.limits.maxBytes,policy.maxTotalBytes-used)},...(clone?{clone}:{})});
+          const created=await provisionFileWorkspace({source:policy.source,destination:root,allowCopy:policy.allowCopy,limits:snapshotLimits,onProgress,...(clone?{clone}:{})});
           record={...record,baseline:created.baseline,mode:created.mode,rootIdentity:await exactDirectory(root),status:"registering"};
+          onProgress({phase:"registering"});
           teams.saveManagedWorkspace(record);
           // Recheck local consent and source grant before creating exact-root trust.
           const again=await currentPolicy(main);
@@ -138,14 +151,14 @@ export function createManagedWorkspaceService({teams,store,paths,projectAccessPr
       });
     },
     async plan(main,task){
-      const {record,policy}=await recordFor(main,task);
-      const plan=await inspectChangePlan({source:record.source,workspace:record.root,baseline:record.baseline,limits:policy.limits});
+      const {record,limits}=await recordFor(main,task);
+      const plan=await inspectChangePlan({source:record.source,workspace:record.root,baseline:record.baseline,limits});
       return {...plan,mode:record.mode,baselineSkipped:record.baseline.skipped,integrated:record.integration?.status==="applied"&&record.integration.digest===plan.digest,
         journalStatus:record.integration?.status??null};
     },
     async preview(main,task,relative){
-      const {record,policy}=await recordFor(main,task);
-      return previewFileChange({source:record.source,workspace:record.root,baseline:record.baseline,relative,limits:policy.limits});
+      const {record,limits}=await recordFor(main,task);
+      return previewFileChange({source:record.source,workspace:record.root,baseline:record.baseline,relative,limits});
     },
     async submit(main,task){
       const plan=await this.plan(main,task);
@@ -154,15 +167,15 @@ export function createManagedWorkspaceService({teams,store,paths,projectAccessPr
     },
     async integrate(main,task,expectedDigest){
       return serialized(async()=>{
-        const {record,policy}=await recordFor(main,task);
+        const {record,limits}=await recordFor(main,task);
         if(task.submission_digest!==expectedDigest)throw new Error("Integration requires the reviewed submission digest");
         if(record.integration?.status==="applying")throw new Error("Interrupted integration requires local recovery");
         if(record.integration?.status==="applied"){
           if(record.integration.digest!==expectedDigest)throw new Error("Previous integration must be recovered first");
-          if(!await verifyIntegrated({source:record.source,changes:record.integration.changes,limits:policy.limits}))throw new Error("Integrated files have changed; inspect before retrying");
+          if(!await verifyIntegrated({source:record.source,changes:record.integration.changes,limits}))throw new Error("Integrated files have changed; inspect before retrying");
           return {alreadyIntegrated:true,digest:expectedDigest,changes:record.integration.changes.length};
         }
-        const plan=await inspectChangePlan({source:record.source,workspace:record.root,baseline:record.baseline,limits:policy.limits});
+        const plan=await inspectChangePlan({source:record.source,workspace:record.root,baseline:record.baseline,limits});
         if(plan.digest!==expectedDigest||plan.conflicts.length)throw new Error("Submission changed or original has conflicts: "+plan.conflicts.join(", "));
         const journalParent=path.join(paths.stateDir,"team-integrations");await mkdir(journalParent,{recursive:true,mode:0o700});
         await exactDirectory(journalParent);
@@ -170,7 +183,7 @@ export function createManagedWorkspaceService({teams,store,paths,projectAccessPr
         record.integration={status:"applying",digest:expectedDigest,journal,changes:plan.changes};
         teams.saveManagedWorkspace(record);
         try{
-          const applied=await applyChangePlan({source:record.source,workspace:record.root,baseline:record.baseline,expectedDigest,journal,limits:policy.limits});
+          const applied=await applyChangePlan({source:record.source,workspace:record.root,baseline:record.baseline,expectedDigest,journal,limits});
           record.integration.status="applied";teams.saveManagedWorkspace(record);
           return {...applied,journal:undefined};
         }catch(error){
@@ -185,16 +198,16 @@ export function createManagedWorkspaceService({teams,store,paths,projectAccessPr
       });
     },
     async verified(main,task){
-      const {record,policy}=await recordFor(main,task);
+      const {record,limits}=await recordFor(main,task);
       return record.integration?.status==="applied"&&record.integration.digest===task.submission_digest&&
-        await verifyIntegrated({source:record.source,changes:record.integration.changes,limits:policy.limits});
+        await verifyIntegrated({source:record.source,changes:record.integration.changes,limits});
     },
     async cleanup(main,task){
       return serialized(async()=>{
-        const {record,policy,access}=await recordFor(main,task);
+        const {record,policy,access,limits}=await recordFor(main,task);
         if(!policy.autoClean||task.state!=="accepted"||record.integration?.status!=="applied")return {retained:true};
-        const actual=await scanFiles(record.root,policy.limits,{rejectLinks:true});
-        if(actual.digest!==task.submission_digest||actual.skipped.length||!await verifyIntegrated({source:record.source,changes:record.integration.changes,limits:policy.limits}))return {retained:true,reason:"Workspace or source changed, or excluded files are present"};
+        const actual=await scanFiles(record.root,limits,{rejectLinks:true,snapshotPolicy:record.baseline.policy});
+        if(actual.digest!==task.submission_digest||actual.skipped.length||!await verifyIntegrated({source:record.source,changes:record.integration.changes,limits}))return {retained:true,reason:"Workspace or source changed, or excluded files are present"};
         teams.reserveCleanup(record.workspaceRef);
         try{
           record.status="cleaning";teams.saveManagedWorkspace(record);
@@ -204,7 +217,7 @@ export function createManagedWorkspaceService({teams,store,paths,projectAccessPr
           const row=store.getProject(record.workspaceRef);
           if(row)store.upsertProject({...row,trusted:false,updatedAt:Date.now()});
           // Recheck after revocation, preserve unexpected changes.
-          const latest=await scanFiles(record.root,policy.limits,{rejectLinks:true});
+          const latest=await scanFiles(record.root,limits,{rejectLinks:true,snapshotPolicy:record.baseline.policy});
           if(latest.digest!==actual.digest||latest.skipped.length)throw new Error("Workspace changed during cleanup; retained");
           await rm(record.root,{recursive:true,force:false});
           record.status="cleaned";record.cleanedAt=Date.now();teams.saveManagedWorkspace(record);
@@ -214,10 +227,10 @@ export function createManagedWorkspaceService({teams,store,paths,projectAccessPr
     },
     async rollback(main,task){
       return serialized(async()=>{
-        const {record,policy}=await recordFor(main,task);
+        const {record,limits}=await recordFor(main,task);
         if(task.state!=="submitted")throw new Error("Rollback is available before acceptance; accepted work requires explicit local recovery");
         if(!record.integration||!["applying","applied"].includes(record.integration.status))throw new Error("No active integration journal");
-        const result=await rollbackChangePlan({journal:record.integration.journal,source:record.source,limits:policy.limits});
+        const result=await rollbackChangePlan({journal:record.integration.journal,source:record.source,limits});
         record.integration.status="rolled_back";teams.saveManagedWorkspace(record);
         return result;
       });
@@ -231,6 +244,7 @@ export async function recoverManagedWorkspace({teams,store,access,taskId,paths,a
   const record=teams.managedWorkspace(taskId),task=teams.localTask(taskId);
   if(!record||!task||record.connection!==access.connectionId||!access.projectRefs.includes(record.projectRef))throw new Error("Managed task is not available on this connection");
   const policy=validatePolicy(teams.workspacePolicy(access.connectionId,record.projectRef));
+  const limits=record.snapshotLimits??policy.limits;
   if(!sameDirectory(await exactDirectory(policy.source),policy.sourceIdentity)||!sameDirectory(await exactDirectory(policy.parent),policy.parentIdentity)||
     record.source!==policy.source||record.root!==path.join(policy.parent,taskId))throw new Error("Managed paths changed");
   if(action==="retry"){
@@ -246,12 +260,12 @@ export async function recoverManagedWorkspace({teams,store,access,taskId,paths,a
     if(path.dirname(journal)!==expectedParent||!/^[-a-f0-9]{36}$/.test(path.basename(journal)))throw new Error("Invalid recorded integration journal path");
     await exactDirectory(expectedParent);
     if(task.state==="accepted"){
-      if(!await verifyIntegrated({source:policy.source,changes:record.integration.changes,limits:policy.limits}))throw new Error("Integrated files have changed; automatic rollback refused");
+      if(!await verifyIntegrated({source:policy.source,changes:record.integration.changes,limits}))throw new Error("Integrated files have changed; automatic rollback refused");
       // Invalidate before restoring bytes so a crash cannot leave dependencies
       // satisfied after the original content has been restored.
       teams.invalidateAcceptedForRollback(taskId);
     }
-    const result=await rollbackChangePlan({journal,source:policy.source,limits:policy.limits});
+    const result=await rollbackChangePlan({journal,source:policy.source,limits});
     record.integration.status="rolled_back";teams.saveManagedWorkspace(record);
     return result;
   }
