@@ -63,3 +63,7 @@ The scheduler admits 1–4 buffered commands and an optional bounded FIFO queue;
 ## Validation
 
 `npm run test:teams` exercises metadata, bounded FIFO, cancellation, SQLite task claims/restart/review, criteria evidence, blocker and handoff transitions, cursor pagination, concurrent workspace authority, real Git worktrees, overlap and storage scans and the SDK tool integration. CI also runs a real Chromium widget test with a simulated MCP host. The standard PR CI executes this suite on macOS and Windows. On Apple Silicon macOS, CI additionally runs `npm run test:teams:mac` against the real model-free Codex App Server, covering CoW provisioning, Git commit within the workspace sandbox, denial of writing the source checkout, and explicit integration/cleanup. A real ChatGPT tunnel smoke test is still necessary before promotion from experimental: four then eight conversations, metadata correlation, read/write routing, independent commands, dependency handoff and permission revocation. Test CoW on the actual APFS volume and confirm disk usage with system tools. No model turn is needed for automated tests.
+
+## Performance V2
+
+See [Teams performance](teams-performance.md) for runtime limits, profiling, differential dashboard updates and the multi-client HTTP benchmark.

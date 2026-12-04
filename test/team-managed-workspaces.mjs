@@ -28,8 +28,10 @@ try{
   const {connection}=await addConnection({paths,name:"test",makeActive:true});
   await grantConnectionProjectAccess({paths:resolveConnectionPaths({paths,connection}),projectRef:main.projectRef});
   const access=createRuntimeProjectAccessProvider({store,env,paths});
-  let unstable=false,attempts=0;
-  const manager=createManagedWorkspaceService({teams,store,paths,projectAccessProvider:access,env,clone:async()=>{if(unstable)await writeFile(path.join(source,"a.md"),"unstable "+ ++attempts);throw new Error("force explicit copy fallback");}});
+  let unstable=false,attempts=0,captureGate=null,captureActive=0,capturePeak=0;
+  const manager=createManagedWorkspaceService({teams,store,paths,projectAccessProvider:access,env,clone:async()=>{if(unstable)await writeFile(path.join(source,"a.md"),"unstable "+ ++attempts);
+    if(captureGate){captureActive++;capturePeak=Math.max(captureActive,capturePeak);if(captureActive===2)captureGate.release();try{await captureGate.promise;}finally{captureActive--;}}
+    throw new Error("force explicit copy fallback");}});
   const runtime=createTeamsRuntime({teams,store,projectAccessProvider:access,managedWorkspaces:manager,
     authorityExecutor:{async resolveAuthority({cwd}){return {trustedAncestor:cwd};},async exec(){throw new Error("Managed file workflow should not invoke Git or Codex commands");}}});
   server=new McpServer({name:"test",version:"1"});runtime.register(server);
@@ -53,7 +55,14 @@ try{
   const blocked=(await ok("lead","team.dashboard",{teamId})).tasks.find(t=>t.id===tasks[0].id);
   assert.equal(blocked.state,"pending");assert.equal(blocked.provisioning.state,"failed");assert.deepEqual(blocked.provisioning.paths,["a.md"]);
   unstable=false;await writeFile(path.join(source,"a.md"),"old");
-  const claims=await Promise.all([ok("one","team.claim",{teamId,taskId:tasks[0].id}),ok("two","team.claim",{teamId,taskId:tasks[1].id})]);
+  let releaseCapture;
+  const capturePromise=new Promise(r=>releaseCapture=r);
+  captureGate={promise:capturePromise,release:releaseCapture};
+  const timer=setTimeout(releaseCapture,5000);
+  let claims;
+  try{claims=await Promise.all([ok("one","team.claim",{teamId,taskId:tasks[0].id}),ok("two","team.claim",{teamId,taskId:tasks[1].id})]);}
+  finally{clearTimeout(timer);captureGate=null;}
+  assert.equal(capturePeak,2,"independent managed captures must overlap");
   const legacy=teams.managedWorkspace(tasks[0].id);delete legacy.snapshotLimits;teams.saveManagedWorkspace(legacy);
   await bad("lead","team.control",{teamId,taskId:tasks[0].id,action:"exclude_future",relative:"a.md",confirmed:true});
   await enableManagedPolicy({teams,store,access:await access(),source,allowUiExclusions:true,exclude:["qa-output"]});
