@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
+import {dashboardDelta} from "../src/team-dashboard-delta.mjs";
 import { openTeamStore } from "../src/team-store.mjs";
 
 const require=createRequire(import.meta.url);
@@ -18,7 +19,8 @@ store.claim(worker,teamId,task.id,"main");
 const criterion=store.detail(worker,teamId,task.id).criteria[0];
 store.criterion(worker,teamId,task.id,criterion.id,"report","Source A");
 store.submit(worker,teamId,task.id,"Research submitted");
-const snapshot=(args={})=>{const state=store.dashboard(leader,teamId,args);return {...state,tasks:state.tasks.map(t=>({...t,provisioning:store.provisioning(t.id)})),capacity:{configured:4,activeTeamCommands:0}};};
+const snapshot=(args={})=>{const state=store.dashboard(leader,teamId,args);return dashboardDelta({...state,tasks:state.tasks.map(t=>({...t,provisioning:store.provisioning(t.id)})),capacity:{configured:4,activeTeamCommands:0}},args.known);};
+let deltaRequests=0;
 let rejectRefresh=false;
 let browser,page;const diagnostics=[];
 try{
@@ -31,7 +33,7 @@ try{
     try{
       diagnostics.push("Tool: "+name+" "+(args.action??""));
       assert.equal(args.teamId,teamId);
-      if(name==="team.dashboard"){if(rejectRefresh)throw new Error("Temporary unavailable");return {structuredContent:snapshot(args)};}
+      if(name==="team.dashboard"){if(rejectRefresh)throw new Error("Temporary unavailable");if(args.known)deltaRequests++;return {structuredContent:snapshot(args)};}
       if(name==="team.control")return {structuredContent:store.criterion(leader,teamId,args.taskId,args.criterionId,args.action,args.note)};
       if(name==="team.review")return {structuredContent:store.review(leader,teamId,args.taskId,args.accept,args.note)};
       if(name==="team.messages")return {structuredContent:store.publish(leader,teamId,"message",args.text,args.to??null)};
@@ -117,6 +119,7 @@ try{
   await ui.getByRole("button",{name:"Refresh",exact:true}).click();
   await ui.getByRole("alert").waitFor({state:"hidden"});
   await page.evaluate(()=>document.getElementById("app").contentWindow.postMessage({jsonrpc:"2.0",id:"close-test",method:"ui/resource-teardown",params:{}},"*"));
+  assert.ok(deltaRequests>0,"widget must consume differential updates");
   assert.deepEqual(errors,[]);
   console.log("team-widget-browser: ok (real Chromium, simulated MCP host and real SQLite state)");
 }catch(error){

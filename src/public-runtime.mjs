@@ -120,6 +120,7 @@ export async function createPublicRuntime({ env = process.env } = {}) {
   let authorityPool = null;
   let teamPerformance = null;
   let executionScheduler = null;
+  let managedWorkspaces = null;
   let publicContext = null;
   let stateStore = null;
   let commandManager = null;
@@ -177,7 +178,7 @@ export async function createPublicRuntime({ env = process.env } = {}) {
       rescueAutopilot.start();
     }
 
-    const managedWorkspaces=teamStore?createManagedWorkspaceService({teams:teamStore,store:stateStore,paths:rootboundPaths,projectAccessProvider,env,provisionConcurrency:envInteger(env,"ROOTBOUND_PROVISION_CONCURRENCY",2,1,4),onTiming:teamPerformance?.record}):null;
+    managedWorkspaces=teamStore?createManagedWorkspaceService({teams:teamStore,store:stateStore,paths:rootboundPaths,projectAccessProvider,env,provisionConcurrency:envInteger(env,"ROOTBOUND_PROVISION_CONCURRENCY",2,1,4),onTiming:teamPerformance?.record}):null;
     const createServer = createPublicServerFactory({
       executor: scopedAuthorityExecutor,
       authorityExecutor: scopedAuthorityExecutor,
@@ -198,7 +199,7 @@ export async function createPublicRuntime({ env = process.env } = {}) {
       closed = true;
       createServer.closeScheduler();
       const autopilotDrain = rescueAutopilot?.close() ?? Promise.resolve();
-      try { await commandManager?.close(); }
+      try { await managedWorkspaces?.close(); await commandManager?.close(); }
       finally {
         try { await authorityPool?.close(); await authorityExecutor?.close?.(); }
         finally {
@@ -228,6 +229,7 @@ export async function createPublicRuntime({ env = process.env } = {}) {
   } catch (error) {
     const autopilotDrain = rescueAutopilot?.close() ?? Promise.resolve();
     executionScheduler?.close();
+    await managedWorkspaces?.close().catch(()=>{});
     await commandManager?.close().catch(() => {});
     await authorityPool?.close().catch(() => {});
     await authorityExecutor?.close?.().catch(() => {});

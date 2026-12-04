@@ -48,7 +48,8 @@ export async function enableManagedPolicy({teams,store,access,source,allowCopy,a
 export function createManagedWorkspaceService({teams,store,paths,projectAccessProvider,env=process.env,clone,lock=fn=>withRuntimeMutationLock(paths,fn),trust=ensureExactProjectTrust,untrust=removeExactProjectTrust,grant=grantConnectionProjectAccess,revoke=revokeConnectionProjectAccess,provisionConcurrency=2,onTiming=()=>{}}){
   let queue=Promise.resolve();
   const captureSlots=createCommandScheduler({concurrency:provisionConcurrency,queueLimit:32,onTiming:(stage,ms)=>onTiming("workspaceQueue",ms)});
-  const captures=new Set();
+  const captures=new Set(),drainWaiters=new Set();
+  let closing=false;
   function serialized(fn){
     const operation=queue.then(()=>lock(fn));
     queue=operation.catch(()=>{});
@@ -106,6 +107,7 @@ export function createManagedWorkspaceService({teams,store,paths,projectAccessPr
       });
     },
     async provision(main,task,onProgress=()=>{},signal){
+      if(closing)throw new Error("Workspace service is closing");
       if(captures.has(task.id))throw new Error("Workspace provisioning already in progress");
       captures.add(task.id);
       let release,record;
@@ -157,7 +159,7 @@ export function createManagedWorkspaceService({teams,store,paths,projectAccessPr
           if(!again)throw new Error("Managed workspace permission was revoked");
           validateRecord(record,main,again.policy,again.access);
           if(!sameDirectory(await exactDirectory(record.root),rootIdentity))throw new Error("Managed workspace root was replaced");
-          if(signal?.aborted)throw signal.reason??new Error("Provisioning cancelled before registration");
+          if(closing||signal?.aborted)throw signal?.reason??new Error("Provisioning cancelled before registration");
           await ensureRegistration(record,again.access);
           record.status="ready";teams.saveManagedWorkspace(record);
           return record;
@@ -173,9 +175,13 @@ export function createManagedWorkspaceService({teams,store,paths,projectAccessPr
           });
         }
         throw error;
-      }finally{release?.();captures.delete(task.id);}
+      }finally{
+        release?.();captures.delete(task.id);
+        if(!captures.size){for(const wake of drainWaiters)wake();drainWaiters.clear();}
+      }
     },
     provisioningCapacity(){return captureSlots.snapshot();},
+    async close(){closing=true;captureSlots.close();if(captures.size)await new Promise(resolve=>drainWaiters.add(resolve));await queue;},
     async plan(main,task){
       const {record,limits}=await recordFor(main,task);
       const plan=await inspectChangePlan({source:record.source,workspace:record.root,baseline:record.baseline,limits});
