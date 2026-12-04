@@ -22,5 +22,33 @@ try {
   await pool.close();
   assert.equal(closed,created);
   await assert.rejects(pool.exec({cwd:roots[0]}),/closed/);
+  // Four workers plus the coordinator do not churn the pool.
+  let count=0;
+  const stable=createTeamAuthorityPool({base:{defaultCwd:roots[0]},limit:6,create:async()=>{count++;return {async exec(){return{};},async close(){}};}});
+  for(let i=0;i<10;i++)for(const cwd of roots.slice(1,5)){await stable.exec({cwd:roots[0]});await stable.exec({cwd});}
+  assert.equal(count,5);assert.equal(stable.snapshot().evictions,0);
+  await stable.close();
+  // An unrelated blocked close must not prevent a hot executor from running.
+  let releaseClose,enterClose;
+  const closingGate=new Promise(r=>releaseClose=r),enteredClose=new Promise(r=>enterClose=r);
+  const hot=createTeamAuthorityPool({base:{defaultCwd:roots[0]},limit:2,create:async cwd=>({
+    async exec(){return cwd;},async close(){if(cwd===roots[0]){enterClose();await closingGate;}},
+  })});
+  await hot.exec({cwd:roots[0]});await hot.exec({cwd:roots[1]});
+  const replacement=hot.exec({cwd:roots[2]});await enteredClose;
+  try{
+    assert.equal(await Promise.race([hot.exec({cwd:roots[1]}),new Promise((_,reject)=>{const t=setTimeout(()=>reject(new Error("Hot root blocked by unrelated eviction")),1000);t.unref();})]),roots[1]);
+  }finally{releaseClose();await replacement;await hot.close();}
+  // Concurrent cold requests for the same root share one creation.
+  let starts=0,releaseStart,enterStart;
+  const gateStart=new Promise(r=>releaseStart=r),enteredStart=new Promise(r=>enterStart=r);
+  const cold=createTeamAuthorityPool({base:{defaultCwd:roots[0]},limit:2,create:async cwd=>{
+    starts++;if(cwd===roots[1]){enterStart();await gateStart;}return {async exec(){return cwd;},async close(){}};
+  }});
+  await cold.exec({cwd:roots[0]});
+  const c1=cold.exec({cwd:roots[1]}),c2=cold.exec({cwd:roots[1]});await enteredStart;
+  try{assert.equal(await cold.exec({cwd:roots[0]}),roots[0]);}
+  finally{releaseStart();await Promise.all([c1,c2]);await cold.close();}
+  assert.equal(starts,2);
 } finally {await rm(dir,{recursive:true,force:true});}
 console.log("team-authority-pool: ok");

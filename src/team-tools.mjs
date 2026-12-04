@@ -16,7 +16,7 @@ const label=z.string().min(1).max(120);
 const body=z.string().min(1).max(8000);
 const teamField={teamId:ref};
 const taskSpec=z.object({title:label,brief:body,mode:z.enum(["readonly","write"]),criteria:z.array(z.string().min(1).max(240)).max(24).default([])}).strict();
-export const TEAM_TOOL_NAMES=Object.freeze(["team.create","team.join","team.status","team.tasks","team.claim","team.submit","team.review","team.memory","team.messages","team.dashboard","team.control","team.inspect","team.scan","team.integrate"]);
+export const TEAM_TOOL_NAMES=Object.freeze(["team.create","team.join","team.status","team.tasks","team.claim","team.submit","team.review","team.memory","team.messages","team.dashboard","team.control","team.inspect","team.scan","team.integrate","team.performance"]);
 const uri="ui://rootbound/teams-v2.html";
 const widgetMeta={ui:{resourceUri:uri,visibility:["model","app"]},"openai/outputTemplate":uri};
 const appMeta={ui:{visibility:["app"]},"openai/widgetAccessible":true};
@@ -42,7 +42,7 @@ function observedEdit(root,payload){
 }
 const samePath=(left,right)=>process.platform==="win32"?left.toLowerCase()===right.toLowerCase():left===right;
 
-export function createTeamsRuntime({teams,store,projectAccessProvider,authorityExecutor,maxConcurrent=4,commandCapacity=()=>null,managedWorkspaces=null}) {
+export function createTeamsRuntime({teams,store,projectAccessProvider,authorityExecutor,maxConcurrent=4,commandCapacity=()=>null,managedWorkspaces=null,teamPerformance=null,poolSnapshot=()=>null}) {
   const scopedCall=new AsyncLocalStorage();
   const busy=new Set();
   const starting=new Set();
@@ -337,6 +337,10 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
         return reviewed;
       });
     },false,interactiveMeta);
+    tool("team.performance","Read bounded local runtime timing percentiles and process resource metrics. Does not measure ChatGPT or browser latency.",obj(teamField),async(who,{teamId})=>{
+      await dashboardAccess(who,teamId);teams.detailAccess(who,teamId);
+      return {performance:teamPerformance?.snapshot()??null,pool:poolSnapshot(),scheduler:commandCapacity()};
+    },true,interactiveMeta);
     tool("team.dashboard","Refresh the Teams widget from coordination state only. Does not launch model or authority processes.",obj({...teamField,after:z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),taskId:ref.optional()}),async(who,{teamId,after,taskId})=>dashboard(who,teamId,{after:after??null,taskId:taskId??null}),true,appMeta);
     tool("team.inspect","Read task brief, criteria, evidence, blockers and submission. Optionally inspect actual Git changes in the authorized worker workspace. No merge or write.",obj({...teamField,taskId:ref,gitEvidence:z.boolean().default(false),file:z.string().min(1).max(4096).optional()}),async(who,{teamId,taskId,gitEvidence,file})=>{
       const main=await authorizedTeam(who,teamId);

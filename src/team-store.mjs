@@ -216,6 +216,7 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
         return {tasks:specs.map(spec=>insertTask(identity,ref,spec))};
       });
     },
+    detailAccess(identity,ref){member(identity,ref,false,false);},
     lookup(identity, ref) { const t = team(identity, ref); return { projectRef: t.project_ref }; },
     list(identity) { return all("SELECT id,name,project_ref AS projectRef FROM teams WHERE scope=? ORDER BY created DESC LIMIT 100", identity.scope); },
     create(identity, { name, projectRef, memberName, tasks = [] }) {

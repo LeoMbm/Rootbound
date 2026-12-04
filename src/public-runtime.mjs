@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import { createManagedWorkspaceService } from "./team-managed-workspaces.mjs";
 import { openTeamStore } from "./team-store.mjs";
 import { TEAM_TOOL_NAMES } from "./team-tools.mjs";
+import { createTeamPerformance } from "./team-performance.mjs";
 import { createTeamAuthorityPool } from "./team-authority-pool.mjs";
 import { ACCEPTED_CODEX_VERSIONS, CodexAuthorityExecutor } from "./codex-authority-executor.mjs";
 import { CodexBrowserReaderExecutor } from "./browser-reader-executor.mjs";
@@ -116,6 +117,7 @@ export async function createPublicRuntime({ env = process.env } = {}) {
   const queueLimit = envInteger(env, "ROOTBOUND_COMMAND_QUEUE", teamsEnabled ? 16 : 0, 0, 64);
   let teamStore = null;
   let authorityPool = null;
+  let teamPerformance = null;
   let publicContext = null;
   let stateStore = null;
   let commandManager = null;
@@ -129,7 +131,9 @@ export async function createPublicRuntime({ env = process.env } = {}) {
     const projectAccessProvider = createRuntimeProjectAccessProvider({ store: stateStore, env, paths: rootboundPaths });
     if (teamsEnabled) {
       teamStore = openTeamStore(path.join(rootboundPaths.stateDir, "teams.sqlite3"));
-      authorityPool = createTeamAuthorityPool({ base: authorityExecutor, limit: maxConcurrent,
+      teamPerformance = createTeamPerformance();
+      const poolCapacity = envInteger(env, "ROOTBOUND_AUTHORITY_POOL_SIZE", maxConcurrent + 2, maxConcurrent + 1, 16);
+      authorityPool = createTeamAuthorityPool({ base: authorityExecutor, limit: poolCapacity, onTiming: teamPerformance.record,
         create: async (cwd) => new CodexAuthorityExecutor({
           codexBin, defaultCwd: cwd, profileOverride, configOverrides,
           acceptedCodexVersions: [authorityExecutor.codexVersion],
@@ -183,7 +187,7 @@ export async function createPublicRuntime({ env = process.env } = {}) {
       stateStore,
       projectAccessProvider,
       statePaths: rootboundPaths,
-      maxConcurrent, queueLimit, teamStore, managedWorkspaces,
+      maxConcurrent, queueLimit, teamStore, managedWorkspaces, teamPerformance, poolSnapshot:()=>authorityPool?.snapshot()??null,
     });
 
     async function close() {
@@ -198,6 +202,7 @@ export async function createPublicRuntime({ env = process.env } = {}) {
           try { await publicContext?.close(); }
           finally {
             await autopilotDrain.catch(() => {});
+            teamPerformance?.close();
             teamStore?.close();
             stateStore?.close();
           }
@@ -224,6 +229,7 @@ export async function createPublicRuntime({ env = process.env } = {}) {
     await authorityExecutor?.close?.().catch(() => {});
     await publicContext?.close().catch(() => {});
     await autopilotDrain.catch(() => {});
+    teamPerformance?.close();
     try { teamStore?.close(); } catch {}
     try { stateStore?.close(); } catch {}
     throw error;
