@@ -1,8 +1,44 @@
+import {AsyncLocalStorage} from "node:async_hooks";
+import {realpath} from "node:fs/promises";
 import { resolveProjectScope } from "./project-scope.mjs";
 
 export function createConnectionScopedAuthorityExecutor({ base, store, projectAccessProvider }) {
   if (!base || !store || typeof projectAccessProvider !== "function") throw new Error("connection-scoped authority requires base, store, and projectAccessProvider");
+  const requestLease=new AsyncLocalStorage();
+  const same=(a,b)=>process.platform==="win32"?a.toLowerCase()===b.toLowerCase():a===b;
+  function leaseFor(cwd,access){
+    const current=requestLease.getStore();
+    if(!current)return null;
+    if(!current.active)throw new Error("Authority operation has ended");
+    if(!same(current.root,cwd))throw new Error("Authority operation cannot change workspace");
+    if(current.lease.access==="readOnly"&&access!=="readOnly")throw new Error("Authority operation cannot escalate read-only access");
+    return current;
+  }
+  function narrow(current,access){
+    const lease=current.lease;
+    return Object.freeze({...lease,access,permissionProfile:access==="readOnly"?":read-only":lease.permissionProfile,
+      exec(input={}){
+        if(!current.active)throw new Error("Authority operation has ended");
+        const requested=input.access??access;
+        if(access==="readOnly"&&requested!=="readOnly")throw new Error("Read-only lease cannot escalate");
+        if(input.cwd&&!same(current.root,input.cwd))throw new Error("Authority operation cannot change workspace");
+        return lease.exec({...input,access:requested});
+      }});
+  }
   return {
+    // Internal request-scoped lease. Never shared across MCP calls or exposed
+    // as a model-selected permission. The underlying sandbox still executes.
+    async runWithExactAuthority(input,operation){
+      if(requestLease.getStore())throw new Error("Nested exact authority operation");
+      const cwd=await resolveScopedCwd({cwd:input.cwd,store,projectAccessProvider});
+      const root=await realpath(cwd);
+      return base.withAuthority({...input,cwd:root},async lease=>{
+        if(!lease.trustedAncestor||!same(root,await realpath(lease.trustedAncestor)))throw new Error("Workspace requires exact-root trust");
+        const context={root,lease,active:true};
+        try{return await requestLease.run(context,operation);}
+        finally{context.active=false;}
+      });
+    },
     get codexVersion() { return base.codexVersion; },
     get defaultCwd() {
       const projects = store.listProjects();
@@ -17,11 +53,13 @@ export function createConnectionScopedAuthorityExecutor({ base, store, projectAc
     },
     async exec(input = {}) {
       const cwd = await resolveScopedCwd({ cwd: input.cwd ?? null, store, projectAccessProvider });
-      return base.exec({ ...input, cwd });
+      const current=leaseFor(cwd,input.access??"inherit");
+      return current?narrow(current,input.access??"inherit").exec(input):base.exec({ ...input, cwd });
     },
     async withAuthority(input = {}, operation) {
       const cwd = await resolveScopedCwd({ cwd: input.cwd ?? null, store, projectAccessProvider });
-      return base.withAuthority({ ...input, cwd }, operation);
+      const access=input.access??"inherit",current=leaseFor(cwd,access);
+      return current?operation(narrow(current,access)):base.withAuthority({ ...input, cwd }, operation);
     },
   };
 }

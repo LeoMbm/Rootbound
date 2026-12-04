@@ -25,6 +25,7 @@ const readonlyTools=new Set(["codex.repo_search","codex.read_many","codex.git_st
 const commandControls=new Set(["codex.command_poll","codex.command_write","codex.command_terminate"]);
 const writeTools=new Set(["codex.apply_patch","codex.precise_edit","codex.command_start","codex.command_exec"]);
 const activeStatuses=new Set(["starting","running","stopping"]);
+const leaseTools=new Set(["codex.repo_search","codex.read_many","codex.git_status","codex.git_diff","codex.apply_patch","codex.precise_edit","codex.command_exec"]);
 // Deliberately omit raw argv, shell strings, stdout and file contents from telemetry.
 function operationLabel(name,args){
   if(!Array.isArray(args.command))return null;
@@ -185,10 +186,11 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
       if(busy.has(task.id)||hasCommands(task.id)) throw new Error("Another operation is active for this task");
       if((task.mode==="readonly"||task.state==="submitted")&&writeTools.has(name)&&!(name==="codex.command_exec"&&args.access==="readOnly")) throw new Error("Task is read-only");
       busy.add(task.id); acquired=true;
+      const reuseLease=leaseTools.has(name)&&typeof authorityExecutor.runWithExactAuthority==="function";
       const workspace=await measured("guard",async()=>{
         const current=await access();
         const main=await registeredTeam(who,task.team,current);
-        const workspace=await project(task.workspace,current);
+        const workspace=await (reuseLease?registeredProject(task.workspace,current):project(task.workspace,current));
         if(task.workspace_kind==="files"){
           if(!managedWorkspaces)throw new Error("Managed workspace service unavailable");
           await managedWorkspaces.check(main,task);
@@ -208,7 +210,9 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
       const label=operationLabel(name,args);
       operations.set(task.id,{tool:name,startedAt,label});
       observed=true;
-      const result=await measured("execution",()=>scopedCall.run(true,()=>handler({...args,cwd:workspace.root},ctx)));
+      const execute=()=>scopedCall.run(true,()=>handler({...args,cwd:workspace.root},ctx));
+      const accessMode=readonlyTools.has(name)?"readOnly":name==="codex.command_exec"?(args.access??"readOnly"):"inherit";
+      const result=await measured("execution",()=>reuseLease?authorityExecutor.runWithExactAuthority({cwd:workspace.root,access:accessMode},execute):execute());
       if(name==="codex.command_start" && !result?.isError && result?.structuredContent?.commandId) {
         teams.recordCommand(who,task.id,result.structuredContent.commandId);
       }
