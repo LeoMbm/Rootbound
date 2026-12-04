@@ -24,13 +24,27 @@ Native strict APFS Copy-on-Write is preferred on macOS, with no silent physical-
 rootbound teams enable /path/to/project --allow-copy
 ```
 
-Default admission limits: 4 GiB logical bytes per snapshot, 16 GiB across retained managed workspaces per project/connection, 8 workspaces, 30,000 directory entries and 256 MiB per file. These are not filesystem quotas. The actual unique physical allocation of shared APFS blocks is unknown. Adjust local limits or exclude additional directories if needed:
+Default admission limits: 4 GiB logical bytes per snapshot, 16 GiB across retained managed workspaces per project/connection, 8 workspaces, 30,000 directory entries and 256 MiB per file. These are not filesystem quotas. The total budget admits initial logical snapshot sizes (interrupted allocations reserve their limit), not growth in active workspaces or unique APFS physical allocation. Active workspaces are not rehashed during another worker's claim. Adjust local limits or exclude additional directories if needed:
 
 ```sh
 rootbound teams enable /path/to/project --max-gb=8 --max-total-gb=32 --max-workspaces=4 --exclude=assets/generated --keep-workspaces
 ```
 
-The snapshot engine includes ordinary project files, including uncommitted changes. It excludes Git metadata, common dependency/build/cache folders, common credential file names and symlinks. It does **not** implement arbitrary Git-ignore patterns or guarantee secret discovery; use explicit local exclusions for sensitive files and large project-specific outputs. Excluded paths are reported (bounded preview). Empty directories and symlink contents are not replicated. Symlinks created by workers in the managed file set are refused during submission rather than interpreted as deletions. The file-snapshot workflow does not automatically install dependencies.
+The snapshot engine includes ordinary project files, including uncommitted changes. It excludes Git metadata, common dependency/build/cache folders, common credential file names and symlinks. It applies root and nested `.gitignore` rules, preserving tracked files in Git projects unless a native or explicit Rootbound exclusion applies. `.rootboundignore` in the root supports Git-style patterns even in a plain folder. The matcher uses a pinned `ignore` dependency. Global Git excludes and `.git/info/exclude` are not currently imported. Secret discovery is not guaranteed; explicitly exclude sensitive files and large project-specific outputs. Excluded paths are reported (bounded preview). The rule contents, tracked-file inventory and local snapshot limits are captured and retained with each workspace. Modifying `.gitignore`, `.rootboundignore` or project settings later cannot hide existing submitted changes. Existing legacy workspaces keep their prior recorded local limits when settings are next updated; exclusions changed before this upgrade cannot be reconstructed. Empty directories and symlink contents are not replicated. Symlinks created by workers in the managed file set are refused during submission rather than interpreted as deletions. The file-snapshot workflow does not automatically install dependencies.
+
+## Live projects and provisioning diagnostics
+
+A verified per-file snapshot is allowed to outlive its source version. Rootbound hashes the initial inventory and verifies cloned content against that manifest; it no longer rehashes the entire original after successful cloning. Newly created source files after the capture do not invalidate a workspace. Any relevant source path changed before integration still triggers the existing conflict guard. This is not a filesystem-wide atomic snapshot.
+
+A real capture divergence is retried up to three times. No unstable business file is silently dropped. The dashboard shows queued, preparing, retrying and failed states independently of task ownership, with observed relative paths when available. It retains failed diagnostics even if the partial workspace was removed. The same worker can retry its exact task; the leader cannot impersonate or wake it. Provisioning is still serialized under the runtime mutation lock.
+
+For volatile project artifacts, explicitly configure the exclusion for future snapshots:
+
+```sh
+rootbound teams enable /path/to/project --exclude=.caseclosed-qa
+```
+
+Repeated enable calls preserve prior preferences and append exclusions. To authorize leader UI changes to future exclusions, opt in locally with `--allow-ui-exclusions`; revoke this option with `--deny-ui-exclusions`. In the updated runtime, those changes are live and do not alter existing workspaces. The UI never automatically approves an exclusion or grants new project access. Replacing the installed runtime itself requires a restart, so allow active tasks to reach a safe stopping point first.
 
 ## Review and integration
 

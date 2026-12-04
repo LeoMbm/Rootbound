@@ -288,6 +288,10 @@
   function resources(){
     const n=panel("Workspace & execution",muted("Configured capacity: "+(data.capacity?.configured??"—")+" · tracked active long commands: "+(data.capacity?.activeTeamCommands??"—")));
     if(data.setup?.exclude?.length)n.append(item(el("h3","Future snapshot exclusions"),...data.setup.exclude.map(p=>el("p",p,"mono")),muted("Existing workspaces retain their original rules.")));
+    if(data.team.role==="leader"&&data.tasks.length&&data.setup?.allowUiExclusions){
+      n.append(btn("Add future exclusion",()=>openForm({kind:"exclude_future",taskId:data.tasks[0].id,summary:"This only changes future snapshots. Confirm the relative artifact path."})));
+      if(form?.kind==="exclude_future")n.append(formView());
+    }
     if(data.capacity?.buffered){const b=data.capacity.buffered;n.append(muted("Runtime buffered commands: "+b.active+"/"+b.concurrency+" active · "+b.queued+"/"+b.queueLimit+" queued"));}
     for(const t of data.tasks.filter(t=>t.workspace)){
       const line=item(row(group(el("h3",t.title),muted(t.mode==="readonly"?"Original checkout · read-only":t.managed?"Managed "+(t.managed.mode||"snapshot")+" · "+t.managed.status:t.branch||t.workspace)),status(t)));

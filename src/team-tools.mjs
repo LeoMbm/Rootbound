@@ -83,6 +83,7 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
       task.operation=operations.get(task.id)??null;
       const managed=teams.managedWorkspace(task.id);
       task.provisioning=teams.provisioning(task.id);
+      if(task.state==="pending"&&["queued","provisioning","retrying"].includes(task.provisioning?.state)&&!busy.has(task.id))task.provisioning={...task.provisioning,state:"failed",code:"PROVISIONING_INTERRUPTED",message:"Previous provisioning is no longer active. Ask the same worker to retry; interrupted files are retained for local recovery."};
       task.managed=managed?{mode:managed.mode,status:managed.status,integrated:managed.integration?.status==="applied",skipped:managed.baseline?.skipped?.length??0}:null;
       task.workspaceAuthorized=!task.workspace||current.projectRefs.includes(task.workspace)||managed?.status==="cleaned";
       task.commands=task.workspaceAuthorized?teams.commands(task.id).slice(-12).map(id=>store.getCommand(id)).filter(Boolean)

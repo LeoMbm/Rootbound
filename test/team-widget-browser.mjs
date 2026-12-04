@@ -18,7 +18,7 @@ store.claim(worker,teamId,task.id,"main");
 const criterion=store.detail(worker,teamId,task.id).criteria[0];
 store.criterion(worker,teamId,task.id,criterion.id,"report","Source A");
 store.submit(worker,teamId,task.id,"Research submitted");
-const snapshot=(args={})=>({...store.dashboard(leader,teamId,args),capacity:{configured:4,activeTeamCommands:0}});
+const snapshot=(args={})=>{const state=store.dashboard(leader,teamId,args);return {...state,tasks:state.tasks.map(t=>({...t,provisioning:store.provisioning(t.id)})),capacity:{configured:4,activeTeamCommands:0}};};
 let rejectRefresh=false;
 let browser,page;const diagnostics=[];
 try{
@@ -84,6 +84,14 @@ try{
   await ui.getByRole("button",{name:"Overview",exact:true}).click();
   await ui.getByRole("button",{name:"Refresh",exact:true}).click();
   await ui.getByRole("heading",{name:"Worker 15",exact:true}).waitFor();
+  const blocked=store.addTask(leader,teamId,{title:"Live QA research",brief:"Research",mode:"write"});
+  store.provisioningStatus(worker,teamId,blocked.id,"failed",{code:"SNAPSHOT_SOURCE_CHANGED",message:"Source changed",paths:[".caseclosed-qa/browser/run.json"]});
+  await ui.getByRole("button",{name:"Refresh",exact:true}).click();
+  await ui.getByText("Provisioning failed",{exact:true}).first().waitFor();
+  await ui.getByRole("button",{name:"Live QA research",exact:true}).first().click();
+  await ui.getByRole("button",{name:"Copy retry prompt",exact:true}).waitFor();
+  assert.ok((await ui.getByLabel("Retry invitation").inputValue()).includes(blocked.id));
+  await ui.getByRole("button",{name:"Overview",exact:true}).click();
   await ui.getByRole("button",{name:"Expand",exact:true}).click();
   await ui.locator("body[data-mode=fullscreen]").waitFor();
   await ui.getByRole("button",{name:"Inline",exact:true}).click();

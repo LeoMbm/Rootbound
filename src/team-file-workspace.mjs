@@ -72,7 +72,7 @@ export async function scanFiles(root,limits=DEFAULT_LIMITS,{rejectLinks=false,ca
   const entries=Object.create(null),skipped=[],seen=new Set();
   let bytes=0,count=0;
   async function visit(directory,prefix=""){
-    if(capture)await capture.visit(directory,prefix.slice(0,-1));
+    if(capture){try{await capture.visit(directory,prefix.slice(0,-1));}catch(error){if(["ENOENT","ENOTDIR","SNAPSHOT_SOURCE_CHANGED"].includes(error.code))throw changed([prefix+".gitignore"]);throw error;}}
     let children;try{children=await readdir(directory,{withFileTypes:true});}catch(error){if(capture&&["ENOENT","ENOTDIR"].includes(error.code))throw changed([prefix.slice(0,-1)||"."]);throw error;}
     for(const dirent of children){
       const relative=prefix+dirent.name;
@@ -141,7 +141,7 @@ async function provisionOnce({source,destination,limits,allowCopy,clone,onProgre
       if(BigInt(baseline.bytes)>space.bavail*space.bsize)throw new Error("Not enough free space for physical copy");
       // Only remove files made inside the new, private destination.
       for(const pair of pairs){if(await optionalStat(pair.destination))await unlink(pair.destination);}
-      for(const pair of pairs)await copyFile(pair.source,pair.destination,constants.COPYFILE_EXCL);
+      for(const pair of pairs){try{await copyFile(pair.source,pair.destination,constants.COPYFILE_EXCL);}catch(error){if(["ENOENT","ENOTDIR"].includes(error.code))throw changed([path.relative(source,pair.source).split(path.sep).join("/")]);throw error;}}
       mode="copy";
     }
     for(const relative of Object.keys(baseline.entries))await chmod(await targetPath(destination,relative),baseline.entries[relative].mode);

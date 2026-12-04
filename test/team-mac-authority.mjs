@@ -5,6 +5,7 @@ import { execFileSync } from "node:child_process";
 import { createSmartWorkspace,removeSmartWorkspace } from "../src/smart-workspace.mjs";
 import { resolveCompatibleCodexRuntime } from "../src/codex-compatibility.mjs";
 import { withRootboundPermissionOverrides } from "../src/rootbound-permission-profile.mjs";
+import { cloneFilesStrict } from "../src/strict-file-clone.mjs";
 import { provisionFileWorkspace,inspectChangePlan,applyChangePlan } from "../src/team-file-workspace.mjs";
 import { resolveGitExecutable } from "../src/git-executable.mjs";
 
@@ -51,7 +52,15 @@ try {
   await removeSmartWorkspace({source,destination:work});
   const plain=path.join(dir,"plain"),snapshot=path.join(dir,"snapshot");
   await mkdir(plain);await writeFile(path.join(plain,"a.txt"),"plain base");
-  const created=await provisionFileWorkspace({source:plain,destination:snapshot});
+  await mkdir(path.join(plain,".caseclosed-qa"));await writeFile(path.join(plain,".rootboundignore"),".caseclosed-qa/\n");
+  await writeFile(path.join(plain,".caseclosed-qa","run.json"),"initial");
+  const created=await provisionFileWorkspace({source:plain,destination:snapshot,clone:async pairs=>{
+    await cloneFilesStrict(pairs);
+    await writeFile(path.join(plain,".caseclosed-qa","run.json"),"changed during native capture");
+    await writeFile(path.join(plain,"new-after-clone.txt"),"new");
+  }});
+  assert.ok(!Object.hasOwn(created.baseline.entries,".caseclosed-qa/run.json"));
+  assert.ok(!Object.hasOwn(created.baseline.entries,"new-after-clone.txt"));
   assert.equal(created.mode,"cow");
   await writeFile(path.join(home,"config.toml"),[plain,snapshot].map(root=>"[projects."+JSON.stringify(root)+"]\ntrust_level = \"trusted\"\n").join("\n"));
   const fileRuntime=await resolveCompatibleCodexRuntime({cwd:snapshot,profileOverride:"rootbound",

@@ -12,12 +12,12 @@ Use the dashboard Refresh button or ask ChatGPT for `team.status` if direct widg
 
 | View | What it shows |
 |---|---|
-| Overview | Members, last observed activity, active assignments, blockers, submitted work and revoked workspace access. A small activity count highlights new coordination events after the initial snapshot. |
+| Overview | Members, last observed activity, active assignments, blockers, provisioning stages/failures before claim, submitted work and revoked workspace access. A small activity count highlights new coordination events after the initial snapshot. |
 | Tasks | Task board, explicit dependency waiting states, brief, acceptance criteria, evidence, submission and review notes. Leader can assign, release, transfer and review. Workers can report evidence and blockers for their own active task. |
 | Activity | Recent durable join/leave, assignment, progress, review and observed tool/command events, with work and communication filters. Addressed messages are visible to the entire team; not private messages or push notifications. |
 | Review | Submitted work with evidence and explicit acceptance or correction request. Git inspection is an explicit action, with actual HEAD, changed path count, stat and bounded committed diff preview. No automatic merge. |
 | Dependencies | Tasks grouped into prerequisite-depth lanes with links to their actual prerequisite tasks. |
-| Resources | Actual buffered command queue and tracked long-command state. Leader may explicitly scan eligible workspaces for overlap or storage. |
+| Resources | Actual buffered command queue and tracked long-command state. Leader may explicitly scan eligible workspaces for overlap or storage. Future snapshot exclusions can be appended only with local UI-exclusion consent; existing workspace rules are immutable. |
 
 Inline is the default. The widget requests fullscreen or picture-in-picture only when the host advertises them; the host decides the actual display mode. Mini view shows a bounded set of attention items and active workers. Light/dark theme and narrow layouts are supported.
 

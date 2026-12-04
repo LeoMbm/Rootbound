@@ -143,12 +143,14 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
       return row?{...JSON.parse(row.detail),state:row.state,updated:row.updated}:null;
     },
     provisioningStatus(identity,ref,taskId,state,detail={}) {
+      return tx(()=>{
       member(identity,ref,false,false);task(ref,taskId);
       if(!["queued","provisioning","retrying","failed","ready"].includes(state))fail("Invalid provisioning state");
       const actor=query("SELECT name FROM members WHERE team=? AND session=?",ref,identity.session)?.name;
       const data={...detail,worker:actor};
       run("INSERT INTO team_provisioning VALUES(?,?,?,?) ON CONFLICT(task) DO UPDATE SET state=excluded.state,detail=excluded.detail,updated=excluded.updated",taskId,state,JSON.stringify(data),now());
       if(["queued","retrying","failed","ready"].includes(state))event(identity,ref,"provisioning_"+state,{taskId,...data});
+      });
     },
     workspacePolicy(connection,projectRef) {
       const row=query("SELECT policy FROM team_workspace_policies WHERE connection=? AND project_ref=?",connection,projectRef);
