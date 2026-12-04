@@ -75,6 +75,18 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
   tx(() => {
     if (!all("PRAGMA table_info(tasks)").some(column => column.name === "assignee")) db.exec("ALTER TABLE tasks ADD COLUMN assignee TEXT");
     if (!all("PRAGMA table_info(team_commands)").some(column => column.name === "last_status")) db.exec("ALTER TABLE team_commands ADD COLUMN last_status TEXT");
+    // Materialize a small summary once; hot paths never parse file manifests.
+    if(!all("PRAGMA table_info(team_managed_workspaces)").some(c=>c.name==="meta")){
+      db.exec("ALTER TABLE team_managed_workspaces ADD COLUMN meta TEXT");
+      db.exec(`UPDATE team_managed_workspaces SET meta=json_object(
+        'source',json_extract(record,'$.source'),'root',json_extract(record,'$.root'),
+        'rootIdentity',json_extract(record,'$.rootIdentity'),'status',json_extract(record,'$.status'),
+        'mode',json_extract(record,'$.mode'),'baselineBytes',json_extract(record,'$.baseline.bytes'),
+        'skipped',coalesce(json_array_length(record,'$.baseline.skipped'),0),
+        'reservationBytes',json_extract(record,'$.snapshotLimits.maxBytes'),
+        'integrationStatus',json_extract(record,'$.integration.status'))`);
+    }
+    db.exec("CREATE INDEX IF NOT EXISTS team_commands_task ON team_commands(task)");
     const columns=all("PRAGMA table_info(tasks)");
     if(!columns.some(c=>c.name==="workspace_kind"))db.exec("ALTER TABLE tasks ADD COLUMN workspace_kind TEXT");
     if(!columns.some(c=>c.name==="submission_digest"))db.exec("ALTER TABLE tasks ADD COLUMN submission_digest TEXT");
@@ -164,6 +176,14 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
       const row=query("SELECT * FROM team_managed_workspaces WHERE task=?",taskId);
       return row?{...JSON.parse(row.record),taskId:row.task,connection:row.connection,projectRef:row.project_ref,workspaceRef:row.workspace_ref}:null;
     },
+    managedWorkspaceMeta(taskId) {
+      const row=query("SELECT task,connection,project_ref,workspace_ref,meta FROM team_managed_workspaces WHERE task=?",taskId);
+      return row?{...JSON.parse(row.meta),taskId:row.task,connection:row.connection,projectRef:row.project_ref,workspaceRef:row.workspace_ref}:null;
+    },
+    managedWorkspaceMetas(connection,projectRef) {
+      return all("SELECT task,connection,project_ref,workspace_ref,meta FROM team_managed_workspaces WHERE connection=? AND project_ref=?",connection,projectRef)
+        .map(row=>({...JSON.parse(row.meta),taskId:row.task,connection:row.connection,projectRef:row.project_ref,workspaceRef:row.workspace_ref}));
+    },
     managedWorkspaces(connection,projectRef) {
       return all("SELECT task FROM team_managed_workspaces WHERE connection=? AND project_ref=?",connection,projectRef).map(r=>this.managedWorkspace(r.task));
     },
@@ -172,12 +192,15 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
       return row?this.managedWorkspace(row.task):null;
     },
     saveManagedWorkspace({taskId,connection,projectRef,workspaceRef,...record}) {
-      const old=this.managedWorkspace(taskId);
+      const old=this.managedWorkspaceMeta(taskId);
       if(old&&(old.connection!==connection||old.projectRef!==projectRef||old.workspaceRef!==workspaceRef))fail("Managed workspace identity cannot change");
-      run("INSERT INTO team_managed_workspaces VALUES(?,?,?,?,?) ON CONFLICT(task) DO UPDATE SET record=excluded.record",taskId,connection,projectRef,workspaceRef,JSON.stringify(record));
+      const meta={source:record.source,root:record.root,rootIdentity:record.rootIdentity,status:record.status,mode:record.mode,
+        baselineBytes:record.baseline?.bytes??null,skipped:record.baseline?.skipped?.length??0,
+        reservationBytes:record.snapshotLimits?.maxBytes??null,integrationStatus:record.integration?.status??null};
+      run("INSERT INTO team_managed_workspaces(task,connection,project_ref,workspace_ref,record,meta) VALUES(?,?,?,?,?,?) ON CONFLICT(task) DO UPDATE SET record=excluded.record,meta=excluded.meta",taskId,connection,projectRef,workspaceRef,JSON.stringify(record),JSON.stringify(meta));
     },
     forgetManagedReservation(taskId,workspaceRef) {
-      const record=this.managedWorkspace(taskId);
+      const record=this.managedWorkspaceMeta(taskId);
       if(record?.workspaceRef===workspaceRef&&record.status==="provisioning")run("DELETE FROM team_managed_workspaces WHERE task=?",taskId);
     },
     localTask(taskId) {const row=query("SELECT * FROM tasks WHERE id=?",taskId);return row?publicTask(row):null;},
@@ -416,7 +439,9 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
     },
     commandOwner(commandId) { return query("SELECT * FROM team_commands WHERE command_id=?", commandId) ?? null; },
     commandIds() { return all("SELECT command_id FROM team_commands").map(row=>row.command_id); },
-    commands(taskId) { return all("SELECT command_id FROM team_commands WHERE task=?",taskId).map(row=>row.command_id); },
+    commands(taskId) { return all("SELECT command_id FROM team_commands WHERE task=? ORDER BY rowid",taskId).map(row=>row.command_id); },
+    recentCommands(taskId,limit=12) {return all("SELECT command_id FROM team_commands WHERE task=? ORDER BY rowid DESC LIMIT ?",taskId,limit).reverse().map(row=>row.command_id);},
+    unsettledCommandIds(){return all("SELECT command_id FROM team_commands WHERE last_status IS NULL OR last_status IN ('starting','running','stopping')").map(r=>r.command_id);},
     release(identity,ref,taskId,note) {
       return tx(() => {
         const t = member(identity,ref);

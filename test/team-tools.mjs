@@ -108,6 +108,9 @@ try{
   await ok("worker8","team.control",{teamId,taskId:readonlyId,action:"report",criterionId,note:"A finding"});
   await ok("leader","team.control",{teamId,taskId:readonlyId,action:"verify",criterionId,note:"Checked"});
   await ok("worker8","team.control",{teamId,taskId:readonlyId,action:"blocker",reason:"Need more input"});
+  await ok("worker8","team.memory",{teamId,text:"Control plane only"});
+  await ok("leader","team.inspect",{teamId,taskId:readonlyId});
+  assert.equal(authorityCalls,before,"coordination does not invoke Codex");
   await ok("leader","team.control",{teamId,taskId:readonlyId,action:"transfer",memberName:"Worker 7",note:"Continue"});
   await bad("worker8","team.control",{teamId,taskId:readonlyId,action:"blocker",reason:null});
   await ok("worker7","team.control",{teamId,taskId:readonlyId,action:"blocker",reason:null});

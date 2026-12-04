@@ -55,15 +55,21 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
     return current;
   }
   async function identity(ctx) { return teamIdentity(ctx,(await access()).connectionId); }
-  async function project(ref) {
-    const current=await access();
+  async function registeredProject(ref,current=null) {
+    current=current??await access();
     const scope=resolveProjectScope({projects:store.listProjects(),allowedProjectRefs:current.projectRefs,projectRef:ref});
     if (!scope.project.trusted) throw new Error("Workspace is not locally trusted");
     const root=await realpath(scope.projectRoot);
-    const auth=await authorityExecutor.resolveAuthority({cwd:root,access:"readOnly",timeoutMs:10000});
-    if (!auth.trustedAncestor || !samePath(await realpath(auth.trustedAncestor),root)) throw new Error("Workspace requires exact-root trust");
     return {...scope.project,root};
   }
+  async function project(ref,current=null) {
+    const candidate=await registeredProject(ref,current),root=candidate.root;
+    const auth=await measured("authority",()=>authorityExecutor.resolveAuthority({cwd:root,access:"readOnly",timeoutMs:10000}));
+    if (!auth.trustedAncestor || !samePath(await realpath(auth.trustedAncestor),root)) throw new Error("Workspace requires exact-root trust");
+    return candidate;
+  }
+  const measured=(stage,fn)=>teamPerformance?teamPerformance.measure(stage,fn):fn();
+  async function registeredTeam(who,teamId,current=null){return registeredProject(teams.lookup(who,teamId).projectRef,current);}
   async function authorizedTeam(who,teamId) {
     return project(teams.lookup(who,teamId).projectRef);
   }
@@ -81,17 +87,17 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
     const data=teams.dashboard(who,teamId,args);
     for(const task of data.tasks){
       task.operation=operations.get(task.id)??null;
-      const managed=teams.managedWorkspace(task.id);
+      const managed=teams.managedWorkspaceMeta(task.id);
       task.provisioning=teams.provisioning(task.id);
       if(task.state==="pending"&&["queued","provisioning","retrying"].includes(task.provisioning?.state)&&!busy.has(task.id))task.provisioning={...task.provisioning,state:"failed",code:"PROVISIONING_INTERRUPTED",message:"Previous provisioning is no longer active. Ask the same worker to retry; interrupted files are retained for local recovery."};
-      task.managed=managed?{mode:managed.mode,status:managed.status,integrated:managed.integration?.status==="applied",skipped:managed.baseline?.skipped?.length??0}:null;
+      task.managed=managed?{mode:managed.mode,status:managed.status,integrated:managed.integrationStatus==="applied",skipped:managed.skipped}:null;
       task.workspaceAuthorized=!task.workspace||current.projectRefs.includes(task.workspace)||managed?.status==="cleaned";
-      task.commands=task.workspaceAuthorized?teams.commands(task.id).slice(-12).map(id=>store.getCommand(id)).filter(Boolean)
+      task.commands=task.workspaceAuthorized?teams.recentCommands(task.id).map(id=>store.getCommand(id)).filter(Boolean)
         .map(c=>({id:c.commandId,status:c.status,exitCode:c.exitCode??null,startedAt:c.startedAt,finishedAt:c.finishedAt??null})):[];
     }
-    if(data.detail?.workspace&&!current.projectRefs.includes(data.detail.workspace)&&teams.managedWorkspace(data.detail.id)?.status!=="cleaned")data.detail=null;
+    if(data.detail?.workspace&&!current.projectRefs.includes(data.detail.workspace)&&teams.managedWorkspaceMeta(data.detail.id)?.status!=="cleaned")data.detail=null;
     const policy=teams.workspacePolicy(current.connectionId,data.team.projectRef);
-    return {...data,setup:{automatic:policy?.enabled===true,allowCopy:policy?.allowCopy===true,autoClean:policy?.autoClean===true,exclude:policy?.limits?.exclude??[],allowUiExclusions:policy?.allowUiExclusions===true},capacity:{configured:maxConcurrent,buffered:commandCapacity(),activeTeamCommands:teams.commandIds().filter(id=>activeStatuses.has(store.getCommand(id)?.status)).length}};
+    return {...data,setup:{automatic:policy?.enabled===true,allowCopy:policy?.allowCopy===true,autoClean:policy?.autoClean===true,exclude:policy?.limits?.exclude??[],allowUiExclusions:policy?.allowUiExclusions===true},capacity:{configured:maxConcurrent,buffered:commandCapacity(),activeTeamCommands:teams.unsettledCommandIds().filter(id=>activeStatuses.has(store.getCommand(id)?.status)).length}};
   }
   async function gitRaw(workspace,...args) {
     const result=await authorityExecutor.exec({command:[await resolveGitExecutable(),"--no-optional-locks",...args],cwd:workspace.root,access:"readOnly",timeoutMs:15000});
@@ -154,12 +160,13 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
       if(owner) {
         try {
           if(!task || task.id!==owner.task) throw new Error("Command is no longer associated with an active task");
-          const main=await authorizedTeam(who,task.team); await project(task.workspace);
+          const current=await access();
+          const main=await registeredTeam(who,task.team,current); await registeredProject(task.workspace,current);
           if(task.workspace_kind==="files"){if(!managedWorkspaces)throw new Error("Managed workspace service unavailable");await managedWorkspaces.check(main,task);}
           teams.touch(who,task.team);
         } catch(error) { return typedToolResponse(()=>{throw error;},{operation:name}); }
       }
-      const response=await handler(args,ctx);
+      const response=await measured("poll",()=>handler(args,ctx));
       if(owner){
         const observed=store.getCommand(args.commandId);
         if(observed)try{teams.observeCommand(who,args.commandId,observed.status,observed.exitCode??null);}catch{}
@@ -178,26 +185,30 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
       if(busy.has(task.id)||hasCommands(task.id)) throw new Error("Another operation is active for this task");
       if((task.mode==="readonly"||task.state==="submitted")&&writeTools.has(name)&&!(name==="codex.command_exec"&&args.access==="readOnly")) throw new Error("Task is read-only");
       busy.add(task.id); acquired=true;
-      await authorizedTeam(who,task.team);
-      const workspace=await project(task.workspace);
-      if(task.workspace_kind==="files"){
-        if(!managedWorkspaces)throw new Error("Managed workspace service unavailable");
-        await managedWorkspaces.check(await authorizedTeam(who,task.team),task);
-      }
+      const workspace=await measured("guard",async()=>{
+        const current=await access();
+        const main=await registeredTeam(who,task.team,current);
+        const workspace=await project(task.workspace,current);
+        if(task.workspace_kind==="files"){
+          if(!managedWorkspaces)throw new Error("Managed workspace service unavailable");
+          await managedWorkspaces.check(main,task);
+        }else if(main.projectRef!==workspace.projectRef)await project(main.projectRef,current);
+        return workspace;
+      });
       teams.touch(who,task.team);
       if(args.cwd) {
         const requested=await realpath(path.resolve(workspace.root,args.cwd));
         if(!samePath(requested,workspace.root)) throw new Error("Use the assigned workspace root as cwd");
       }
       if(name==="codex.command_start") {
-        const active=teams.commandIds().filter(id=>activeStatuses.has(store.getCommand(id)?.status)).length;
+        const active=teams.unsettledCommandIds().filter(id=>activeStatuses.has(store.getCommand(id)?.status)).length;
         if(active+starting.size>=maxConcurrent) throw new Error("Teams long-command capacity reached");
         starting.add(task.id);
       }
       const label=operationLabel(name,args);
       operations.set(task.id,{tool:name,startedAt,label});
       observed=true;
-      const result=await scopedCall.run(true,()=>handler({...args,cwd:workspace.root},ctx));
+      const result=await measured("execution",()=>scopedCall.run(true,()=>handler({...args,cwd:workspace.root},ctx)));
       if(name==="codex.command_start" && !result?.isError && result?.structuredContent?.commandId) {
         teams.recordCommand(who,task.id,result.structuredContent.commandId);
       }
@@ -218,14 +229,14 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
   function register(server) {
     function tool(name,description,schema,fn,readOnly=false,meta=null) {
       server.registerTool(name,{description,inputSchema:schema,annotations:{readOnlyHint:readOnly,destructiveHint:!readOnly,idempotentHint:false,openWorldHint:false},...(meta?{_meta:meta}:{})},
-        (args,ctx)=>typedToolResponse(async()=>fn(await identity(ctx),args),{operation:name}));
+        (args,ctx)=>typedToolResponse(()=>measured(name==="team.dashboard"?"dashboard":name==="team.claim"?"provision":"control",async()=>fn(await identity(ctx),args)),{operation:name}));
     }
     const obj=fields=>z.object(fields).strict();
     tool("team.create","Create a persistent model-free team for an already authorized project, optionally with up to 16 independent tasks in one transaction. The widget generates invitations; agents claim their exact task and automatic workspaces are created on demand.",obj({name:label,projectRef,memberName:label,tasks:z.array(taskSpec).max(16).default([])}),async(who,args)=>{
       await project(args.projectRef);const created=teams.create(who,args);return dashboard(who,created.team.id);
     },false,widgetMeta);
     tool("team.join","Join an existing team from a separate ChatGPT conversation.",obj({...teamField,name:label.optional(),leave:z.boolean().default(false)}),async(who,{teamId,name,leave})=>{
-      await authorizedTeam(who,teamId);if(leave)return teams.leave(who,teamId);if(!name)throw new Error("Joining requires a member name");return teams.join(who,teamId,name);
+      await dashboardAccess(who,teamId);if(leave)return teams.leave(who,teamId);if(!name)throw new Error("Joining requires a member name");return teams.join(who,teamId,name);
     });
     server.registerResource("Rootbound Teams",uri,{title:"Rootbound Teams",mimeType:"text/html;profile=mcp-app"},async()=>({contents:[{uri,mimeType:"text/html;profile=mcp-app",text:readFileSync(new URL("./teams-widget.html",import.meta.url),"utf8").replace("/* ROOTBOUND_TEAMS_SCRIPT */",()=>readFileSync(new URL("./teams-widget.js",import.meta.url),"utf8")),_meta:{"openai/ui":{availableDisplayModes:["inline","fullscreen","pip"]}}}]}));
     tool("team.status","Discover teams or inspect a joined team's task board and members. Last seen is not model activity.",obj({teamId:ref.optional()}),async(who,{teamId})=>{
@@ -242,7 +253,7 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
       obj({...teamField,action:z.literal("template"),template:z.enum(TEAM_TEMPLATE_NAMES),brief:z.string().min(1).max(6000)}),
       obj({...teamField,action:z.literal("batch"),tasks:z.array(taskSpec).min(1).max(16)}),
     ]),async(who,args)=>{
-      await authorizedTeam(who,args.teamId);
+      await dashboardAccess(who,args.teamId);
       if(args.action==="add") return teams.addTask(who,args.teamId,args);
       if(args.action==="template") return teams.addTemplate(who,args.teamId,args.template,args.brief);
       if(args.action==="batch") return teams.addTasks(who,args.teamId,args.tasks);
@@ -338,14 +349,16 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
       });
     },false,interactiveMeta);
     tool("team.performance","Read bounded local runtime timing percentiles and process resource metrics. Does not measure ChatGPT or browser latency.",obj(teamField),async(who,{teamId})=>{
-      await dashboardAccess(who,teamId);teams.detailAccess(who,teamId);
+      await dashboardAccess(who,teamId);teams.assertLeader(who,teamId);
       return {performance:teamPerformance?.snapshot()??null,pool:poolSnapshot(),scheduler:commandCapacity()};
     },true,interactiveMeta);
     tool("team.dashboard","Refresh the Teams widget from coordination state only. Does not launch model or authority processes.",obj({...teamField,after:z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),taskId:ref.optional()}),async(who,{teamId,after,taskId})=>dashboard(who,teamId,{after:after??null,taskId:taskId??null}),true,appMeta);
     tool("team.inspect","Read task brief, criteria, evidence, blockers and submission. Optionally inspect actual Git changes in the authorized worker workspace. No merge or write.",obj({...teamField,taskId:ref,gitEvidence:z.boolean().default(false),file:z.string().min(1).max(4096).optional()}),async(who,{teamId,taskId,gitEvidence,file})=>{
-      const main=await authorizedTeam(who,teamId);
+      await dashboardAccess(who,teamId);
       const item=teams.detail(who,teamId,taskId);
       if(item.workspace&&!(await access()).projectRefs.includes(item.workspace))throw new Error("Task workspace is no longer authorized");
+      if(!file&&!gitEvidence)return item;
+      const main=await authorizedTeam(who,teamId);
       if(file&&item.workspace_kind!=="files")throw new Error("File preview requires a managed snapshot");
       if(item.workspace_kind==="files"&&file){
         if(!managedWorkspaces)throw new Error("Managed workspace service unavailable");
@@ -425,17 +438,18 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
       obj({...teamField,taskId:ref,action:z.literal("transfer"),memberName:label,note:body}),
       obj({...teamField,taskId:ref,action:z.literal("exclude_future"),relative:z.string().min(1).max(4096),confirmed:z.literal(true)}),
     ]),async(who,args)=>{
-      const main=await authorizedTeam(who,args.teamId);
+      await dashboardAccess(who,args.teamId);
       if(args.action==="exclude_future"){
         teams.assertLeader(who,args.teamId);
         teams.inspectTask(who,args.teamId,args.taskId);
         if(!managedWorkspaces)throw new Error("Managed workspace service unavailable");
-        const result=await managedWorkspaces.appendExclusion(main,args.relative);
+        const result=await managedWorkspaces.appendExclusion(await authorizedTeam(who,args.teamId),args.relative);
         teams.coordinationEvent(who,args.teamId,"future_exclusion_added",{taskId:args.taskId,relative:args.relative});
         return result;
       }
       if(args.action==="blocker")return teams.blocker(who,args.teamId,args.taskId,args.reason);
       if(args.action==="transfer")return exclusive(args.taskId,async()=>{
+        const main=await authorizedTeam(who,args.teamId);
         const item=teams.detail(who,args.teamId,args.taskId);
         if(item.workspace_kind==="files"){
           await project(item.workspace);
@@ -466,7 +480,7 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
     },false,interactiveMeta);
     for(const [name,kind] of [["team.memory","memory"],["team.messages","message"]]){
       tool(name,"Publish a concise project note or read the paginated team event log. Does not wake inactive conversations.",obj({...teamField,text:body.optional(),to:label.optional(),after:z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).default(0)}),async(who,{teamId,text,to,after})=>{
-        await authorizedTeam(who,teamId);
+        await dashboardAccess(who,teamId);
         return text===undefined?teams.events(who,teamId,after):teams.publish(who,teamId,kind,text,to??null);
       },false,interactiveMeta);
     }

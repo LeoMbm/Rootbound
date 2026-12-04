@@ -71,10 +71,10 @@ export function createManagedWorkspaceService({teams,store,paths,projectAccessPr
       record.root!==path.join(policy.parent,record.taskId)||record.source!==policy.source||
       record.workspaceRef!==projectRefForRoot(record.root))throw new Error("Managed workspace registration mismatch");
   }
-  async function recordFor(main,task){
+  async function recordFor(main,task,{metadataOnly=false}={}){
     const context=await currentPolicy(main);
     if(!context)throw new Error("Managed workspace permission is disabled");
-    const record=teams.managedWorkspace(task.id);
+    const record=metadataOnly?teams.managedWorkspaceMeta(task.id):teams.managedWorkspace(task.id);
     validateRecord(record,main,context.policy,context.access);
     if(record.status!=="ready"||task.workspace&&task.workspace!==record.workspaceRef)throw new Error("Managed workspace not ready");
     if(!sameDirectory(await exactDirectory(record.root),record.rootIdentity))throw new Error("Managed workspace root was replaced");
@@ -91,7 +91,7 @@ export function createManagedWorkspaceService({teams,store,paths,projectAccessPr
   }
   return {
     async enabled(main){return !!await currentPolicy(main);},
-    async check(main,task){await recordFor(main,task);},
+    async check(main,task){await recordFor(main,task,{metadataOnly:true});},
     async appendExclusion(main,relative){
       return serialized(async()=>{
         const context=await currentPolicy(main);
@@ -116,13 +116,13 @@ export function createManagedWorkspaceService({teams,store,paths,projectAccessPr
           if(!access.projectRefs.includes(record.workspaceRef)||!store.getProject(record.workspaceRef)?.trusted)throw new Error("Managed workspace access revoked");
           return record;
         }
-        const retained=teams.managedWorkspaces(access.connectionId,main.projectRef).filter(r=>r.status!=="cleaned");
+        const retained=teams.managedWorkspaceMetas(access.connectionId,main.projectRef).filter(r=>r.status!=="cleaned");
         if(retained.length>=policy.maxWorkspaces)throw new Error("Managed workspace count limit reached");
         let used=0;
         for(const entry of retained){
           // Never hash a live worker workspace to admit another task. This is
           // a logical initial-snapshot admission budget, not a disk quota.
-          used+=entry.baseline?.bytes??entry.snapshotLimits?.maxBytes??policy.limits.maxBytes;
+          used+=entry.baselineBytes??entry.reservationBytes??policy.limits.maxBytes;
         }
         if(used>=policy.maxTotalBytes)throw new Error("Managed workspace total logical budget reached");
         const root=path.join(policy.parent,task.id),workspaceRef=projectRefForRoot(root);
