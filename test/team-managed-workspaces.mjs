@@ -28,7 +28,8 @@ try{
   const {connection}=await addConnection({paths,name:"test",makeActive:true});
   await grantConnectionProjectAccess({paths:resolveConnectionPaths({paths,connection}),projectRef:main.projectRef});
   const access=createRuntimeProjectAccessProvider({store,env,paths});
-  const manager=createManagedWorkspaceService({teams,store,paths,projectAccessProvider:access,env,clone:async()=>{throw new Error("force explicit copy fallback");}});
+  let unstable=false,attempts=0;
+  const manager=createManagedWorkspaceService({teams,store,paths,projectAccessProvider:access,env,clone:async()=>{if(unstable)await writeFile(path.join(source,"a.md"),"unstable "+ ++attempts);throw new Error("force explicit copy fallback");}});
   const runtime=createTeamsRuntime({teams,store,projectAccessProvider:access,managedWorkspaces:manager,
     authorityExecutor:{async resolveAuthority({cwd}){return {trustedAncestor:cwd};},async exec(){throw new Error("Managed file workflow should not invoke Git or Codex commands");}}});
   server=new McpServer({name:"test",version:"1"});runtime.register(server);
@@ -46,7 +47,21 @@ try{
   await ok("one","team.join",{teamId,name:"One"});await ok("two","team.join",{teamId,name:"Two"});
   await bad("one","team.claim",{teamId,taskId:tasks[0].id});
   await enableManagedPolicy({teams,store,access:await access(),source,allowCopy:true,autoClean:true});
+  unstable=true;
+  await bad("one","team.claim",{teamId,taskId:tasks[0].id});
+  assert.equal(attempts,3);
+  const blocked=(await ok("lead","team.dashboard",{teamId})).tasks.find(t=>t.id===tasks[0].id);
+  assert.equal(blocked.state,"pending");assert.equal(blocked.provisioning.state,"failed");assert.deepEqual(blocked.provisioning.paths,["a.md"]);
+  unstable=false;await writeFile(path.join(source,"a.md"),"old");
   const claims=await Promise.all([ok("one","team.claim",{teamId,taskId:tasks[0].id}),ok("two","team.claim",{teamId,taskId:tasks[1].id})]);
+  const legacy=teams.managedWorkspace(tasks[0].id);delete legacy.snapshotLimits;teams.saveManagedWorkspace(legacy);
+  await bad("lead","team.control",{teamId,taskId:tasks[0].id,action:"exclude_future",relative:"a.md",confirmed:true});
+  await enableManagedPolicy({teams,store,access:await access(),source,allowUiExclusions:true,exclude:["qa-output"]});
+  assert.equal(teams.workspacePolicy(connection.id,main.projectRef).allowCopy,true);
+  await bad("one","team.control",{teamId,taskId:tasks[0].id,action:"exclude_future",relative:"a.md",confirmed:true});
+  await ok("lead","team.control",{teamId,taskId:tasks[0].id,action:"exclude_future",relative:"a.md",confirmed:true});
+  assert.deepEqual(teams.managedWorkspace(tasks[0].id).snapshotLimits.exclude,[]);
+  assert.deepEqual(teams.workspacePolicy(connection.id,main.projectRef).limits.exclude,["qa-output","a.md"]);
   assert.equal(claims[0].workspace_kind,"files");assert.notEqual(claims[0].workspaceRoot,claims[1].workspaceRoot);
   assert.ok(hasExactTrustedProject(await readFile(path.join(env.CODEX_HOME,"config.toml"),"utf8"),claims[0].workspaceRoot));
   assert.ok((await access()).projectRefs.includes(claims[0].workspace));
