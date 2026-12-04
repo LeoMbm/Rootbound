@@ -212,7 +212,7 @@ export function createCommandManager({
     async start(input){
       if(closing)throw new Error("Command manager is closing");
       if(!executionScheduler)return startCommand(input);
-      const release=await executionScheduler.acquire({kind:"long",key:input.cwd??input.bindingRef??null,signal:input.signal});
+      const release=await executionScheduler.acquire({kind:"long",key:input.cwd?projectRefForRoot(path.resolve(input.cwd)):input.bindingRef??null,signal:input.signal});
       try{
         if(closing)throw new Error("Command manager is closing");
         const result=await startCommand(input);

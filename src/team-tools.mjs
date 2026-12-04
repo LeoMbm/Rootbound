@@ -15,6 +15,8 @@ const projectRef=z.string().regex(/^project_[0-9a-f]{20}$/);
 const label=z.string().min(1).max(120);
 const body=z.string().min(1).max(8000);
 const teamField={teamId:ref};
+const evidenceSpec=z.object({criterionId:ref,note:body}).strict();
+const evidenceBatch=z.array(evidenceSpec).min(1).max(24);
 const taskSpec=z.object({title:label,brief:body,mode:z.enum(["readonly","write"]),criteria:z.array(z.string().min(1).max(240)).max(24).default([])}).strict();
 export const TEAM_TOOL_NAMES=Object.freeze(["team.create","team.join","team.status","team.tasks","team.claim","team.submit","team.review","team.memory","team.messages","team.dashboard","team.control","team.inspect","team.scan","team.integrate","team.performance"]);
 const uri="ui://rootbound/teams-v2.html";
@@ -128,7 +130,7 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
     return {candidate,branch};
   }
   function hasCommands(taskId) {
-    return teams.commands(taskId).some(id=>activeStatuses.has(store.getCommand(id)?.status));
+    return teams.unsettledCommandIds(taskId).some(id=>activeStatuses.has(store.getCommand(id)?.status));
   }
   function idle(taskId) {
     if(busy.has(taskId)||hasCommands(taskId)) throw new Error("Finish or reconcile the task's active command before changing its state");
@@ -189,7 +191,7 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
       busy.add(task.id); acquired=true;
       if(executionScheduler&&name!=="codex.command_start"){
         operations.set(task.id,{tool:name,startedAt,phase:"queued"});
-        releaseExecution=await executionScheduler.acquire({signal:ctx?.mcpReq?.signal,key:task.workspace,kind:inspection?"read":"short"});
+        releaseExecution=await executionScheduler.acquire({signal:ctx?.mcpReq?.signal??ctx?.signal,key:task.workspace,kind:inspection?"read":"short"});
       }
       const reuseLease=leaseTools.has(name)&&typeof authorityExecutor.runWithExactAuthority==="function";
       const workspace=await measured("guard",async()=>{
@@ -235,17 +237,65 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
     }
     finally { releaseExecution?.();if(acquired){busy.delete(task.id);starting.delete(task.id);operations.delete(task.id);} }
   }
+  async function claimTask(who,{teamId,taskId,workspaceRef},ctx){
+      const main=await authorizedTeam(who,teamId);
+      const current=teams.active(who);
+      taskId=taskId??(current?.team===teamId?current.id:teams.available(who,teamId)[0]?.id);
+      if(!taskId)throw new Error("No eligible tasks available");
+      const item=teams.inspectTask(who,teamId,taskId);
+      if(current?.id===taskId && current.state==="claimed" && (item.mode==="readonly"||!workspaceRef||workspaceRef===current.workspace)) return teams.detail(who,teamId,taskId);
+      if(claiming.has(who.session))throw new Error("This session already has a claim in progress");
+      claiming.add(who.session);
+      try{
+      if(item.mode==="readonly"){teams.claim(who,teamId,taskId,main.projectRef);return teams.detail(who,teamId,taskId);}
+      return await exclusive(taskId,async()=>{
+        teams.taskForClaim(who,teamId,taskId);
+        if(!workspaceRef&&managedWorkspaces&&await managedWorkspaces.enabled(main)){
+          teams.provisioningStatus(who,teamId,taskId,"queued");
+          try{
+            const record=await managedWorkspaces.provision(main,item,progress=>teams.provisioningStatus(who,teamId,taskId,progress.phase==="retrying"?"retrying":"provisioning",progress),ctx?.mcpReq?.signal??ctx?.signal);
+            await project(record.workspaceRef);
+            const claimed=teams.claim(who,teamId,taskId,record.workspaceRef,{baseSha:record.baseline.digest,workspaceKind:"files"});
+            teams.provisioningStatus(who,teamId,taskId,"ready",{mode:record.mode});
+            return {...claimed,...teams.detail(who,teamId,taskId),workspaceRoot:record.root,isolation:record.mode,skippedPaths:record.baseline.skipped,submissionInstructions:"Edit in the assigned workspace. No Git commit required; report evidence and call team.submit."};
+          }catch(error){
+            teams.provisioningStatus(who,teamId,taskId,"failed",{code:error.code??"PROVISIONING_FAILED",message:String(error.message).slice(0,1000),paths:(error.paths??[]).slice(0,12)});
+            throw error;
+          }
+        }
+        const validate=async(ref)=>{
+          const {candidate,branch}=await worktree(main,ref);
+          if(await git(candidate,"status","--porcelain=v1","--untracked-files=all")) throw new Error("Workspace must be clean at claim");
+          const baseSha=await git(candidate,"rev-parse","HEAD");
+          await git(main,"merge-base","--is-ancestor",baseSha,"HEAD");
+          return {baseSha,branch};
+        };
+        if(workspaceRef){teams.claim(who,teamId,taskId,workspaceRef,await validate(workspaceRef));return teams.detail(who,teamId,taskId);}
+        for(const candidate of (await access()).projectRefs){
+          if(candidate===main.projectRef)continue;
+          let info;
+          try{info=await validate(candidate);}catch{continue;}
+          try{teams.claim(who,teamId,taskId,candidate,info);return teams.detail(who,teamId,taskId);}
+          catch(error){if(!String(error.message).includes("Workspace already reserved"))throw error;}
+        }
+        throw new Error("No eligible workspace. Enable automatic workspaces once with rootbound teams enable PROJECT, or connect a manual Git workspace.");
+      });
+      }finally{claiming.delete(who.session);}
+  }
   function register(server) {
     function tool(name,description,schema,fn,readOnly=false,meta=null) {
       server.registerTool(name,{description,inputSchema:schema,annotations:{readOnlyHint:readOnly,destructiveHint:!readOnly,idempotentHint:false,openWorldHint:false},...(meta?{_meta:meta}:{})},
-        (args,ctx)=>typedToolResponse(()=>measured(name==="team.dashboard"?"dashboard":name==="team.claim"?"provision":"control",async()=>fn(await identity(ctx),args)),{operation:name}));
+        (args,ctx)=>typedToolResponse(()=>measured(name==="team.dashboard"?"dashboard":name==="team.claim"?"provision":"control",async()=>fn(await identity(ctx),args,ctx)),{operation:name}));
     }
     const obj=fields=>z.object(fields).strict();
     tool("team.create","Create a persistent model-free team for an already authorized project, optionally with up to 16 independent tasks in one transaction. The widget generates invitations; agents claim their exact task and automatic workspaces are created on demand.",obj({name:label,projectRef,memberName:label,tasks:z.array(taskSpec).max(16).default([])}),async(who,args)=>{
       await project(args.projectRef);const created=teams.create(who,args);return dashboard(who,created.team.id);
     },false,widgetMeta);
-    tool("team.join","Join an existing team from a separate ChatGPT conversation.",obj({...teamField,name:label.optional(),leave:z.boolean().default(false)}),async(who,{teamId,name,leave})=>{
-      await dashboardAccess(who,teamId);if(leave)return teams.leave(who,teamId);if(!name)throw new Error("Joining requires a member name");return teams.join(who,teamId,name);
+    tool("team.join","Join an existing team. Supply claimTaskId to join and claim the exact task in one call, returning the full brief and criteria. If provisioning fails, membership remains joined.",obj({...teamField,name:label.optional(),leave:z.boolean().default(false),claimTaskId:ref.optional()}),async(who,{teamId,name,leave,claimTaskId},ctx)=>{
+      await dashboardAccess(who,teamId);if(leave){if(claimTaskId)throw new Error("Cannot claim while leaving");return teams.leave(who,teamId);}if(!name)throw new Error("Joining requires a member name");
+      const joined=teams.join(who,teamId,name);
+      if(!claimTaskId)return joined;
+      return {joined:true,task:await claimTask(who,{teamId,taskId:claimTaskId},ctx)};
     });
     server.registerResource("Rootbound Teams",uri,{title:"Rootbound Teams",mimeType:"text/html;profile=mcp-app"},async()=>({contents:[{uri,mimeType:"text/html;profile=mcp-app",text:readFileSync(new URL("./teams-widget.html",import.meta.url),"utf8").replace("/* ROOTBOUND_TEAMS_SCRIPT */",()=>readFileSync(new URL("./teams-widget.js",import.meta.url),"utf8")),_meta:{"openai/ui":{availableDisplayModes:["inline","fullscreen","pip"]}}}]}));
     tool("team.status","Discover teams or inspect a joined team's task board and members. Last seen is not model activity.",obj({teamId:ref.optional()}),async(who,{teamId})=>{
@@ -269,64 +319,24 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
       if(args.action==="assign") return teams.assign(who,args.teamId,args.taskId,args.memberName);
       return exclusive(args.taskId,()=>teams.release(who,args.teamId,args.taskId,args.note));
     },false,interactiveMeta);
-    tool("team.claim","Atomically claim a task; automatically provision a locally authorized isolated workspace for write work if enabled. No Git commit is required for file-snapshot tasks. Read-only tasks use the original project. Inspect the brief and criteria, report evidence and submit.",obj({...teamField,taskId:ref.optional(),workspaceRef:projectRef.optional()}),async(who,{teamId,taskId,workspaceRef})=>{
-      const main=await authorizedTeam(who,teamId);
-      const current=teams.active(who);
-      taskId=taskId??(current?.team===teamId?current.id:teams.available(who,teamId)[0]?.id);
-      if(!taskId)throw new Error("No eligible tasks available");
-      const item=teams.inspectTask(who,teamId,taskId);
-      if(current?.id===taskId && current.state==="claimed" && (item.mode==="readonly"||!workspaceRef||workspaceRef===current.workspace)) return item;
-      if(claiming.has(who.session))throw new Error("This session already has a claim in progress");
-      claiming.add(who.session);
-      try{
-      if(item.mode==="readonly") return teams.claim(who,teamId,taskId,main.projectRef);
-      return await exclusive(taskId,async()=>{
-        teams.taskForClaim(who,teamId,taskId);
-        if(!workspaceRef&&managedWorkspaces&&await managedWorkspaces.enabled(main)){
-          teams.provisioningStatus(who,teamId,taskId,"queued");
-          try{
-            const record=await managedWorkspaces.provision(main,item,progress=>teams.provisioningStatus(who,teamId,taskId,progress.phase==="retrying"?"retrying":"provisioning",progress));
-            await project(record.workspaceRef);
-            const claimed=teams.claim(who,teamId,taskId,record.workspaceRef,{baseSha:record.baseline.digest,workspaceKind:"files"});
-            teams.provisioningStatus(who,teamId,taskId,"ready",{mode:record.mode});
-            return {...claimed,workspaceRoot:record.root,isolation:record.mode,skippedPaths:record.baseline.skipped,submissionInstructions:"Edit in the assigned workspace. No Git commit required; report evidence and call team.submit."};
-          }catch(error){
-            teams.provisioningStatus(who,teamId,taskId,"failed",{code:error.code??"PROVISIONING_FAILED",message:String(error.message).slice(0,1000),paths:(error.paths??[]).slice(0,12)});
-            throw error;
-          }
-        }
-        const validate=async(ref)=>{
-          const {candidate,branch}=await worktree(main,ref);
-          if(await git(candidate,"status","--porcelain=v1","--untracked-files=all")) throw new Error("Workspace must be clean at claim");
-          const baseSha=await git(candidate,"rev-parse","HEAD");
-          await git(main,"merge-base","--is-ancestor",baseSha,"HEAD");
-          return {baseSha,branch};
-        };
-        if(workspaceRef)return teams.claim(who,teamId,taskId,workspaceRef,await validate(workspaceRef));
-        for(const candidate of (await access()).projectRefs){
-          if(candidate===main.projectRef)continue;
-          let info;
-          try{info=await validate(candidate);}catch{continue;}
-          try{return teams.claim(who,teamId,taskId,candidate,info);}
-          catch(error){if(!String(error.message).includes("Workspace already reserved"))throw error;}
-        }
-        throw new Error("No eligible workspace. Enable automatic workspaces once with rootbound teams enable PROJECT, or connect a manual Git workspace.");
-      });
-      }finally{claiming.delete(who.session);}
-    });
-    tool("team.submit","Submit evidence and test results. Managed file tasks are fingerprinted automatically; traditional Git tasks require a clean committed worktree.",obj({...teamField,taskId:ref,result:body}),async(who,{teamId,taskId,result})=>{
+    tool("team.claim","Atomically claim a task; automatically provision a locally authorized isolated workspace for write work if enabled. No Git commit is required for file-snapshot tasks. Read-only tasks use the original project. The claim result includes the full brief and criteria; report evidence in a batch or include it in submission.",obj({...teamField,taskId:ref.optional(),workspaceRef:projectRef.optional()}),claimTask);
+    tool("team.submit","Submit evidence and test results, optionally reporting all remaining criteria atomically with the submission. Managed file tasks are fingerprinted automatically; traditional Git tasks require a clean committed worktree.",obj({...teamField,taskId:ref,result:body,evidence:z.array(evidenceSpec).max(24).default([])}),async(who,{teamId,taskId,result,evidence})=>{
       const main=await authorizedTeam(who,teamId);
       return exclusive(taskId,async()=>{
         const current=teams.active(who);
         if(!current||current.id!==taskId||current.team!==teamId) throw new Error("Task is not claimed by this session");
-        if(current.state==="submitted"&&current.result===result.trim())return teams.inspectTask(who,teamId,taskId);
+        if(current.state==="submitted"&&current.result===result.trim()){
+          const detail=teams.detail(who,teamId,taskId);
+          if(evidence.some(e=>!detail.criteria.some(c=>c.id===e.criterionId&&c.evidence===e.note.trim())))throw new Error("Submitted evidence cannot be changed without requesting changes");
+          return detail;
+        }
         if(current.state!=="claimed")throw new Error("Task is already submitted");
         let commit=null;
         if(current.workspace_kind==="files"){
           if(!managedWorkspaces)throw new Error("Managed workspace service unavailable");
           await project(current.workspace);
           const plan=await managedWorkspaces.submit(main,current);
-          return teams.submit(who,teamId,taskId,result,null,plan.digest);
+          return teams.submit(who,teamId,taskId,result,null,plan.digest,evidence);
         }
         if(current.mode==="write"){
           const {candidate,branch}=await worktree(main,current.workspace);
@@ -335,7 +345,7 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
           if(commit===current.base_sha) throw new Error("No new commit to submit");
           await git(candidate,"merge-base","--is-ancestor",current.base_sha,commit);
         }
-        return teams.submit(who,teamId,taskId,result,commit);
+        return teams.submit(who,teamId,taskId,result,commit,null,evidence);
       });
     });
     tool("team.review","Leader requests changes or accepts work. Managed file tasks must be integrated and verified; traditional Git tasks require their submitted commit merged.",obj({...teamField,taskId:ref,accept:z.boolean(),note:body}),async(who,{teamId,taskId,accept,note})=>{
@@ -441,8 +451,9 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
           incomplete:items.length<tasks.length||items.some(x=>x.error||x.truncated||x.storage?.truncated)||overlaps.length>200,modelTurnStarted:false};
       }finally{scans.delete(teamId);}
     },true,interactiveMeta);
-    tool("team.control","Report criterion evidence, verify or reopen it as leader, signal/resolve a blocker, or explicitly transfer a claimed task to another joined worker. Transfer preserves workspace and evidence; it does not start a conversation.",z.discriminatedUnion("action",[
+    tool("team.control","Report criterion evidence (single or atomic batch), verify or reopen it as leader, signal/resolve a blocker, or explicitly transfer a claimed task to another joined worker. Transfer preserves workspace and evidence; it does not start a conversation.",z.discriminatedUnion("action",[
       obj({...teamField,taskId:ref,action:z.enum(["report","verify","reopen"]),criterionId:ref,note:body}),
+      obj({...teamField,taskId:ref,action:z.enum(["report_batch","verify_batch","reopen_batch"]),entries:evidenceBatch}),
       obj({...teamField,taskId:ref,action:z.literal("blocker"),reason:z.string().min(1).max(1000).nullable()}),
       obj({...teamField,taskId:ref,action:z.literal("transfer"),memberName:label,note:body}),
       obj({...teamField,taskId:ref,action:z.literal("exclude_future"),relative:z.string().min(1).max(4096),confirmed:z.literal(true)}),
@@ -469,6 +480,7 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
         }
         return teams.transfer(who,args.teamId,args.taskId,args.memberName,args.note);
       });
+      if(args.action.endsWith("_batch"))return teams.criterionBatch(who,args.teamId,args.taskId,args.action.slice(0,-6),args.entries);
       return teams.criterion(who,args.teamId,args.taskId,args.criterionId,args.action,args.note);
     },false,interactiveMeta);
     tool("team.integrate","Leader integrates a reviewed managed file submission into the original project, after explicit user approval of the preview and digest. Backups and recovery journal are retained. Rollback is available before acceptance. Never auto-integrates.",z.discriminatedUnion("action",[

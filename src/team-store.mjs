@@ -138,6 +138,25 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
     event(identity,ref,"task_created",{taskId});
     return publicTask(task(ref,taskId));
   }
+  function updateCriterion(identity,ref,taskId,t,item,criterionId,action,note){
+    const c=query("SELECT * FROM team_criteria WHERE id=? AND task=?",criterionId,taskId);
+    if(!c)fail("Criterion not found");
+    const message=bounded(note);
+    if(action==="report"){
+      if(item.owner!==identity.session||item.state!=="claimed"||c.state==="verified")fail("Only the active worker can report an unverified criterion");
+      run("UPDATE team_criteria SET state='reported',evidence=?,review=NULL WHERE id=?",message,criterionId);
+    }else if(action==="verify"||action==="reopen"){
+      if(t.leader!==identity.session||!["claimed","submitted"].includes(item.state))fail("Only the leader can review an active criterion");
+      if(action==="verify"&&c.state!=="reported")fail("Criterion requires reported evidence");
+      if(action==="reopen"&&c.state==="pending")fail("Criterion is already pending");
+      run("UPDATE team_criteria SET state=?,review=? WHERE id=?",action==="verify"?"verified":"pending",message,criterionId);
+    }else fail("Unknown criterion action");
+    event(identity,ref,"criterion_"+action,{taskId,criterionId});
+  }
+  function updateCriteria(identity,ref,taskId,t,item,action,entries){
+    if(!Array.isArray(entries)||!entries.length||entries.length>24||new Set(entries.map(e=>e.criterionId)).size!==entries.length)fail("Batch requires 1–24 distinct criteria");
+    for(const entry of entries)updateCriterion(identity,ref,taskId,t,item,entry.criterionId,action,entry.note);
+  }
   return {
     close() { db.close(); },
     // Local operator/service methods. These are never directly registered as
@@ -349,19 +368,14 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
     criterion(identity,ref,taskId,criterionId,action,note) {
       return tx(()=>{
         const t=member(identity,ref),item=task(ref,taskId);
-        const c=query("SELECT * FROM team_criteria WHERE id=? AND task=?",criterionId,taskId);
-        if(!c)fail("Criterion not found");
-        const message=bounded(note);
-        if(action==="report"){
-          if(item.owner!==identity.session||item.state!=="claimed"||c.state==="verified")fail("Only the active worker can report an unverified criterion");
-          run("UPDATE team_criteria SET state='reported',evidence=?,review=NULL WHERE id=?",message,criterionId);
-        }else if(action==="verify"||action==="reopen"){
-          if(t.leader!==identity.session||!["claimed","submitted"].includes(item.state))fail("Only the leader can review an active criterion");
-          if(action==="verify"&&c.state!=="reported")fail("Criterion requires reported evidence");
-          if(action==="reopen"&&c.state==="pending")fail("Criterion is already pending");
-          run("UPDATE team_criteria SET state=?,review=? WHERE id=?",action==="verify"?"verified":"pending",message,criterionId);
-        }else fail("Unknown criterion action");
-        event(identity,ref,"criterion_"+action,{taskId,criterionId});
+        updateCriterion(identity,ref,taskId,t,item,criterionId,action,note);
+        return this.detail(identity,ref,taskId);
+      });
+    },
+    criterionBatch(identity,ref,taskId,action,entries){
+      return tx(()=>{
+        const t=member(identity,ref),item=task(ref,taskId);
+        updateCriteria(identity,ref,taskId,t,item,action,entries);
         return this.detail(identity,ref,taskId);
       });
     },
@@ -441,7 +455,7 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
     commandIds() { return all("SELECT command_id FROM team_commands").map(row=>row.command_id); },
     commands(taskId) { return all("SELECT command_id FROM team_commands WHERE task=? ORDER BY rowid",taskId).map(row=>row.command_id); },
     recentCommands(taskId,limit=12) {return all("SELECT command_id FROM team_commands WHERE task=? ORDER BY rowid DESC LIMIT ?",taskId,limit).reverse().map(row=>row.command_id);},
-    unsettledCommandIds(){return all("SELECT command_id FROM team_commands WHERE last_status IS NULL OR last_status IN ('starting','running','stopping')").map(r=>r.command_id);},
+    unsettledCommandIds(taskId=null){return (taskId?all("SELECT command_id FROM team_commands WHERE task=? AND (last_status IS NULL OR last_status IN ('starting','running','stopping'))",taskId):all("SELECT command_id FROM team_commands WHERE last_status IS NULL OR last_status IN ('starting','running','stopping')")).map(r=>r.command_id);},
     release(identity,ref,taskId,note) {
       return tx(() => {
         const t = member(identity,ref);
@@ -454,11 +468,12 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
         return publicTask(task(ref,taskId));
       });
     },
-    submit(identity,ref,taskId,result,commitSha,submissionDigest=null) {
+    submit(identity,ref,taskId,result,commitSha,submissionDigest=null,evidence=[]) {
       return tx(() => {
-        member(identity,ref);
+        const t=member(identity,ref);
         const item = task(ref,taskId);
         if (item.owner !== identity.session || item.state !== "claimed") fail("Only the active task owner can submit");
+        if(evidence.length)updateCriteria(identity,ref,taskId,t,item,"report",evidence);
         if(item.mode==="write"&&item.workspace_kind==="files"){
           if(!/^[a-f0-9]{64}$/.test(submissionDigest??""))fail("File task requires a verified manifest digest");
         }else if (item.mode === "write" && !/^[0-9a-f]{40,64}$/.test(commitSha ?? "")) fail("Write task requires a commit");
