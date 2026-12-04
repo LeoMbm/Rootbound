@@ -98,7 +98,7 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
     }
     if(data.detail?.workspace&&!current.projectRefs.includes(data.detail.workspace)&&teams.managedWorkspaceMeta(data.detail.id)?.status!=="cleaned")data.detail=null;
     const policy=teams.workspacePolicy(current.connectionId,data.team.projectRef);
-    return {...data,setup:{automatic:policy?.enabled===true,allowCopy:policy?.allowCopy===true,autoClean:policy?.autoClean===true,exclude:policy?.limits?.exclude??[],allowUiExclusions:policy?.allowUiExclusions===true},capacity:{configured:maxConcurrent,buffered:commandCapacity(),activeTeamCommands:teams.unsettledCommandIds().filter(id=>activeStatuses.has(store.getCommand(id)?.status)).length}};
+    return {...data,setup:{automatic:policy?.enabled===true,allowCopy:policy?.allowCopy===true,autoClean:policy?.autoClean===true,exclude:policy?.limits?.exclude??[],allowUiExclusions:policy?.allowUiExclusions===true},capacity:{configured:maxConcurrent,buffered:commandCapacity(),provisioning:managedWorkspaces?.provisioningCapacity?.()??null,activeTeamCommands:teams.unsettledCommandIds().filter(id=>activeStatuses.has(store.getCommand(id)?.status)).length}};
   }
   async function gitRaw(workspace,...args) {
     const result=await authorityExecutor.exec({command:[await resolveGitExecutable(),"--no-optional-locks",...args],cwd:workspace.root,access:"readOnly",timeoutMs:15000});

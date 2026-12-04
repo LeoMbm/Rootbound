@@ -141,7 +141,7 @@ export async function createPublicRuntime({ env = process.env } = {}) {
           codexBin, defaultCwd: cwd, profileOverride, configOverrides,
           acceptedCodexVersions: [authorityExecutor.codexVersion],
           prevalidatedCodexVersion: authorityExecutor.codexVersion,
-          maxTimeoutMs: 120_000, watchdogGraceMs: 5_000, outputBytesCap: 1_048_576,
+          maxTimeoutMs: 120_000, watchdogGraceMs: 5_000, outputBytesCap: 1_048_576, onTiming:teamPerformance.record,
         }),
       });
     }
@@ -177,7 +177,7 @@ export async function createPublicRuntime({ env = process.env } = {}) {
       rescueAutopilot.start();
     }
 
-    const managedWorkspaces=teamStore?createManagedWorkspaceService({teams:teamStore,store:stateStore,paths:rootboundPaths,projectAccessProvider,env}):null;
+    const managedWorkspaces=teamStore?createManagedWorkspaceService({teams:teamStore,store:stateStore,paths:rootboundPaths,projectAccessProvider,env,provisionConcurrency:envInteger(env,"ROOTBOUND_PROVISION_CONCURRENCY",2,1,4),onTiming:teamPerformance?.record}):null;
     const createServer = createPublicServerFactory({
       executor: scopedAuthorityExecutor,
       authorityExecutor: scopedAuthorityExecutor,

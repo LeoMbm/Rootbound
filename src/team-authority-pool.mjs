@@ -5,7 +5,7 @@ import { performance } from "node:perf_hooks";
 // closing). No asynchronous lifecycle work runs under a global pool lock.
 export function createTeamAuthorityPool({base,create,limit=5,onTiming=()=>{}}) {
   if(!base||typeof create!=="function"||!Number.isInteger(limit)||limit<1||limit>16)throw new Error("Invalid authority pool");
-  const entries=new Map(),waiters=new Set();
+  const entries=new Map(),waiters=new Set(),retiring=new Map();
   let closed=false,closing=null,created=0,evictions=0,hits=0,misses=0,failed=0;
   function notify(){for(const wake of waiters)wake();waiters.clear();}
   function timing(stage,start){try{onTiming(stage,performance.now()-start);}catch{}}
@@ -13,9 +13,9 @@ export function createTeamAuthorityPool({base,create,limit=5,onTiming=()=>{}}) {
     const entry={active:0,state:"starting",executor:null,ready:null};
     if(victim){entries.delete(victim[0]);evictions++;}
     entries.set(root,entry);
-    entry.ready=(async()=>{
+    entry.ready=Promise.resolve().then(async()=>{
       try{
-        if(victim){const start=performance.now();try{await victim[1].executor.close();}finally{timing("poolClose",start);}}
+        if(victim){const start=performance.now();try{await victim[1].executor.close();}finally{retiring.delete(victim[0]);timing("poolClose",start);notify();}}
         if(closed)throw new Error("Authority pool is closed");
         const start=performance.now();
         try{entry.executor=await create(root);created++;}finally{timing("poolCreate",start);}
@@ -26,7 +26,8 @@ export function createTeamAuthorityPool({base,create,limit=5,onTiming=()=>{}}) {
         if(entries.get(root)===entry)entries.delete(root);
         throw error;
       }finally{notify();}
-    })();
+    });
+    if(victim)retiring.set(victim[0],entry.ready);
     // Reservation failures are observed by all interested callers; avoid an
     // unhandled rejection if shutdown wins before a caller awaits the entry.
     entry.ready.catch(()=>{});
@@ -36,6 +37,8 @@ export function createTeamAuthorityPool({base,create,limit=5,onTiming=()=>{}}) {
     const root=await realpath(cwd??base.defaultCwd);
     for(;;){
       if(closed)throw new Error("Authority pool is closed");
+      const retirement=retiring.get(root);
+      if(retirement){await retirement.catch(()=>{});continue;}
       let entry=entries.get(root);
       if(entry)hits++;
       else{

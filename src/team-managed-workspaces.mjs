@@ -1,6 +1,7 @@
 import path from "node:path";
 import { mkdir,lstat,realpath,rm,readFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
+import { createCommandScheduler } from "./team-scheduler.mjs";
 import { DEFAULT_LIMITS,inside,safeFilePath,provisionFileWorkspace,inspectChangePlan,applyChangePlan,rollbackChangePlan,verifyIntegrated,scanFiles,previewFileChange } from "./team-file-workspace.mjs";
 import { ensureExactProjectTrust,removeExactProjectTrust,resolveCodexConfigPath } from "./trust-config.mjs";
 import { registerProject,projectRefForRoot,resolveProjectRoot } from "./project-registry.mjs";
@@ -44,8 +45,10 @@ export async function enableManagedPolicy({teams,store,access,source,allowCopy,a
   return {projectRef:ref,...policy};
 }
 
-export function createManagedWorkspaceService({teams,store,paths,projectAccessProvider,env=process.env,clone,lock=fn=>withRuntimeMutationLock(paths,fn),trust=ensureExactProjectTrust,untrust=removeExactProjectTrust,grant=grantConnectionProjectAccess,revoke=revokeConnectionProjectAccess}){
+export function createManagedWorkspaceService({teams,store,paths,projectAccessProvider,env=process.env,clone,lock=fn=>withRuntimeMutationLock(paths,fn),trust=ensureExactProjectTrust,untrust=removeExactProjectTrust,grant=grantConnectionProjectAccess,revoke=revokeConnectionProjectAccess,provisionConcurrency=2,onTiming=()=>{}}){
   let queue=Promise.resolve();
+  const captureSlots=createCommandScheduler({concurrency:provisionConcurrency,queueLimit:32,onTiming:(stage,ms)=>onTiming("workspaceQueue",ms)});
+  const captures=new Set();
   function serialized(fn){
     const operation=queue.then(()=>lock(fn));
     queue=operation.catch(()=>{});
@@ -102,54 +105,74 @@ export function createManagedWorkspaceService({teams,store,paths,projectAccessPr
         return {exclude:updated.limits.exclude,futureWorkspacesOnly:true};
       });
     },
-    async provision(main,task,onProgress=()=>{}){
-      return serialized(async()=>{
-        const context=await currentPolicy(main);
-        if(!context)throw new Error("Enable automatic workspaces once locally: rootbound teams enable PROJECT");
-        const {policy,access}=context;
-        let record=teams.managedWorkspace(task.id);
-        if(record){
-          validateRecord(record,main,policy,access);
-          if(record.status!=="ready")throw new Error("Previous managed workspace setup was interrupted; inspect with rootbound teams status and recover locally");
-          if(!sameDirectory(await exactDirectory(record.root),record.rootIdentity))throw new Error("Managed workspace root was replaced");
-          // Do not silently restore a revoked workspace grant.
-          if(!access.projectRefs.includes(record.workspaceRef)||!store.getProject(record.workspaceRef)?.trusted)throw new Error("Managed workspace access revoked");
-          return record;
-        }
-        const retained=teams.managedWorkspaceMetas(access.connectionId,main.projectRef).filter(r=>r.status!=="cleaned");
-        if(retained.length>=policy.maxWorkspaces)throw new Error("Managed workspace count limit reached");
-        let used=0;
-        for(const entry of retained){
-          // Never hash a live worker workspace to admit another task. This is
-          // a logical initial-snapshot admission budget, not a disk quota.
-          used+=entry.baselineBytes??entry.reservationBytes??policy.limits.maxBytes;
-        }
-        if(used>=policy.maxTotalBytes)throw new Error("Managed workspace total logical budget reached");
-        const root=path.join(policy.parent,task.id),workspaceRef=projectRefForRoot(root);
-        const snapshotLimits={...policy.limits,maxBytes:Math.min(policy.limits.maxBytes,policy.maxTotalBytes-used)};
-        record={taskId:task.id,connection:access.connectionId,projectRef:main.projectRef,workspaceRef,source:policy.source,root,status:"provisioning",createdAt:Date.now(),snapshotLimits};
-        teams.saveManagedWorkspace(record);
+    async provision(main,task,onProgress=()=>{},signal){
+      if(captures.has(task.id))throw new Error("Workspace provisioning already in progress");
+      captures.add(task.id);
+      let release,record;
+      try{
+        release=await captureSlots.acquire({key:main.projectRef,signal});
+        // Reserve budget and exact destination under the short mutation lock.
+        // Never hold that lock while hashing or copying project files.
+        const reserved=await serialized(async()=>{
+          const context=await currentPolicy(main);
+          if(!context)throw new Error("Enable automatic workspaces once locally: rootbound teams enable PROJECT");
+          const {policy,access}=context;
+          const previous=teams.managedWorkspace(task.id);
+          if(previous){
+            validateRecord(previous,main,policy,access);
+            if(previous.status!=="ready")throw new Error("Previous managed workspace setup was interrupted; inspect with rootbound teams status and recover locally");
+            if(!sameDirectory(await exactDirectory(previous.root),previous.rootIdentity))throw new Error("Managed workspace root was replaced");
+            if(!access.projectRefs.includes(previous.workspaceRef)||!store.getProject(previous.workspaceRef)?.trusted)throw new Error("Managed workspace access revoked");
+            return {existing:previous};
+          }
+          const retained=teams.managedWorkspaceMetas(access.connectionId,main.projectRef).filter(r=>r.status!=="cleaned");
+          if(retained.length>=policy.maxWorkspaces)throw new Error("Managed workspace count limit reached");
+          const used=retained.reduce((sum,e)=>sum+(e.baselineBytes??e.reservationBytes??policy.limits.maxBytes),0);
+          if(used>=policy.maxTotalBytes)throw new Error("Managed workspace total logical budget reached");
+          const root=path.join(policy.parent,task.id),workspaceRef=projectRefForRoot(root);
+          const snapshotLimits={...policy.limits,maxBytes:Math.min(policy.limits.maxBytes,policy.maxTotalBytes-used)};
+          const reservation={taskId:task.id,connection:access.connectionId,projectRef:main.projectRef,workspaceRef,source:policy.source,root,status:"provisioning",createdAt:Date.now(),snapshotLimits};
+          teams.saveManagedWorkspace(reservation);
+          return {reservation,allowCopy:policy.allowCopy};
+        });
+        if(reserved.existing)return reserved.existing;
+        record=reserved.reservation;
+        if(signal?.aborted)throw signal.reason??new Error("Provisioning cancelled");
+        const begin=performance.now();
+        let created;
         try{
-          const created=await provisionFileWorkspace({source:policy.source,destination:root,allowCopy:policy.allowCopy,limits:snapshotLimits,onProgress,...(clone?{clone}:{})});
-          record={...record,baseline:created.baseline,mode:created.mode,rootIdentity:await exactDirectory(root),status:"registering"};
-          onProgress({phase:"registering"});
+          created=await provisionFileWorkspace({source:record.source,destination:record.root,allowCopy:reserved.allowCopy,limits:record.snapshotLimits,onProgress,...(clone?{clone}:{})});
+        }finally{try{onTiming("workspaceCapture",performance.now()-begin);}catch{}}
+        const rootIdentity=await exactDirectory(record.root);
+        // Keep a durable completed capture even if authorization was revoked
+        // while copying. No access is granted until the final revalidation.
+        record={...record,baseline:created.baseline,mode:created.mode,rootIdentity,status:"registering"};
+        return await serialized(async()=>{
           teams.saveManagedWorkspace(record);
-          // Recheck local consent and source grant before creating exact-root trust.
+          onProgress({phase:"registering"});
           const again=await currentPolicy(main);
           if(!again)throw new Error("Managed workspace permission was revoked");
+          validateRecord(record,main,again.policy,again.access);
+          if(!sameDirectory(await exactDirectory(record.root),rootIdentity))throw new Error("Managed workspace root was replaced");
+          if(signal?.aborted)throw signal.reason??new Error("Provisioning cancelled before registration");
           await ensureRegistration(record,again.access);
           record.status="ready";teams.saveManagedWorkspace(record);
           return record;
-        }catch(error){
-          // Keep the reservation/record for explicit local inspection. Never
-          // delete a pre-existing directory or silently reclaim a task root.
-          let absent=false;try{await lstat(root);}catch(e){if(e.code==="ENOENT")absent=true;}
-          if(absent&&record.status==="provisioning")teams.forgetManagedReservation(task.id,record.workspaceRef);
-          else teams.saveManagedWorkspace({...record,error:String(error.message).slice(0,1000)});
-          throw error;
+        });
+      }catch(error){
+        if(record){
+          // Do not remove a partial or unexpected directory. An unused
+          // reservation can be dropped, with the original error preserved.
+          await serialized(async()=>{
+            let absent=false;try{await lstat(record.root);}catch(e){if(e.code==="ENOENT")absent=true;}
+            if(absent&&record.status==="provisioning")teams.forgetManagedReservation(task.id,record.workspaceRef);
+            else teams.saveManagedWorkspace({...record,error:String(error.message).slice(0,1000)});
+          });
         }
-      });
+        throw error;
+      }finally{release?.();captures.delete(task.id);}
     },
+    provisioningCapacity(){return captureSlots.snapshot();},
     async plan(main,task){
       const {record,limits}=await recordFor(main,task);
       const plan=await inspectChangePlan({source:record.source,workspace:record.root,baseline:record.baseline,limits});
