@@ -32,6 +32,9 @@ jobs:
       - name: Report Codex version
         run: codex --version
       - run: npm run test:v5
+      - name: Real Teams sandbox and APFS smoke test
+        if: runner.os == 'macOS' && runner.arch == 'ARM64'
+        run: npm run test:teams:mac
       - name: Syntax-check V5 JavaScript
         run: node scripts/validate-v5-syntax.mjs
       - name: Report lock metadata drift
@@ -51,3 +54,26 @@ jobs:
       - name: Report Codex version
         run: codex --version
       - run: npm run validate:release
+
+  teams-widget:
+    name: Teams Control Center / Chromium
+    # Pin a distribution supported by the pinned Chromium test runner.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22.16.0"
+      - name: Install runtime dependencies
+        run: npm ci --ignore-scripts
+      - name: Install browser test runner
+        run: |
+          npm install --prefix "$RUNNER_TEMP/rootbound-ui" --no-save playwright@1.51.1
+          "$RUNNER_TEMP/rootbound-ui/node_modules/.bin/playwright" install --with-deps chromium
+      - name: Validate Teams widget with real Chromium
+        run: |
+          node test/team-widget-browser.mjs
+          node test/team-managed-widget-browser.mjs
+        env:
+          ROOTBOUND_PLAYWRIGHT_PATH: ${{ runner.temp }}/rootbound-ui/node_modules/playwright

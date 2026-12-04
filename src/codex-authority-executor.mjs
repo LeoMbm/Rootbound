@@ -1,3 +1,4 @@
+import { performance } from "node:perf_hooks";
 import { execFile } from "node:child_process";
 import { realpath, stat } from "node:fs/promises";
 import path from "node:path";
@@ -184,6 +185,7 @@ export class CodexAuthorityExecutor {
   #authorityClientMaxAgeMs;
   #authorityClientMaxUses;
   #now;
+  #onTiming;
   #closed = false;
 
   constructor({
@@ -200,6 +202,7 @@ export class CodexAuthorityExecutor {
     authorityClientMaxAgeMs = DEFAULT_AUTHORITY_CLIENT_MAX_AGE_MS,
     authorityClientMaxUses = DEFAULT_AUTHORITY_CLIENT_MAX_USES,
     now = () => Date.now(),
+    onTiming = ()=>{},
   }) {
     if (!codexBin) throw new Error("CodexAuthorityExecutor requires codexBin");
     if (defaultCwd !== null && (typeof defaultCwd !== "string" || !defaultCwd.trim())) throw new Error("defaultCwd must be a non-empty string when provided");
@@ -227,6 +230,8 @@ export class CodexAuthorityExecutor {
     this.#authorityClientMaxAgeMs = authorityClientMaxAgeMs;
     this.#authorityClientMaxUses = authorityClientMaxUses;
     this.#now = now;
+    if(typeof onTiming!=="function")throw new Error("onTiming must be a function");
+    this.#onTiming=onTiming;
   }
 
   get codexVersion() { return this.#codexVersion; }
@@ -356,7 +361,11 @@ export class CodexAuthorityExecutor {
     await this.#withAuthorityLifecycleLock(() => this.#recycleAuthorityClient({ force: true }));
   }
 
+  async #timed(stage,operation){const start=performance.now();try{return await operation();}finally{try{this.#onTiming(stage,performance.now()-start);}catch{}}}
   async #resolveAuthorityWithClient(client, effectiveCwd, access, timeoutMs) {
+    return this.#timed("authorityResolve",()=>this.#resolveAuthorityUnmeasured(client,effectiveCwd,access,timeoutMs));
+  }
+  async #resolveAuthorityUnmeasured(client, effectiveCwd, access, timeoutMs) {
     const configRead = await client.request("config/read", { cwd: effectiveCwd, includeLayers: false });
     const effectiveConfig = configRead?.config;
     if (!effectiveConfig || typeof effectiveConfig !== "object") throw new Error("authority resolver failed closed: Codex config/read returned no effective config");
@@ -405,10 +414,10 @@ export class CodexAuthorityExecutor {
       throw new Error(`authority lease cannot use unavailable permission profile: ${permissionProfile}`);
     }
     const executable = await resolveWindowsExecutable(command);
-    const result = await client.exec(
+    const result = await this.#timed("sandboxExec",()=>client.exec(
       { command: executable.command, cwd: authority.effectiveCwd, permissionProfile, timeoutMs },
       { timeoutMs: timeoutMs + this.#watchdogGraceMs }
-    );
+    ));
     assertNoModelOrRuntimeSideEffects(client);
     const stdout = truncateUtf8(result.stdout, this.#outputBytesCap);
     const stderr = truncateUtf8(result.stderr, this.#outputBytesCap);
@@ -540,7 +549,7 @@ export class CodexAuthorityExecutor {
             const client = this.#newClient(cwd);
             this.#authorityClientStartPromise = (async () => {
               try {
-                await client.start();
+                await this.#timed("appServerStart",()=>client.start());
               } catch (error) {
                 await client.close().catch(() => {});
                 throw error;
@@ -624,7 +633,7 @@ export class CodexAuthorityExecutor {
     this.#authorityClientCreatedAt = 0;
     this.#authorityClientUses = 0;
     this.#authorityClientRecyclePending = false;
-    await client.close().catch(() => {});
+    await this.#timed("appServerClose",()=>client.close()).catch(() => {});
   }
 
   async #withAuthorityLifecycleLock(operation) {

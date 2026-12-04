@@ -1,0 +1,15 @@
+import assert from "node:assert/strict";
+import {dashboardDelta} from "../src/team-dashboard-delta.mjs";
+const initial={team:{id:"team"},members:[],tasks:[{id:"a",state:"pending"},{id:"b",state:"claimed"}],setup:{},capacity:{},detail:null,modelTurnStarted:false,events:[],nextCursor:0,hasMore:false,at:1};
+const full=dashboardDelta(initial);
+const same=dashboardDelta({...initial,at:2},full.versions);
+assert.deepEqual(same.patch,{});
+assert.ok(JSON.stringify(same).length<JSON.stringify({...full,tasks:Array.from({length:50},()=>initial.tasks[0])}).length);
+const changed=dashboardDelta({...initial,tasks:[{id:"b",state:"submitted"},{id:"c",state:"pending"}],detail:{id:"b"},at:3},full.versions);
+assert.deepEqual(changed.patch.taskUpserts,[{id:"b",state:"submitted"},{id:"c",state:"pending"}]);
+assert.deepEqual(changed.patch.taskRemovals,["a"]);
+assert.deepEqual(changed.patch.taskOrder,["b","c"]);
+assert.deepEqual(changed.patch.detail,{id:"b"});
+const clear=dashboardDelta({...initial,tasks:[{id:"b",state:"submitted"},{id:"c",state:"pending"}]},changed.versions);
+assert.equal(clear.patch.detail,null);
+console.log("team-dashboard-delta: ok");

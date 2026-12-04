@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { mkdtemp, mkdir } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { createCommandScheduler } from "../src/team-scheduler.mjs";
 import { createCommandManager } from "../src/command-manager.mjs";
 import { resolveRootboundPaths } from "../src/state-paths.mjs";
 import { openStateStore } from "../src/state-store.mjs";
@@ -32,7 +33,9 @@ const sessionFactory = async ({ processId, onOutput }) => {
   };
 };
 
+const scheduler=createCommandScheduler({concurrency:1,queueLimit:4,reserveRead:1});
 const manager = createCommandManager({
+  executionScheduler:scheduler,
   store,
   continuityState: null,
   authorityExecutor: { resolveAuthority() { throw new Error("sessionFactory stub should own authority resolution"); } },
@@ -50,6 +53,8 @@ try {
   assert.equal(started.status, "running");
   assert.equal(started.mode, "streaming");
   assert.equal(started.interactive, true);
+  assert.equal(scheduler.snapshot().longActive,1);
+  const inspection=await scheduler.acquire({kind:"read",key:"other"});assert.equal(scheduler.snapshot().reservedReads,1);inspection();
 
   const first = manager.poll(started.commandId, { cursor: 0, limit: 10 });
   assert.equal(first.status, "running");
@@ -80,6 +85,7 @@ try {
   assert.equal(finished.exitCode, 0);
   assert.equal(finished.chunks.length, 0);
   assert.equal(closeCalls, 1);
+  assert.equal(scheduler.snapshot().active,0);
 
   const beforeRejected = store.db.prepare("SELECT COUNT(*) AS count FROM commands").get().count;
   await assert.rejects(
@@ -94,7 +100,7 @@ try {
     (error) => error?.code === "CODEX_MODEL_LANE_DISABLED"
   );
 } finally {
-  await manager.close();
+  scheduler.close();await manager.close();
   store.close();
 }
 console.log("command-manager-v5: ok");
