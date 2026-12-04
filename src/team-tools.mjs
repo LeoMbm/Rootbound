@@ -167,7 +167,8 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
         try {
           if(!task || task.id!==owner.task) throw new Error("Command is no longer associated with an active task");
           const current=await access();
-          const main=await registeredTeam(who,task.team,current); await registeredProject(task.workspace,current);
+          const main=await registeredTeam(who,task.team,current);
+          if(name==="codex.command_write")await project(task.workspace,current);else await registeredProject(task.workspace,current);
           if(task.workspace_kind==="files"){if(!managedWorkspaces)throw new Error("Managed workspace service unavailable");await managedWorkspaces.check(main,task);}
           teams.touch(who,task.team);
         } catch(error) { return typedToolResponse(()=>{throw error;},{operation:name}); }
@@ -288,7 +289,7 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
   function register(server) {
     function tool(name,description,schema,fn,readOnly=false,meta=null) {
       server.registerTool(name,{description,inputSchema:schema,annotations:{readOnlyHint:readOnly,destructiveHint:!readOnly,idempotentHint:false,openWorldHint:false},...(meta?{_meta:meta}:{})},
-        (args,ctx)=>typedToolResponse(()=>measured(name==="team.dashboard"?"dashboard":name==="team.claim"?"provision":"control",async()=>fn(await identity(ctx),args,ctx)),{operation:name,compactText:name==="team.dashboard"}));
+        (args,ctx)=>typedToolResponse(()=>measured(name==="team.dashboard"?"dashboard":name==="team.claim"||name==="team.join"&&args.claimTaskId?"provision":name==="team.inspect"&&(args.gitEvidence||args.file)||["team.scan","team.integrate","team.submit","team.review"].includes(name)?"execution":"control",async()=>fn(await identity(ctx),args,ctx)),{operation:name,compactText:name==="team.dashboard"}));
     }
     const obj=fields=>z.object(fields).strict();
     tool("team.create","Create a persistent model-free team for an already authorized project, optionally with up to 16 independent tasks in one transaction. The widget generates invitations; agents claim their exact task and automatic workspaces are created on demand.",obj({name:label,projectRef,memberName:label,tasks:z.array(taskSpec).max(16).default([])}),async(who,args)=>{

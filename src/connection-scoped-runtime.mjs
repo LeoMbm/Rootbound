@@ -6,6 +6,13 @@ export function createConnectionScopedAuthorityExecutor({ base, store, projectAc
   if (!base || !store || typeof projectAccessProvider !== "function") throw new Error("connection-scoped authority requires base, store, and projectAccessProvider");
   const requestLease=new AsyncLocalStorage();
   const same=(a,b)=>process.platform==="win32"?a.toLowerCase()===b.toLowerCase():a===b;
+  async function scopeFor(input){
+    const current=requestLease.getStore(),access=await projectAccessProvider();
+    if(current&&(!current.active||!access?.enforced||access.connectionId!==current.connectionId))throw new Error("Authority operation is no longer authorized");
+    const cwd=await resolveScopedCwd({cwd:input.cwd??null,store,projectAccessProvider:async()=>access});
+    if(current&&!store.listProjects().some(p=>p.projectRef===current.projectRef&&p.trusted&&same(p.root,current.root)))throw new Error("Workspace trust revoked");
+    return cwd;
+  }
   function leaseFor(cwd,access){
     const current=requestLease.getStore();
     if(!current)return null;
@@ -17,11 +24,12 @@ export function createConnectionScopedAuthorityExecutor({ base, store, projectAc
   function narrow(current,access){
     const lease=current.lease;
     return Object.freeze({...lease,access,permissionProfile:access==="readOnly"?":read-only":lease.permissionProfile,
-      exec(input={}){
+      async exec(input={}){
         if(!current.active)throw new Error("Authority operation has ended");
         const requested=input.access??access;
         if(access==="readOnly"&&requested!=="readOnly")throw new Error("Read-only lease cannot escalate");
         if(input.cwd&&!same(current.root,input.cwd))throw new Error("Authority operation cannot change workspace");
+        await scopeFor({cwd:current.root});
         return lease.exec({...input,access:requested});
       }});
   }
@@ -30,11 +38,15 @@ export function createConnectionScopedAuthorityExecutor({ base, store, projectAc
     // as a model-selected permission. The underlying sandbox still executes.
     async runWithExactAuthority(input,operation){
       if(requestLease.getStore())throw new Error("Nested exact authority operation");
-      const cwd=await resolveScopedCwd({cwd:input.cwd,store,projectAccessProvider});
+      const grant=await projectAccessProvider();
+      if(!grant?.enforced||!grant.connectionId)throw new Error("Exact authority requires a saved scoped connection");
+      const cwd=await resolveScopedCwd({cwd:input.cwd,store,projectAccessProvider:async()=>grant});
       const root=await realpath(cwd);
+      const project=store.listProjects().find(p=>p.trusted&&same(p.root,root)&&grant.projectRefs.includes(p.projectRef));
+      if(!project)throw new Error("Workspace is not locally trusted");
       return base.withAuthority({...input,cwd:root},async lease=>{
         if(!lease.trustedAncestor||!same(root,await realpath(lease.trustedAncestor)))throw new Error("Workspace requires exact-root trust");
-        const context={root,lease,active:true};
+        const context={root,lease,active:true,connectionId:grant.connectionId,projectRef:project.projectRef};
         try{return await requestLease.run(context,operation);}
         finally{context.active=false;}
       });
@@ -48,16 +60,16 @@ export function createConnectionScopedAuthorityExecutor({ base, store, projectAc
     get profileOverride() { return base.profileOverride ?? null; },
     validate(...args) { return base.validate(...args); },
     async resolveAuthority(input = {}) {
-      const cwd = await resolveScopedCwd({ cwd: input.cwd ?? null, store, projectAccessProvider });
+      const cwd = await scopeFor(input);
       return base.resolveAuthority({ ...input, cwd });
     },
     async exec(input = {}) {
-      const cwd = await resolveScopedCwd({ cwd: input.cwd ?? null, store, projectAccessProvider });
+      const cwd = await scopeFor(input);
       const current=leaseFor(cwd,input.access??"inherit");
       return current?narrow(current,input.access??"inherit").exec(input):base.exec({ ...input, cwd });
     },
     async withAuthority(input = {}, operation) {
-      const cwd = await resolveScopedCwd({ cwd: input.cwd ?? null, store, projectAccessProvider });
+      const cwd = await scopeFor(input);
       const access=input.access??"inherit",current=leaseFor(cwd,access);
       return current?operation(narrow(current,access)):base.withAuthority({ ...input, cwd }, operation);
     },

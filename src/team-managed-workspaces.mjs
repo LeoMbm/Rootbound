@@ -138,6 +138,9 @@ export function createManagedWorkspaceService({teams,store,paths,projectAccessPr
         if(reserved.existing)return reserved.existing;
         record=reserved.reservation;
         if(signal?.aborted)throw signal.reason??new Error("Provisioning cancelled");
+        const beforeCapture=await currentPolicy(main);
+        if(!beforeCapture)throw new Error("Managed workspace permission was revoked before capture");
+        validateRecord(record,main,beforeCapture.policy,beforeCapture.access);
         const begin=performance.now();
         let created;
         try{
