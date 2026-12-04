@@ -23,7 +23,7 @@ const z = require("zod/v4");
 const bindingRefSchema = z.string().regex(/^binding_[0-9a-f-]{36}$/i).optional();
 const rescueRefSchema = z.string().regex(/^rescue_[0-9a-f-]{36}$/i).optional();
 
-export function createPublicServerFactory({ executor, authorityExecutor, publicContext, browserReader, continuityState, rescueManager, rescueAutopilot = null, commandManager, stateStore, projectAccessProvider = null, statePaths = null, maxConcurrent = 1, queueLimit = 0, teamStore = null, managedWorkspaces = null, teamPerformance = null, poolSnapshot = ()=>null }) {
+export function createPublicServerFactory({ executor, authorityExecutor, publicContext, browserReader, continuityState, rescueManager, rescueAutopilot = null, commandManager, stateStore, projectAccessProvider = null, statePaths = null, maxConcurrent = 1, queueLimit = 0, teamStore = null, managedWorkspaces = null, teamPerformance = null, executionScheduler = null, poolSnapshot = ()=>null }) {
   if (!executor) throw new Error("Rootbound public server requires an authority executor");
   if (!authorityExecutor) throw new Error("Rootbound public server requires authorityExecutor");
   if (!publicContext) throw new Error("Rootbound public server requires publicContext");
@@ -33,8 +33,8 @@ export function createPublicServerFactory({ executor, authorityExecutor, publicC
   if (!commandManager) throw new Error("Rootbound public server requires commandManager");
   if (!stateStore) throw new Error("Rootbound public server requires stateStore");
   if (!Number.isInteger(maxConcurrent) || maxConcurrent < 1 || maxConcurrent > 4) throw new Error("maxConcurrent must be an integer between 1 and 4");
-  const scheduler = createCommandScheduler({ concurrency: maxConcurrent, queueLimit });
-  const teamsRuntime = teamStore ? createTeamsRuntime({ teams: teamStore, store: stateStore, projectAccessProvider, authorityExecutor, maxConcurrent, commandCapacity: () => scheduler.snapshot(), managedWorkspaces, teamPerformance, poolSnapshot }) : null;
+  const scheduler = executionScheduler ?? createCommandScheduler({ concurrency: maxConcurrent, queueLimit });
+  const teamsRuntime = teamStore ? createTeamsRuntime({ teams: teamStore, store: stateStore, projectAccessProvider, authorityExecutor, maxConcurrent, commandCapacity: () => scheduler.snapshot(), managedWorkspaces, teamPerformance, poolSnapshot, executionScheduler }) : null;
 
   const commandSchema = z.object({
     command: z.array(z.string().max(32_768)).min(1).max(128).describe("argv vector passed to official Codex command/exec under the locally resolved Codex permission profile"),
@@ -73,7 +73,7 @@ export function createPublicServerFactory({ executor, authorityExecutor, publicC
         annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
       },
       async ({ command, cwd, access, timeoutMs, rescueRef, bindingRef }, ctx) => typedToolResponse(async () => {
-        const release = await scheduler.acquire({ signal: ctx?.mcpReq?.signal });
+        const release = executionScheduler && teamsRuntime?.isScopedCall() ? ()=>{} : await scheduler.acquire({ signal: ctx?.mcpReq?.signal, key:cwd??null });
         try {
           await guardProjectToolScope("codex.command_exec", { cwd, bindingRef, rescueRef });
           const resolved = rescueManager.resolveBinding({ sessionKey: getSessionKey(ctx), cwd, explicitBindingRef: bindingRef, rescueRef });

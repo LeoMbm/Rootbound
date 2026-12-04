@@ -9,6 +9,7 @@ import { ACCEPTED_CODEX_VERSIONS, CodexAuthorityExecutor } from "./codex-authori
 import { CodexBrowserReaderExecutor } from "./browser-reader-executor.mjs";
 import { resolveCodexExecutable } from "./codex-bin.mjs";
 import { resolveCompatibleCodexRuntime } from "./codex-compatibility.mjs";
+import { createCommandScheduler } from "./team-scheduler.mjs";
 import { createCommandManager } from "./command-manager.mjs";
 import { createConnectionScopedAuthorityExecutor, createConnectionScopedBrowserReader, createConnectionScopedPublicContext } from "./connection-scoped-runtime.mjs";
 import { createDurableRescueManager } from "./durable-rescue.mjs";
@@ -118,6 +119,7 @@ export async function createPublicRuntime({ env = process.env } = {}) {
   let teamStore = null;
   let authorityPool = null;
   let teamPerformance = null;
+  let executionScheduler = null;
   let publicContext = null;
   let stateStore = null;
   let commandManager = null;
@@ -132,6 +134,7 @@ export async function createPublicRuntime({ env = process.env } = {}) {
     if (teamsEnabled) {
       teamStore = openTeamStore(path.join(rootboundPaths.stateDir, "teams.sqlite3"));
       teamPerformance = createTeamPerformance();
+      executionScheduler = createCommandScheduler({concurrency:maxConcurrent,queueLimit,reserveRead:1,onTiming:teamPerformance.record});
       const poolCapacity = envInteger(env, "ROOTBOUND_AUTHORITY_POOL_SIZE", maxConcurrent + 2, maxConcurrent + 1, 16);
       authorityPool = createTeamAuthorityPool({ base: authorityExecutor, limit: poolCapacity, onTiming: teamPerformance.record,
         create: async (cwd) => new CodexAuthorityExecutor({
@@ -156,7 +159,7 @@ export async function createPublicRuntime({ env = process.env } = {}) {
       codexBin,
       configOverrides,
       packageRoot: path.resolve(import.meta.dirname, ".."),
-      env,
+      env, executionScheduler,
     });
     const baseBrowserReader = new CodexBrowserReaderExecutor({ context: scopedPublicContext, defaultCwd });
     const browserReader = createConnectionScopedBrowserReader({ base: baseBrowserReader, store: stateStore, projectAccessProvider });
@@ -187,7 +190,7 @@ export async function createPublicRuntime({ env = process.env } = {}) {
       stateStore,
       projectAccessProvider,
       statePaths: rootboundPaths,
-      maxConcurrent, queueLimit, teamStore, managedWorkspaces, teamPerformance, poolSnapshot:()=>authorityPool?.snapshot()??null,
+      maxConcurrent, queueLimit, teamStore, managedWorkspaces, teamPerformance, executionScheduler, poolSnapshot:()=>authorityPool?.snapshot()??null,
     });
 
     async function close() {
@@ -224,6 +227,7 @@ export async function createPublicRuntime({ env = process.env } = {}) {
     };
   } catch (error) {
     const autopilotDrain = rescueAutopilot?.close() ?? Promise.resolve();
+    executionScheduler?.close();
     await commandManager?.close().catch(() => {});
     await authorityPool?.close().catch(() => {});
     await authorityExecutor?.close?.().catch(() => {});

@@ -43,7 +43,7 @@ function observedEdit(root,payload){
 }
 const samePath=(left,right)=>process.platform==="win32"?left.toLowerCase()===right.toLowerCase():left===right;
 
-export function createTeamsRuntime({teams,store,projectAccessProvider,authorityExecutor,maxConcurrent=4,commandCapacity=()=>null,managedWorkspaces=null,teamPerformance=null,poolSnapshot=()=>null}) {
+export function createTeamsRuntime({teams,store,projectAccessProvider,authorityExecutor,maxConcurrent=4,commandCapacity=()=>null,managedWorkspaces=null,teamPerformance=null,poolSnapshot=()=>null,executionScheduler=null}) {
   const scopedCall=new AsyncLocalStorage();
   const busy=new Set();
   const starting=new Set();
@@ -178,14 +178,19 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
       if(teams.isWorker(who)&&name!=="codex.workspace_list")return typedToolResponse(()=>{throw new Error("Claim a Teams task or leave the team before using project tools");},{operation:name});
       return handler(args,ctx);
     }
-    let acquired=false, observed=false;
+    let acquired=false, observed=false, releaseExecution=null;
     const startedAt=Date.now();
     try {
       if(!readonlyTools.has(name)&&!writeTools.has(name)) throw new Error("This tool is unavailable during an active Teams task; use the assigned workspace tools");
       if(args.bindingRef||args.rescueRef) throw new Error("Continuity bindings cannot be combined with a Teams task");
-      if(busy.has(task.id)||hasCommands(task.id)) throw new Error("Another operation is active for this task");
+      const inspection=readonlyTools.has(name);
+      if(busy.has(task.id)||(!inspection&&hasCommands(task.id))) throw new Error("Another operation is active for this task");
       if((task.mode==="readonly"||task.state==="submitted")&&writeTools.has(name)&&!(name==="codex.command_exec"&&args.access==="readOnly")) throw new Error("Task is read-only");
       busy.add(task.id); acquired=true;
+      if(executionScheduler&&name!=="codex.command_start"){
+        operations.set(task.id,{tool:name,startedAt,phase:"queued"});
+        releaseExecution=await executionScheduler.acquire({signal:ctx?.mcpReq?.signal,key:task.workspace,kind:inspection?"read":"short"});
+      }
       const reuseLease=leaseTools.has(name)&&typeof authorityExecutor.runWithExactAuthority==="function";
       const workspace=await measured("guard",async()=>{
         const current=await access();
@@ -202,7 +207,7 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
         const requested=await realpath(path.resolve(workspace.root,args.cwd));
         if(!samePath(requested,workspace.root)) throw new Error("Use the assigned workspace root as cwd");
       }
-      if(name==="codex.command_start") {
+      if(name==="codex.command_start"&&!executionScheduler) {
         const active=teams.unsettledCommandIds().filter(id=>activeStatuses.has(store.getCommand(id)?.status)).length;
         if(active+starting.size>=maxConcurrent) throw new Error("Teams long-command capacity reached");
         starting.add(task.id);
@@ -228,7 +233,7 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
       if(observed)try{teams.recordOperation(who,task.id,{tool:name,outcome:"failed",durationMs:Date.now()-startedAt});}catch{}
       return typedToolResponse(()=>{throw error;},{operation:name});
     }
-    finally { if(acquired){busy.delete(task.id);starting.delete(task.id);operations.delete(task.id);} }
+    finally { releaseExecution?.();if(acquired){busy.delete(task.id);starting.delete(task.id);operations.delete(task.id);} }
   }
   function register(server) {
     function tool(name,description,schema,fn,readOnly=false,meta=null) {

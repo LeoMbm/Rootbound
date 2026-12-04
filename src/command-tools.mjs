@@ -33,7 +33,7 @@ export function registerCommandTools(server, { commandManager, continuityState =
       const scoped = continuityState.assertCwd(resolved.bindingRef, args.cwd);
       effective.cwd = scoped.targetCwd;
     }
-    const result = await commandManager.start(effective);
+    const result = await commandManager.start({ ...effective, signal: ctx?.mcpReq?.signal });
     const { bindingRef: _bindingRef, ...publicResult } = result;
     return {
       ...publicResult,

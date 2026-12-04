@@ -32,3 +32,14 @@ await assert.rejects(waiting2,/closed/);
 lease();lease();
 await assert.rejects(cancelScheduler.acquire(),/closed/);
 console.log("team-sessions-scheduler: ok");
+
+const fair=createCommandScheduler({concurrency:1,queueLimit:8,reserveRead:1});
+const long=await fair.acquire({kind:"long",key:"A"});
+const read=await fair.acquire({kind:"read",key:"B"});assert.equal(fair.snapshot().reservedReads,1);
+let order2=[];
+const a1=fair.acquire({key:"A"}).then(r=>{order2.push("A1");return r;});
+const a2=fair.acquire({key:"A"}).then(r=>{order2.push("A2");return r;});
+const b1=fair.acquire({key:"B"}).then(r=>{order2.push("B1");return r;});
+read();long();const ar=await a1;ar();const br=await b1;br();const ar2=await a2;ar2();
+assert.deepEqual(order2,["A1","B1","A2"]);fair.close();
+console.log("team-scheduler: fair queue and reserved inspection lane ok");
