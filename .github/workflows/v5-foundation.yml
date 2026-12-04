@@ -65,6 +65,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22.16.0"
+      - name: Install runtime dependencies
+        run: npm ci --ignore-scripts
       - name: Install browser test runner
         run: |
           npm install --prefix "$RUNNER_TEMP/rootbound-ui" --no-save playwright@1.51.1

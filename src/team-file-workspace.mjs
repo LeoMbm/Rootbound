@@ -3,6 +3,8 @@ import { constants } from "node:fs";
 import { mkdir, lstat, realpath, readdir, open, chmod, copyFile, rename, unlink, link, rm, statfs, readFile } from "node:fs/promises";
 import { createHash, randomUUID } from "node:crypto";
 import { cloneFilesStrict } from "./strict-file-clone.mjs";
+import {beginSnapshotPolicy,createPolicyMatcher} from "./team-snapshot-policy.mjs";
+import {setTimeout as delay} from "node:timers/promises";
 
 export const DEFAULT_LIMITS = Object.freeze({ maxFiles: 30000, maxBytes: 4 * 1024 ** 3, maxFileBytes: 256 * 1024 ** 2 });
 const excluded = new Set([".git",".hg",".svn",".codex",".rootbound",".ssh",".aws",".gnupg",".npmrc",".netrc",".pypirc","node_modules",".next",".nuxt",".turbo",".cache",".venv","__pycache__","coverage","dist","build","target",".ds_store"]);
@@ -62,31 +64,37 @@ const equal=(a,b)=>a===null||b===null?a===b:a.sha===b.sha&&a.size===b.size&&a.mo
 function ordered(entries){return Object.fromEntries(Object.entries(entries).sort(([a],[b])=>a<b?-1:a>b?1:0));}
 export function manifestDigest(entries){return createHash("sha256").update(JSON.stringify(ordered(entries))).digest("hex");}
 function excludedByPolicy(relative,limits){return (limits.exclude??[]).some(prefix=>relative===prefix||relative.startsWith(prefix+"/"));}
-export async function scanFiles(root,limits=DEFAULT_LIMITS,{rejectLinks=false}={}){
+function changed(paths=[]){const error=new Error("Source or snapshot changed while preparing workspace"+(paths.length?": "+paths.join(", "):"; retry"));error.code="SNAPSHOT_SOURCE_CHANGED";error.paths=paths;return error;}
+export async function scanFiles(root,limits=DEFAULT_LIMITS,{rejectLinks=false,capturePolicy=false,snapshotPolicy=null}={}){
   root=await exactRoot(root);
+  const capture=capturePolicy?await beginSnapshotPolicy(root):null;
+  const match=capture?.match??(snapshotPolicy?createPolicyMatcher(snapshotPolicy):null);
   const entries=Object.create(null),skipped=[],seen=new Set();
   let bytes=0,count=0;
   async function visit(directory,prefix=""){
-    for(const dirent of await readdir(directory,{withFileTypes:true})){
+    if(capture)await capture.visit(directory,prefix.slice(0,-1));
+    let children;try{children=await readdir(directory,{withFileTypes:true});}catch(error){if(capture&&["ENOENT","ENOTDIR"].includes(error.code))throw changed([prefix.slice(0,-1)||"."]);throw error;}
+    for(const dirent of children){
       const relative=prefix+dirent.name;
-      if(skip(dirent.name)||excludedByPolicy(relative,limits)){if(skipped.length<100)skipped.push(relative);continue;}
+      if(skip(dirent.name)||excludedByPolicy(relative,limits)||match?.excluded(relative,dirent.isDirectory())){if(skipped.length<100)skipped.push(relative);continue;}
       safeFilePath(relative);
       if(++count>limits.maxFiles)throw new Error("Managed workspace entry limit exceeded");
-      const file=path.join(directory,dirent.name),st=await lstat(file);
+      const file=path.join(directory,dirent.name);let st;
+      try{st=await lstat(file);}catch(error){if(capture&&["ENOENT","ENOTDIR"].includes(error.code))throw changed([relative]);throw error;}
       if(st.isSymbolicLink()){if(rejectLinks)throw new Error("Symlink in managed workspace: "+relative);if(skipped.length<100)skipped.push(relative);continue;}
       if(st.isDirectory()){await visit(file,relative+"/");continue;}
       if(!st.isFile())throw new Error("Unsupported special file: "+relative);
       const folded=relative.normalize("NFC").toLowerCase();
       if(seen.has(folded))throw new Error("Case or Unicode-colliding paths: "+relative);
       seen.add(folded);
-      const info=await fingerprint(file,limits.maxFileBytes);
-      if(!info)throw new Error("File disappeared during scan");
+      let info;try{info=await fingerprint(file,limits.maxFileBytes);}catch(error){if(capture&&(["ENOENT","ENOTDIR"].includes(error.code)||/^File changed while /.test(error.message)))throw changed([relative]);throw error;}
+      if(!info)throw capture?changed([relative]):new Error("File disappeared during scan: "+relative);
       bytes+=info.size;if(bytes>limits.maxBytes)throw new Error("Managed workspace logical budget exceeded");
       entries[relative]=info;
     }
   }
   await visit(root);
-  return {entries:ordered(entries),bytes,count:Object.keys(entries).length,skipped,digest:manifestDigest(entries)};
+  return {entries:ordered(entries),bytes,count:Object.keys(entries).length,skipped,digest:manifestDigest(entries),...(capture?{policy:capture.policy}:{})};
 }
 export function diffManifests(before,after){
   const changes=[];
@@ -102,12 +110,13 @@ export async function writeJsonAtomic(file,value){
   try{await handle.writeFile(JSON.stringify(value)+"\n");await handle.sync();}finally{await handle.close();}
   try{await rename(temp,file);}catch(e){await unlink(temp).catch(()=>{});throw e;}
 }
-export async function provisionFileWorkspace({source,destination,limits=DEFAULT_LIMITS,allowCopy=false,clone=cloneFilesStrict}){
+async function provisionOnce({source,destination,limits,allowCopy,clone,onProgress}){
   source=await exactRoot(source);
   const parent=await exactRoot(path.dirname(destination));
   destination=path.join(parent,path.basename(destination));
   if(inside(source,destination)||inside(destination,source))throw new Error("Workspace must be outside original project");
-  const baseline=await scanFiles(source,limits);
+  onProgress({phase:"inventory"});
+  const baseline=await scanFiles(source,limits,{capturePolicy:true});
   const space=await statfs(parent,{bigint:true});
   await mkdir(destination,{mode:0o700});
   let mode="cow";
@@ -115,11 +124,19 @@ export async function provisionFileWorkspace({source,destination,limits=DEFAULT_
     const pairs=[];
     for(const relative of Object.keys(baseline.entries)){
       const from=await targetPath(source,relative),to=await targetPath(destination,relative,{parents:true});
-      if(!equal(await fingerprint(from,limits.maxFileBytes),baseline.entries[relative]))throw new Error("Source changed during provisioning: "+relative);
+      const stat=await optionalStat(from);
+      if(!stat?.isFile()||stat.isSymbolicLink())throw changed([relative]);
       pairs.push({source:from,destination:to});
     }
+    onProgress({phase:"cloning",files:baseline.count,bytes:baseline.bytes});
     try{await clone(pairs);}
     catch(error){
+      // A clone error can also mean the source disappeared, not lack of CoW.
+      // Only inspect the source again on this exceptional path.
+      for(const relative of Object.keys(baseline.entries)){
+        try{if(!equal(await fingerprint(await targetPath(source,relative),limits.maxFileBytes),baseline.entries[relative]))throw changed([relative]);}
+        catch(failure){if(failure.code==="SNAPSHOT_SOURCE_CHANGED")throw failure;if(["ENOENT","ENOTDIR"].includes(failure.code)||/^File changed while /.test(failure.message))throw changed([relative]);throw failure;}
+      }
       if(!allowCopy)throw new Error("Copy-on-Write unavailable. Enable bounded physical copy locally to allow fallback.",{cause:error});
       if(BigInt(baseline.bytes)>space.bavail*space.bsize)throw new Error("Not enough free space for physical copy");
       // Only remove files made inside the new, private destination.
@@ -128,11 +145,24 @@ export async function provisionFileWorkspace({source,destination,limits=DEFAULT_
       mode="copy";
     }
     for(const relative of Object.keys(baseline.entries))await chmod(await targetPath(destination,relative),baseline.entries[relative].mode);
-    const actual=await scanFiles(destination,limits);
-    const sourceAfter=await scanFiles(source,limits);
-    if(actual.digest!==baseline.digest||sourceAfter.digest!==baseline.digest)throw new Error("Source or snapshot changed while preparing workspace; retry");
+    onProgress({phase:"verifying",files:baseline.count,bytes:baseline.bytes});
+    // Validate the captured bytes against the original manifest. The source
+    // is allowed to advance after capture; integration checks changed paths.
+    const actual=await scanFiles(destination,limits,{rejectLinks:true,snapshotPolicy:baseline.policy});
+    if(actual.digest!==baseline.digest)throw changed(diffManifests(baseline.entries,actual.entries).slice(0,12).map(c=>c.file));
     return {source,destination,baseline,mode,physicalBytes:null};
   }catch(error){await rm(destination,{recursive:true,force:true});throw error;}
+}
+export async function provisionFileWorkspace({source,destination,limits=DEFAULT_LIMITS,allowCopy=false,clone=cloneFilesStrict,maxAttempts=3,onProgress=()=>{}}){
+  if(!Number.isInteger(maxAttempts)||maxAttempts<1||maxAttempts>3)throw new Error("Invalid snapshot retry limit");
+  for(let attempt=1;attempt<=maxAttempts;attempt++){
+    try{return await provisionOnce({source,destination,limits,allowCopy,clone,onProgress:status=>onProgress({...status,attempt,maxAttempts})});}
+    catch(error){
+      if(error.code!=="SNAPSHOT_SOURCE_CHANGED"||attempt===maxAttempts)throw error;
+      onProgress({phase:"retrying",attempt,maxAttempts,paths:error.paths??[]});
+      await delay(150*attempt);
+    }
+  }
 }
 // Integrations are optimistic, file-granular transactions. A durable journal
 // outside the project preserves originals and permits explicit crash recovery.
@@ -158,7 +188,9 @@ async function installFile(fromRoot,toRoot,relative,expected,limits,expectedDest
 }
 export async function inspectChangePlan({source,workspace,baseline,limits=DEFAULT_LIMITS}){
   await exactRoot(source);await exactRoot(workspace);
-  const current=await scanFiles(workspace,limits,{rejectLinks:true});
+  const current=await scanFiles(workspace,limits,{rejectLinks:true,snapshotPolicy:baseline.policy});
+  const frozen=baseline.policy?createPolicyMatcher(baseline.policy):null;
+  for(const name of Object.keys(baseline.entries))if(excludedByPolicy(name,limits)||frozen?.excluded(name,false))throw new Error("Snapshot policy conflicts with its original manifest: "+name);
   const changes=diffManifests(baseline.entries,current.entries);
   if(changes.length>1000)throw new Error("Too many changed files for one integration (limit 1000)");
   const conflicts=[];
@@ -171,7 +203,7 @@ export async function inspectChangePlan({source,workspace,baseline,limits=DEFAUL
 export async function previewFileChange({source,workspace,baseline,relative,limits=DEFAULT_LIMITS}){
   await exactRoot(source);await exactRoot(workspace);
   const file=safeFilePath(relative);
-  if(excludedByPolicy(file,limits))throw new Error("File excluded by local policy");
+  if(excludedByPolicy(file,limits)||baseline.policy&&createPolicyMatcher(baseline.policy).excluded(file,false))throw new Error("File excluded by local policy");
   const before=Object.hasOwn(baseline.entries,file)?baseline.entries[file]:null;
   const after=await currentAt(workspace,file,limits);
   if(equal(before,after))throw new Error("File is unchanged");
