@@ -45,7 +45,7 @@ export function normalizeToolError(error, { operation = null } = {}) {
   return payload;
 }
 
-export async function typedToolResponse(task, { operation = null, isError = null } = {}) {
+export async function typedToolResponse(task, { operation = null, isError = null, compactText = false } = {}) {
   try {
     const value = await task();
     const payload = value && typeof value === "object" && !Array.isArray(value)
@@ -53,7 +53,7 @@ export async function typedToolResponse(task, { operation = null, isError = null
       : { value, surfaceVersion: PUBLIC_SURFACE_VERSION };
     const failed = typeof isError === "function" ? Boolean(isError(payload)) : payload?.status === "failed" || payload?.status === "error";
     return {
-      content: [{ type: "text", text: JSON.stringify(payload) }],
+      content: [{ type: "text", text: compactText&&!failed ? "Dashboard state is available in structuredContent." : JSON.stringify(payload) }],
       structuredContent: payload,
       isError: failed,
     };

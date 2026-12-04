@@ -2,6 +2,7 @@ import path from "node:path";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { realpath } from "node:fs/promises";
 import { createRequire } from "node:module";
+import { dashboardDelta } from "./team-dashboard-delta.mjs";
 import { teamIdentity } from "./team-sessions.mjs";
 import { TEAM_TEMPLATE_NAMES } from "./team-templates.mjs";
 import { typedToolResponse } from "./tool-errors.mjs";
@@ -17,6 +18,8 @@ const body=z.string().min(1).max(8000);
 const teamField={teamId:ref};
 const evidenceSpec=z.object({criterionId:ref,note:body}).strict();
 const evidenceBatch=z.array(evidenceSpec).min(1).max(24);
+const versionHash=z.string().regex(/^[a-f0-9]{64}$/);
+const knownVersions=z.object({sections:z.record(z.enum(["team","members","setup","capacity","detail","modelTurnStarted"]),versionHash),tasks:z.record(ref,versionHash).refine(v=>Object.keys(v).length<=256)}).strict();
 const taskSpec=z.object({title:label,brief:body,mode:z.enum(["readonly","write"]),criteria:z.array(z.string().min(1).max(240)).max(24).default([])}).strict();
 export const TEAM_TOOL_NAMES=Object.freeze(["team.create","team.join","team.status","team.tasks","team.claim","team.submit","team.review","team.memory","team.messages","team.dashboard","team.control","team.inspect","team.scan","team.integrate","team.performance"]);
 const uri="ui://rootbound/teams-v2.html";
@@ -285,7 +288,7 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
   function register(server) {
     function tool(name,description,schema,fn,readOnly=false,meta=null) {
       server.registerTool(name,{description,inputSchema:schema,annotations:{readOnlyHint:readOnly,destructiveHint:!readOnly,idempotentHint:false,openWorldHint:false},...(meta?{_meta:meta}:{})},
-        (args,ctx)=>typedToolResponse(()=>measured(name==="team.dashboard"?"dashboard":name==="team.claim"?"provision":"control",async()=>fn(await identity(ctx),args,ctx)),{operation:name}));
+        (args,ctx)=>typedToolResponse(()=>measured(name==="team.dashboard"?"dashboard":name==="team.claim"?"provision":"control",async()=>fn(await identity(ctx),args,ctx)),{operation:name,compactText:name==="team.dashboard"}));
     }
     const obj=fields=>z.object(fields).strict();
     tool("team.create","Create a persistent model-free team for an already authorized project, optionally with up to 16 independent tasks in one transaction. The widget generates invitations; agents claim their exact task and automatic workspaces are created on demand.",obj({name:label,projectRef,memberName:label,tasks:z.array(taskSpec).max(16).default([])}),async(who,args)=>{
@@ -371,7 +374,7 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
       await dashboardAccess(who,teamId);teams.assertLeader(who,teamId);
       return {performance:teamPerformance?.snapshot()??null,pool:poolSnapshot(),scheduler:commandCapacity()};
     },true,interactiveMeta);
-    tool("team.dashboard","Refresh the Teams widget from coordination state only. Does not launch model or authority processes.",obj({...teamField,after:z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),taskId:ref.optional()}),async(who,{teamId,after,taskId})=>dashboard(who,teamId,{after:after??null,taskId:taskId??null}),true,appMeta);
+    tool("team.dashboard","Refresh the Teams widget from coordination state only. Does not launch model or authority processes.",obj({...teamField,after:z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),taskId:ref.optional(),known:knownVersions.optional()}),async(who,{teamId,after,taskId,known})=>dashboardDelta(await dashboard(who,teamId,{after:after??null,taskId:taskId??null}),known),true,appMeta);
     tool("team.inspect","Read task brief, criteria, evidence, blockers and submission. Optionally inspect actual Git changes in the authorized worker workspace. No merge or write.",obj({...teamField,taskId:ref,gitEvidence:z.boolean().default(false),file:z.string().min(1).max(4096).optional()}),async(who,{teamId,taskId,gitEvidence,file})=>{
       await dashboardAccess(who,teamId);
       const item=teams.detail(who,teamId,taskId);

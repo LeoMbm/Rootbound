@@ -103,6 +103,8 @@ try{
   const before=authorityCalls;
   const snapshot=await ok("leader","team.dashboard",{teamId,taskId:readonlyId});
   assert.equal(authorityCalls,before,"dashboard refresh must not launch authority resolution");
+  const unchanged=await ok("leader","team.dashboard",{teamId,taskId:readonlyId,after:snapshot.nextCursor,known:snapshot.versions});
+  assert.equal(unchanged.delta,true);assert.deepEqual(unchanged.patch,{});
   const criterionId=snapshot.detail.criteria[0].id;
   await bad("worker7","team.control",{teamId,taskId:readonlyId,action:"report",criterionId,note:"wrong owner"});
   await ok("worker8","team.control",{teamId,taskId:readonlyId,action:"report",criterionId,note:"A finding"});
@@ -141,6 +143,7 @@ try{
   grants=[];
   await bad("leader","team.status",{teamId});
   await bad("leader","team.dashboard",{teamId});
+  await bad("leader","team.dashboard",{teamId,known:snapshot.versions});
   assert.deepEqual((await ok("leader","team.status",{})).teams,[]);
 }finally{
   for(const client of clients)await client.close().catch(()=>{});

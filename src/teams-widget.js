@@ -8,7 +8,7 @@
   const panel=(title,...n)=>box("panel",el("h2",title),...n);
   const muted=text=>el("p",text,"muted"),empty=text=>el("p",text,"empty");
   const time=t=>t?new Date(t).toLocaleTimeString([],{hour:"2-digit",minute:"2-digit",second:"2-digit"}):"—";
-  let data=null,events=[],cursor=0,selected=null,detail=null,gitInfo=null,filePreview=null,scanInfo=null,tab="overview",form=null,activityFilter="all",newEvents=0;
+  let data=null,events=[],cursor=0,selected=null,detail=null,gitInfo=null,filePreview=null,scanInfo=null,performanceInfo=null,tab="overview",form=null,activityFilter="all",newEvents=0;
   let ready=false,legacy=false,closed=false,paused=false,busy=false,writing=false,refreshQueued=false,intersecting=true,timer=null,failures=0,errorText="",mode="inline",modes=[],sequence=0;
   const pending=new Map(),active=new Set(["starting","running","stopping"]);
   const views=[["overview","Overview"],["tasks","Tasks"],["activity","Activity"],["review","Review"],["dependencies","Dependencies"],["resources","Resources"]];
@@ -51,14 +51,26 @@
     timer=setTimeout(()=>refresh(),failures?Math.min(60000,5000*2**failures):working?5000:15000);
   }
   function ingest(payload,reset=false){
+    if(payload?.delta){
+      if(!data?.team||data.team.id!==payload.teamId){if(data)data.versions=null;throw new Error("Dashboard delta has no matching initial state");}
+      const p=payload.patch||{};
+      const changes=Object.keys(p).length>0;
+      const tasks=new Map(data.tasks.map(t=>[t.id,t]));
+      for(const id of p.taskRemovals||[])tasks.delete(id);
+      for(const task of p.taskUpserts||[])tasks.set(task.id,task);
+      const {taskUpserts,taskRemovals,taskOrder,...sections}=p;
+      payload={...data,...sections,tasks:taskOrder?taskOrder.map(id=>tasks.get(id)).filter(Boolean):[...tasks.values()],versions:payload.versions,events:payload.events,nextCursor:payload.nextCursor,hasMore:payload.hasMore,at:payload.at};
+      if(!changes&&!payload.events?.length){data=payload;connection();return;}
+    }
     if(!payload?.team){data=payload;events=[];cursor=0;selected=null;detail=null;render(true);return;}
     const changed=data?.team?.id!==payload.team.id;
-    if(changed||reset){events=[];cursor=0;selected=null;detail=null;gitInfo=null;filePreview=null;scanInfo=null;form=null;newEvents=0;}
+    if(changed||reset){events=[];cursor=0;selected=null;detail=null;gitInfo=null;filePreview=null;scanInfo=null;performanceInfo=null;form=null;newEvents=0;}
     data={...payload,tasks:payload.tasks||[],members:payload.members||[]};
     const known=new Set(events.map(e=>e.seq));
     for(const e of payload.events||[])if(!known.has(e.seq)){events.push(e);known.add(e.seq);if(!changed&&!reset&&tab!=="activity"&&["joined","blocked","submitted","transferred","changes_requested","provisioning_failed","provisioning_ready"].includes(e.kind))newEvents++;}
     events.sort((a,b)=>a.seq-b.seq);events=events.slice(-250);cursor=Math.max(cursor,payload.nextCursor||0);
     if(payload.detail?.id===selected)detail=payload.detail;
+    else if(payload.detail===null)detail=null;
     if(selected&&!data.tasks.some(t=>t.id===selected)){selected=null;detail=null;}
     if(selected&&data.tasks.find(t=>t.id===selected)?.workspaceAuthorized===false){detail=null;gitInfo=null;}
     render(changed||reset);
@@ -70,7 +82,7 @@
     try{
       let more=true;
       for(let i=0;more&&i<4;i++){
-        const result=await call("team.dashboard",{teamId,after:cursor,...(selected?{taskId:selected}:{})});
+        const result=await call("team.dashboard",{teamId,after:cursor,...(selected?{taskId:selected}:{}),...(data.versions?{known:data.versions}:{})});
         if(closed||data?.team?.id!==teamId)return;
         ingest(result);more=result.hasMore;
       }
@@ -95,7 +107,7 @@
     const p=provisioning(t);
     if(p){if(p.message)n.append(el("p",p.message,"amber"));else if(p.phase)n.append(muted(p.phase+(p.attempt?" · attempt "+p.attempt+"/"+(p.maxAttempts||3):"")));if(p.paths?.length)n.append(muted(p.paths.join(" · ")));}
     if(t.waitingFor?.length)n.append(muted("Waiting for "+t.waitingFor.map(id=>data.tasks.find(x=>x.id===id)?.title||id).join(", ")));
-    if(t.operation)n.append(muted("Tool request: "+(t.operation.label||t.operation.tool)));return n;
+    if(t.operation)n.append(muted((t.operation.phase==="queued"?"Queued: ":"Tool request: ")+(t.operation.label||t.operation.tool)));return n;
   }
   function overview(){
     const attention=data.tasks.filter(attentionNeeded);
@@ -268,7 +280,7 @@
   function invites(){
     const n=panel("Invite workers",muted("Open a new ChatGPT conversation for each task. The prompt contains the exact team and task IDs, so no task can be chosen by mistake."));
     for(const task of data.tasks.filter(t=>t.state==="pending")){
-      const prompt="Use Rootbound Teams. Join team "+data.team.id+" as "+(task.assignee||task.title.slice(0,60)+" "+task.id.slice(0,6))+". Claim task "+task.id+" without selecting a workspace manually. Read its full brief and criteria using team.inspect. Execute only the assigned task, report evidence with team.control, and submit with team.submit. For managed file work, do not initialize Git or commit. Never modify the original project.";
+      const prompt="Use Rootbound Teams. Join team "+data.team.id+" as "+(task.assignee||task.title.slice(0,60)+" "+task.id.slice(0,6))+". Use team.join with claimTaskId "+task.id+" to join and claim that exact task together, without selecting a workspace manually. Read the brief and criteria returned by the claim. Execute only the assigned task, use report_batch or submit evidence in team.submit. For managed file work, do not initialize Git or commit. Never modify the original project.";
       const area=el("textarea");area.value=prompt;area.readOnly=true;area.setAttribute("aria-label","Invite prompt for "+task.title);
       const copy=btn("Copy prompt",async()=>{try{await navigator.clipboard.writeText(prompt);copy.textContent="Copied";}catch{area.focus();area.select();copy.textContent="Selected · copy manually";}});
       n.append(item(el("h3",task.title),muted(task.mode==="write"?"Automatic isolated workspace when locally enabled":"Read-only · no extra workspace"),area,copy));
@@ -292,12 +304,23 @@
       n.append(btn("Add future exclusion",()=>openForm({kind:"exclude_future",taskId:data.tasks[0].id,summary:"This only changes future snapshots. Confirm the relative artifact path."})));
       if(form?.kind==="exclude_future")n.append(formView());
     }
-    if(data.capacity?.buffered){const b=data.capacity.buffered;n.append(muted("Runtime buffered commands: "+b.active+"/"+b.concurrency+" active · "+b.queued+"/"+b.queueLimit+" queued"));}
+    if(data.capacity?.buffered){const b=data.capacity.buffered;n.append(muted("Execution: "+b.active+"/"+b.concurrency+" active · "+b.queued+"/"+b.queueLimit+" queued"+(b.longActive!=null?" · "+b.longActive+" long · "+b.reservedReads+" reserved reads":"")));}
+    if(data.capacity?.provisioning){const p=data.capacity.provisioning;n.append(muted("Snapshot captures: "+p.active+"/"+p.concurrency+" · "+p.queued+" queued"));}
     for(const t of data.tasks.filter(t=>t.workspace)){
       const line=item(row(group(el("h3",t.title),muted(t.mode==="readonly"?"Original checkout · read-only":t.managed?"Managed "+(t.managed.mode||"snapshot")+" · "+t.managed.status:t.branch||t.workspace)),status(t)));
       for(const c of t.commands||[])line.append(muted(c.id+" · "+c.status+(c.exitCode!=null?" · exit "+c.exitCode:"")));n.append(line);
     }
     if(data.team.role==="leader"){
+      n.append(btn("Performance inspector",async()=>{try{const id=data.team.id;const result=await call("team.performance",{teamId:id});if(data?.team?.id===id){performanceInfo=result;render(true);}}catch(e){notice(e.message);}}));
+      if(performanceInfo){
+        const p=performanceInfo.performance,pool=performanceInfo.pool;
+        const pane=panel("Performance · local runtime",muted(p?.scope||"No profiling data available"));
+        if(pool)pane.append(muted("Executor roots "+pool.roots+"/"+pool.limit+" · created "+pool.created+" · evictions "+pool.evictions+" · waiting "+pool.waiting));
+        if(p?.process)pane.append(muted("Node RSS "+(p.process.rssBytes/1048576).toFixed(1)+" MiB · mean CPU "+p.process.cpuMeanPercent+"% · event loop p95 "+(p.process.eventLoopP95Ms??"—")+" ms"));
+        for(const [stage,m] of Object.entries(p?.stages||{}))pane.append(row(group(el("b",stage),muted(m.count+" observations · "+m.sampleCount+" recent samples")),muted("p50 "+m.p50+" · p95 "+m.p95+" · p99 "+m.p99+" ms")));
+        pane.append(muted("Stages can overlap. Values do not sum to end-to-end ChatGPT latency."));
+        n.append(pane);
+      }
       const scan=async kind=>{
         try{const teamId=data.team.id;const result=await call("team.scan",{teamId,kind});if(data?.team?.id===teamId){scanInfo=result;render(true);}}
         catch(e){notice(e.message);}
