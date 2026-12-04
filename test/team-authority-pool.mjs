@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
-import { mkdtemp,mkdir,rm } from "node:fs/promises";
+import { mkdtemp,mkdir,rm,realpath } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { createTeamAuthorityPool } from "../src/team-authority-pool.mjs";
 const dir=await mkdtemp(path.join(os.tmpdir(),"rootbound-pool-"));
 try {
-  const roots=await Promise.all(Array.from({length:8},async(_,i)=>{const p=path.join(dir,String(i));await mkdir(p);return p;}));
+  const roots=await Promise.all(Array.from({length:8},async(_,i)=>{const p=path.join(dir,String(i));await mkdir(p);return await realpath(p);}));
   let active=0,peak=0,created=0,closed=0;
   let unblock; const gate=new Promise(resolve=>{unblock=resolve;});
   let reached; const four=new Promise(resolve=>{reached=resolve;});
@@ -35,7 +35,7 @@ try {
     async exec(){return cwd;},async close(){if(cwd===roots[0]){enterClose();await closingGate;}},
   })});
   await hot.exec({cwd:roots[0]});await hot.exec({cwd:roots[1]});
-  const replacement=hot.exec({cwd:roots[2]});await enteredClose;
+  const replacement=hot.exec({cwd:roots[2]});await boundedWait(enteredClose,"Eviction did not begin");
   try{
     assert.equal(await Promise.race([hot.exec({cwd:roots[1]}),new Promise((_,reject)=>{const t=setTimeout(()=>reject(new Error("Hot root blocked by unrelated eviction")),1000);t.unref();})]),roots[1]);
   }finally{releaseClose();await replacement;await hot.close();}
@@ -46,9 +46,11 @@ try {
     starts++;if(cwd===roots[1]){enterStart();await gateStart;}return {async exec(){return cwd;},async close(){}};
   }});
   await cold.exec({cwd:roots[0]});
-  const c1=cold.exec({cwd:roots[1]}),c2=cold.exec({cwd:roots[1]});await enteredStart;
-  try{assert.equal(await cold.exec({cwd:roots[0]}),roots[0]);}
+  const c1=cold.exec({cwd:roots[1]}),c2=cold.exec({cwd:roots[1]});await boundedWait(enteredStart,"Cold start did not begin");
+  try{assert.equal(await boundedWait(cold.exec({cwd:roots[0]}),"Hot root blocked by cold start"),roots[0]);}
   finally{releaseStart();await Promise.all([c1,c2]);await cold.close();}
   assert.equal(starts,2);
 } finally {await rm(dir,{recursive:true,force:true});}
 console.log("team-authority-pool: ok");
+
+async function boundedWait(promise,message){let timer;try{return await Promise.race([promise,new Promise((_,reject)=>{timer=setTimeout(()=>reject(new Error(message)),3000);})]);}finally{clearTimeout(timer);}}
