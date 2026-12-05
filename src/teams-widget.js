@@ -34,6 +34,7 @@
   function connection(){
     $("connection").textContent=data?.team?(errorText?"Refresh needs attention":paused?"Updates paused":busy?"Refreshing…":"Snapshot · "+time(data.at))+" · "+data.team.role:"Choose a team";
     $("refresh").disabled=busy||!data?.team||!(ready||legacy);
+    $("teams").disabled=writing||launching||busy||!(ready||legacy);
     $("pause").disabled=!data?.team||!(ready||legacy);$("pause").textContent=paused?"Resume":"Pause";
   }
   function hostContext(ctx={}){
@@ -65,7 +66,7 @@
       payload={...data,...sections,tasks:taskOrder?taskOrder.map(id=>tasks.get(id)).filter(Boolean):[...tasks.values()],versions:payload.versions,events:payload.events,nextCursor:payload.nextCursor,hasMore:payload.hasMore,at:payload.at};
       if(!changes&&!payload.events?.length){data=payload;connection();return;}
     }
-    if(!payload?.team){data=payload;events=[];cursor=0;selected=null;detail=null;render(true);return;}
+    if(!payload?.team){data=payload;events=[];cursor=0;selected=null;detail=null;libraryData=null;libraryForm=null;libraryProfile=null;libraryError="";launchSelection.clear();launchRecovery=null;launchNote="";cancelSelection=null;stopQueueConfirm=false;render(true);return;}
     const changed=data?.team?.id!==payload.team.id;
     if(changed||reset){launchSelection.clear();cancelSelection=null;launchNote="";launchRecovery=null;pauseLaunch=false;stopQueueConfirm=false;libraryData=null;libraryForm=null;libraryProfile=null;libraryError="";events=[];cursor=0;selected=null;detail=null;gitInfo=null;filePreview=null;scanInfo=null;performanceInfo=null;form=null;newEvents=0;}
     data={...payload,tasks:payload.tasks||[],members:payload.members||[]};
@@ -337,7 +338,7 @@
     return box("stack",area,copy);
   }
   function manualInvite(task){
-    return "Use Rootbound Teams. Join team "+data.team.id+" as "+(task.assignee||task.title.slice(0,60)+" "+task.id.slice(0,6))+". Use team.join with claimTaskId "+task.id+" to claim that exact task together. Read the brief and criteria returned by the claim. Execute only the assigned task, report evidence and submit. Never modify the original project or integrate changes.";
+    return "Use Rootbound Teams. Join team "+data.team.id+" as "+(task.assignee||task.title.slice(0,60)+" "+task.id.slice(0,6))+". Use team.join with claimTaskId "+task.id+" to claim that exact task together. Read the brief, criteria and any agentProfile returned by the claim. Execute only the assigned task, report evidence and submit. Never modify the original project or integrate changes.";
   }
   function setQueue(queue){if(data?.setup)data.setup={...data.setup,launchQueue:queue};}
   function updateLaunch(taskId,launch){
@@ -347,7 +348,7 @@
     if(launching||writing||closed||!ready||!nativeMessage||data?.team?.role!=="leader")return;
     if(!resume&&(!taskIds.length||taskIds.length>4||(launchMode==="draft"&&taskIds.length!==1)))return;
     const teamId=data.team.id;launching=true;writing=true;pauseLaunch=false;clearTimeout(timer);
-    let queue=resume,acknowledged=0;
+    let queue=resume;
     launchNote="Preparing launch queue…";render(true);
     try{
       if(!queue)queue=await call("team.launch",{teamId,action:"batch_start",taskIds,mode:launchMode,confirmed:true});
@@ -382,7 +383,8 @@
         if(outcome==="uncertain"&&queue.state==="reconcile"){
           launchNote="Delivery uncertain. Remaining tasks were not launched. Refresh and reconcile before retrying.";render(true);break;
         }
-        acknowledged++;launchSelection.delete(taskId);
+        const acknowledged=queue.items.filter(item=>["sent","draft","joined","claimed"].includes(item.state)).length;
+        launchSelection.delete(taskId);
         launchNote=acknowledged+"/"+queue.items.length+" host requests acknowledged. Waiting for actual worker claims.";render(true);
         if(queue.mode==="draft")break;
       }
@@ -405,7 +407,7 @@
     const n=panel("Launch queue",muted(queue.nextIndex+" of "+queue.items.length+" dispatch attempts prepared · "+queue.state));
     for(const entry of queue.items){
       const title=data.tasks.find(t=>t.id===entry.taskId)?.title||"Task";
-      n.append(row(group(el("strong",title),muted(entry.skipped||"")),el("span",entry.state==="queued"?"Not sent":entry.state==="skipped"?"Skipped":entry.state==="superseded"?"Invitation replaced":launchLabel(entry.state),"status "+(entry.state==="claimed"?"green":entry.state==="uncertain"?"amber":"muted"))));
+      n.append(row(group(el("strong",title),muted(entry.skipped||"")),el("span",entry.state==="queued"?(queue.state==="stopped"?"Discarded":"Not sent"):entry.state==="skipped"?"Skipped":entry.state==="superseded"?"Invitation replaced":launchLabel(entry.state),"status "+(entry.state==="claimed"?"green":entry.state==="uncertain"?"amber":"muted"))));
     }
     if(launching){
       const pause=btn(pauseLaunch?"Pausing after this request…":"Pause after current request",()=>{pauseLaunch=true;render(true);});pause.disabled=pauseLaunch;n.append(pause);
@@ -542,7 +544,7 @@
       if(closed||data?.team?.id!==teamId)return;
       libraryForm=null;libraryData=null;
       if(response.team){tab="overview";ingest(response,true);}
-      else{await refresh(true);await loadLibrary();}
+      else{writing=false;await refresh(true);await loadLibrary();}
     }catch(error){libraryError=error.message;}
     finally{writing=false;render(true);schedule();if(!libraryData&&tab==="library"&&!libraryError)void loadLibrary();}
   }
@@ -581,7 +583,7 @@
         const eligible=data.tasks.filter(t=>t.state==="pending"&&!reservationStates.has(t.launch?.state)&&t.mode===p.mode);
         if(eligible.length){
           const pick=el("select");for(const t of eligible){const o=el("option",t.title);o.value=t.id;pick.append(o);}
-          card.append(field("Apply to pending task",pick),btn("Apply profile",()=>libraryAction({action:"apply_profile",profileId:p.id,taskId:pick.value}),"primary"));
+          card.append(field("Apply to pending task",pick),btn("Apply profile",()=>libraryAction({action:"apply_profile",profileId:p.id,expectedVersion:p.version,taskId:pick.value}),"primary"));
         }else card.append(muted("No pending tasks with matching permissions."));
         card.append(btn(p.builtin?"Customize a copy":"Edit profile",()=>{libraryForm={kind:"profile",...p,...(p.builtin?{id:undefined,name:p.name+" copy"}:{})};render(true);}));
       }
@@ -666,6 +668,13 @@
     const nav=$("tabs");nav.replaceChildren();for(const [key,label] of views.filter(([key])=>!["invites","lab","library"].includes(key)||data.team.role==="leader")){const b=btn(key==="inbox"&&inboxEntries().length?label+" · "+inboxEntries().length:key==="activity"&&newEvents?label+" · "+newEvents:label,()=>{tab=key;form=null;libraryForm=null;if(key==="activity")newEvents=0;if(key==="review"&&data.tasks.find(t=>t.id===selected)?.state!=="submitted"){selected=null;detail=null;gitInfo=null;}render(true);if(key==="library"&&!libraryData&&!libraryBusy)void loadLibrary();});b.setAttribute("aria-selected",String(tab===key));nav.append(b);}
     body.append(mode==="pip"||tab==="overview"?overview():tab==="activity"?timeline():tab==="inbox"?inboxView():tab==="library"?libraryView():tab==="invites"?invites():tab==="lab"?labView():tab==="dependencies"?dependencies():tab==="resources"?resources():tasksView(tab==="review"));
   }
+  $("teams").addEventListener("click",async()=>{
+    if(writing||launching||busy)return;
+    const previous=data;writing=true;clearTimeout(timer);connection();
+    try{const result=await call("team.status",{});if(!closed&&data===previous){tab="overview";ingest(result,true);}}
+    catch(error){notice(error.message);}
+    finally{writing=false;connection();schedule();}
+  });
   $("refresh").addEventListener("click",()=>refresh(true));$("pause").addEventListener("click",()=>{paused=!paused;connection();if(paused)clearTimeout(timer);else refresh(true);});
   $("expand").addEventListener("click",()=>display(mode==="fullscreen"?"inline":"fullscreen"));$("pip").addEventListener("click",()=>display(mode==="pip"?"inline":"pip"));
   document.addEventListener("visibilitychange",()=>{if(document.hidden)clearTimeout(timer);else refresh();});

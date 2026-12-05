@@ -40,3 +40,11 @@ The launch provider boundary is in src/team-launch-provider.mjs. The persisted p
 ## Tests
 
 Run npm run test:teams:launcher for SQLite restart/receipt/race/recovery tests. The existing SDK tool test covers the actual MCP schema, app-only visibility, wrong scope/leader, concurrent native join and claimed dashboard delta. Chromium exercises the actual widget in an isolated iframe with a simulated host: four direct sends, editable draft with no model restriction, rejection/stop/recovery, unsupported-host manual fallback. Tests do not send real ChatGPT messages. The live host lab is distinct from CI.
+
+## Agent Experience P0
+
+The launcher now persists the selected ordered batch in SQLite. A widget interruption leaves the unsent portion ready to resume; a prepared but unacknowledged invitation blocks the queue until it is reconciled. The explicit resume action never repeats an existing launch. Discarding a queue affects only unsent entries. A paused queue is not an autonomous job. Launch diagnostics identify timeout/rejection/interruption without persisting raw host errors.
+
+Launcher Lab creates isolated 1- or 4-task read-only diagnostic teams on an already authorized project. Project tools are refused during the diagnostic task; the handshake and submission are actual Teams state. Reported launch-to-claim timings include host/model/transport latency, not proof of overlapping model generation. Use the Teams navigation to return to the original team.
+
+Agent Inbox derives unresolved items from current task state. Agent Monitor shows observed operation/task events and claim timings, not live model-thinking status. Agent Library contains six built-in profiles and editable custom profiles; mode must match existing task permissions, and applying a profile freezes its version in the task. Skills are descriptive guidance, not installed capabilities or extra privileges. Saved teams contain task structure, briefs, criteria, profile snapshots and dependencies (maximum 16 tasks); instantiation remaps dependencies to new IDs without copying files, results or old ownership. Profiles and templates are scoped to the saved connection and subject. Recheck project-specific briefs before reusing a saved team on another authorized project. Nothing selects a model automatically or introduces an autonomous runtime.

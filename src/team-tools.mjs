@@ -193,6 +193,7 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
     let acquired=false, observed=false, releaseExecution=null;
     const startedAt=Date.now();
     try {
+      if(teams.labInfo(who,task.team))throw new Error("Launcher diagnostic tasks use Teams coordination only; no project tools are permitted");
       if(!readonlyTools.has(name)&&!writeTools.has(name)) throw new Error("This tool is unavailable during an active Teams task; use the assigned workspace tools");
       if(args.bindingRef||args.rescueRef) throw new Error("Continuity bindings cannot be combined with a Teams task");
       const inspection=readonlyTools.has(name);
@@ -419,14 +420,14 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
     tool("team.library","Leader manages reusable instructional profiles and saved team structures. Profiles never change sandbox permissions or select a model. Saved teams contain task briefs, criteria and dependency structure, not results or workspaces.",z.discriminatedUnion("action",[
       obj({...teamField,action:z.literal("list")}),
       obj({...teamField,action:z.literal("save_profile"),profileId:ref.optional(),expectedVersion:z.number().int().min(1).optional(),name:label,mode:z.enum(["readonly","write"]),instructions:z.string().min(1).max(4000),skills:z.array(z.string().min(1).max(100)).max(12),confirmed:z.literal(true)}),
-      obj({...teamField,action:z.literal("apply_profile"),taskId:ref,profileId:z.string().min(1).max(100),confirmed:z.literal(true)}),
+      obj({...teamField,action:z.literal("apply_profile"),taskId:ref,profileId:z.string().min(1).max(100),expectedVersion:z.number().int().min(1).optional(),confirmed:z.literal(true)}),
       obj({...teamField,action:z.literal("save_team"),name:label,confirmed:z.literal(true)}),
       obj({...teamField,action:z.literal("instantiate"),templateId:ref,name:label,projectRef:projectRef.optional(),confirmed:z.literal(true)})
     ]),async(who,args)=>{
       await dashboardAccess(who,args.teamId);teams.assertLeader(who,args.teamId);
       if(args.action==="list")return teams.library(who,args.teamId);
       if(args.action==="save_profile")return teams.saveProfile(who,args.teamId,args);
-      if(args.action==="apply_profile")return exclusive(args.taskId,()=>teams.applyProfile(who,args.teamId,args.taskId,args.profileId));
+      if(args.action==="apply_profile")return exclusive(args.taskId,()=>teams.applyProfile(who,args.teamId,args.taskId,args.profileId,args.expectedVersion??null));
       if(args.action==="save_team")return teams.saveTeamTemplate(who,args.teamId,args.name);
       const target=await project(args.projectRef??teams.lookup(who,args.teamId).projectRef);
       const created=teams.create(who,{name:args.name,projectRef:target.projectRef,memberName:"Coordinator",savedTemplateId:args.templateId});

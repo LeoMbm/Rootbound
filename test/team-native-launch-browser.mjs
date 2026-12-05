@@ -22,6 +22,10 @@ async function fixture({capable=true,failAt=0,count=4}={}){
     try{
       assert.equal(args.teamId,teamId);
       if(name==="team.dashboard")return {structuredContent:snapshot(args)};
+      if(name==="team.library"){
+        const methods={list:()=>store.library(leader,teamId),save_profile:()=>store.saveProfile(leader,teamId,args),apply_profile:()=>store.applyProfile(leader,teamId,args.taskId,args.profileId,args.expectedVersion),save_team:()=>store.saveTeamTemplate(leader,teamId,args.name)};
+        return {structuredContent:methods[args.action]()};
+      }
       assert.equal(name,"team.launch");
       const {taskId,launchId}=args;
       const methods={
@@ -108,7 +112,7 @@ try{
     await failed.ui.getByText("Invitation invalidated. An old prompt cannot claim this task.",{exact:true}).waitFor();
     assert.equal(failed.store.launchStatus(leader,failed.teamId,task.id).state,"cancelled");
     await failed.ui.getByRole("button",{name:"Resume remaining agents",exact:true}).click();
-    await failed.ui.getByText("2/4 host requests acknowledged. Waiting for actual worker claims.",{exact:true}).waitFor();
+    await failed.ui.getByText("3/4 host requests acknowledged. Waiting for actual worker claims.",{exact:true}).waitFor();
     assert.equal(failed.messages.length,4);
     assert.equal(failed.store.launchBatch(leader,failed.teamId).state,"complete");
     assert.deepEqual(failed.errors,[]);
@@ -120,5 +124,27 @@ try{
     assert.ok((await legacy.ui.getByLabel("Invite prompt for "+legacy.tasks[0].title).inputValue()).includes(legacy.teamId));
     assert.equal(legacy.messages.length,0);assert.deepEqual(legacy.errors,[]);
   }finally{await legacy.close();}
-  console.log("team-native-launch-browser: ok (four sends, draft model choice, uncertainty recovery, unsupported host)");
+  const library=await fixture({count:1});
+  try{
+    await library.ui.getByRole("button",{name:"Agent Library",exact:true}).click();
+    await library.ui.getByRole("heading",{name:"Architect",exact:true}).waitFor();
+    await library.ui.getByRole("button",{name:"New profile",exact:true}).click();
+    await library.ui.getByLabel("Name",{exact:true}).fill("Research specialist");
+    await library.ui.getByLabel("Instructions",{exact:true}).fill("Inspect assigned files; report evidence.");
+    await library.ui.getByLabel("Skill labels (comma-separated)",{exact:true}).fill("research, verification");
+    await library.ui.getByRole("button",{name:"Save profile",exact:true}).click();
+    const card=library.ui.locator(".item").filter({has:library.ui.getByRole("heading",{name:"Research specialist",exact:true})});
+    await card.getByRole("button",{name:"Details",exact:true}).click();
+    await card.getByRole("button",{name:"Apply profile",exact:true}).click();
+    await library.ui.getByRole("button",{name:"Save current team",exact:true}).click();
+    await library.ui.getByLabel("Saved team name",{exact:true}).fill("Reusable research");
+    await library.ui.getByRole("button",{name:"Save team template",exact:true}).click();
+    await library.ui.getByRole("heading",{name:"Reusable research",exact:true}).waitFor();
+    assert.equal(library.store.detail(leader,library.teamId,library.tasks[0].id).agentProfile.name,"Research specialist");
+    await library.ui.getByRole("button",{name:"Launcher Lab",exact:true}).click();
+    await library.ui.getByText("Advertised by host",{exact:true}).waitFor();
+    await library.ui.getByRole("button",{name:"Create 1-agent lab",exact:true}).waitFor();
+    assert.deepEqual(library.errors,[]);
+  }finally{await library.close();}
+  console.log("team-native-launch-browser: ok (four sends, draft, recovery, queue resume, unsupported host, profiles and saved teams)");
 }finally{await browser?.close();}

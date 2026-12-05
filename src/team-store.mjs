@@ -369,7 +369,7 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
     create(identity, { name, projectRef, memberName, tasks = [], labSize = null, savedTemplateId = null }) {
       return tx(() => {
         const existing=query("SELECT * FROM teams WHERE scope=? AND name=?",identity.scope,bounded(name,120));
-        if(existing){if(existing.leader!==identity.session||existing.project_ref!==projectRef)fail("Team name already exists");return snapshot(identity,existing.id);}
+        if(existing){if(savedTemplateId||labSize!==null||existing.leader!==identity.session||existing.project_ref!==projectRef)fail("Team name already exists; choose a fresh name");return snapshot(identity,existing.id);}
         const ref = id();
         run("INSERT INTO teams VALUES(?,?,?,?,?,?)", ref, identity.scope, bounded(name,120), projectRef, identity.session, now());
         run("INSERT INTO members(team,session,name,seen) VALUES(?,?,?,?)", ref, identity.session, bounded(memberName,80), now());
@@ -431,12 +431,13 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
         return {id:profileId,version:1,builtin:false,...value};
       });
     },
-    applyProfile(identity,ref,taskId,profileId){
+    applyProfile(identity,ref,taskId,profileId,expectedVersion=null){
       return tx(()=>{
         member(identity,ref,true,false);const item=task(ref,taskId);
         if(item.state!=="pending"||isReservedLaunch(launchFor(taskId)?.state))fail("Apply profiles before launch or claim");
         const profile=this.library(identity,ref).profiles.find(p=>p.id===profileId);
         if(!profile)fail("Profile not found");
+        if(expectedVersion!==null&&profile.version!==expectedVersion)fail("Profile version changed; refresh the library");
         if(profile.mode!==item.mode)fail("Profile mode must match task permissions");
         run("UPDATE tasks SET agent_profile=? WHERE id=?",JSON.stringify(profile),taskId);
         event(identity,ref,"profile_applied",{taskId});
