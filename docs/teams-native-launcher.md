@@ -1,0 +1,42 @@
+# Native Agent Launcher (experimental)
+
+The launcher uses the official [OpenAI MCP extensions specification](https://github.com/openai/mcp-extensions/blob/main/docs/spec.md#ui-message-extensions). It never requests a model directly, uses credentials, drives the browser DOM or invokes a private ChatGPT API. Native Chat and Teams Performance V2 remain model-free on the Rootbound side.
+
+## Model choice
+
+Rootbound does not impose Instant or select a specific GPT model. The documented message extension has no model or reasoning-effort field. **Launch agent / Launch selected** requests a new conversation and sends the exact invitation using the host's available default. **Choose model in draft** opens an editable draft with the exact same invitation, without sending it. Select any model or reasoning effort offered by your ChatGPT account and then send. Draft launch is single-task only. Model availability, quotas and actual generation are governed by ChatGPT, not Rootbound. We do not claim unlimited usage or automatic per-agent model selection.
+
+## Usage and lab
+
+1. In a saved, scoped Rootbound connection in ChatGPT Desktop, create a disposable Teams team containing one read-only task. Open its Control Center and choose Launch agents.
+2. Confirm that native messaging is advertised. Click Launch agent. Verify that a separate conversation receives the exact invitation and calls Rootbound team.join with the matching launchId and taskId. A host acknowledgement alone is not a pass.
+3. Verify that the worker claims and submits, with no writes to the original project. Test a new single-task draft, choose a different available ChatGPT model or reasoning effort, send and verify its separate claim.
+4. Create an independent team with four comparable read-only tasks. Select up to four and click Launch selected. Verify four separate actual claims and results, with no duplicates. Compare Performance Inspector metrics and observed time. Verify whether background conversations continue to work on that client.
+5. Interrupt a launch or close the widget. Reopen team status from the original leader conversation. Reserved invitations survive. Recover the exact invitation, or invalidate the old one after checking the original draft/chat. Do not retry blindly.
+6. Verify classic web/unsupported hosts expose manual invitations rather than invoking a host message. A host may advertise the extension while rejecting a particular target/send combination; Rootbound stops the batch on the first ambiguous response.
+
+The launcher sends up to four host requests sequentially per explicit click. It does not open four browser tabs itself, guarantee the widget stays alive during navigation, start models in the background, or guarantee simultaneous generations. Only actual worker claims establish that tasks started. The live Desktop acceptance lab is required before promotion from experimental.
+
+## Persistent state and recovery
+
+Every task has at most one current launch record in the existing Teams SQLite database, with a unique launchId, provider ID, delivery mode, attempt counter, worker name, hashed worker session and timestamps. Only a leader with current project access may prepare or invalidate an invitation. Preparation reserves an unassigned pending task whose dependencies are satisfied; the same task cannot be reserved twice. It does not grant filesystem access. An app-only tool records delivery receipts; these are not trusted evidence of model execution. The invite is correlated to the first actual worker conversation in the same scope using existing session metadata. The launchId is a correlation identifier, not authentication.
+
+States:
+- dispatching: reservation persisted before the host request; delivery unknown after interruption.
+- sent / draft: host acknowledged the request, not the worker's execution.
+- uncertain: timeout/rejection or ambiguous host response. Never automatically resend.
+- joined: actual worker handshake, exclusive task assignment; provisioning may still fail.
+- claimed: actual task claim and existing workspace authorization completed.
+- cancelled: invitation invalidated; late old launchId cannot claim a task.
+
+When the worker has joined, recover provisioning in that same conversation. Existing task release, leave, handoff and review mechanisms remain applicable. To retry an unjoined attempt, explicitly invalidate it, then create a fresh invitation; the old token is rejected. Cancellation does not delete a ChatGPT conversation or stop its generation. Team dependencies, ownership, permissions and workspace cleanup are not changed by delivery acknowledgements. Existing manual joins remain supported when no active launch reservation prevents the claim.
+
+The Control Center advertises a global entrypoint through documented tool metadata. It may appear in supported host navigation. The entrypoint accepts empty arguments and lists authorized teams. It **does not impersonate a leader in a different thread**. A separate global-entrypoint session without membership cannot manage an existing team; return to its original leader chat. No raw conversation IDs are stored, and reopening an arbitrary host thread is not claimed.
+
+## Future autonomous provider
+
+The launch provider boundary is in src/team-launch-provider.mjs. The persisted provider ID, mode, correlation ID, task identity and receipt/handshake separation are shared lifecycle concepts. Native delivery runs only in the authorized widget via the host message extension. A future autonomous provider would implement its own consent, model discovery/selection, authentication, process lifecycle, usage accounting and worker identity adapter, then reuse the existing scheduler, task ownership, review and workspace isolation. It must not simulate ChatGPT metadata or bypass the existing authority checks. No autonomous provider, OAuth flow, model transport, placeholder model list or hidden background execution is implemented or exposed in this release.
+
+## Tests
+
+Run npm run test:teams:launcher for SQLite restart/receipt/race/recovery tests. The existing SDK tool test covers the actual MCP schema, app-only visibility, wrong scope/leader, concurrent native join and claimed dashboard delta. Chromium exercises the actual widget in an isolated iframe with a simulated host: four direct sends, editable draft with no model restriction, rejection/stop/recovery, unsupported-host manual fallback. Tests do not send real ChatGPT messages. The live host lab is distinct from CI.
