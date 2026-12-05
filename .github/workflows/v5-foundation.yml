@@ -4,6 +4,12 @@ on:
   workflow_dispatch:
   pull_request:
     branches: [main, feat/rootbound-teams]
+  push:
+    branches: [feat/native-agent-launcher]
+    paths:
+      - "src/teams-widget.*"
+      - "test/team-*-browser.mjs"
+      - ".github/workflows/v5-foundation.yml"
 
 permissions:
   contents: read
@@ -76,5 +82,15 @@ jobs:
           node test/team-widget-browser.mjs
           node test/team-managed-widget-browser.mjs
           node test/team-native-launch-browser.mjs
+          node test/team-design-browser.mjs
         env:
           ROOTBOUND_PLAYWRIGHT_PATH: ${{ runner.temp }}/rootbound-ui/node_modules/playwright
+          ROOTBOUND_UI_SCREENSHOT_DIR: ${{ runner.temp }}/rootbound-ui/screenshots
+      - name: Upload Studio visual captures
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rootbound-studio-visuals
+          path: ${{ runner.temp }}/rootbound-ui/screenshots
+          if-no-files-found: warn
+          retention-days: 7

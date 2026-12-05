@@ -150,7 +150,7 @@ try{
   }finally{await interrupted.close();}
   const library=await fixture({count:1});
   try{
-    await library.ui.getByRole("button",{name:"Agent Library",exact:true}).click();
+    await library.ui.getByRole("button",{name:"Library",exact:true}).click();
     await library.ui.getByRole("heading",{name:"Architect",exact:true}).waitFor();
     await library.ui.getByRole("button",{name:"New profile",exact:true}).click();
     await library.ui.getByLabel("Name",{exact:true}).fill("Research specialist");
@@ -165,6 +165,7 @@ try{
     await library.ui.getByRole("button",{name:"Save team template",exact:true}).click();
     await library.ui.getByRole("heading",{name:"Reusable research",exact:true}).waitFor();
     assert.equal(library.store.detail(leader,library.teamId,library.tasks[0].id).agentProfile.name,"Research specialist");
+    await library.ui.locator("#more > summary").click();
     await library.ui.getByRole("button",{name:"Launcher Lab",exact:true}).click();
     await library.ui.getByText("Advertised by host",{exact:true}).waitFor();
     await library.ui.getByRole("button",{name:"Create 1-agent lab",exact:true}).waitFor();
