@@ -12,8 +12,9 @@
   let ready=false,legacy=false,closed=false,paused=false,busy=false,writing=false,refreshQueued=false,intersecting=true,timer=null,failures=0,errorText="",mode="inline",modes=[],sequence=0;
   const pending=new Map(),active=new Set(["starting","running","stopping"]);
   let nativeMessage=false,launching=false,launchSelection=new Set(),cancelSelection=null,launchNote="",launchRecovery=null,pauseLaunch=false,stopQueueConfirm=false,labBusy=false;
+  let libraryData=null,libraryForm=null,libraryBusy=false,libraryError="",libraryProfile=null;
   const reservationStates=new Set(["dispatching","sent","draft","uncertain","joined"]);
-  const views=[["overview","Overview"],["tasks","Tasks"],["invites","Launch agents"],["lab","Launcher Lab"],["activity","Activity"],["review","Review"],["dependencies","Dependencies"],["resources","Resources"]];
+  const views=[["overview","Overview"],["inbox","Inbox"],["tasks","Tasks"],["invites","Launch agents"],["lab","Launcher Lab"],["library","Agent Library"],["activity","Activity"],["review","Review"],["dependencies","Dependencies"],["resources","Resources"]];
   function request(method,params,timeout=30000){
     return new Promise((resolve,reject)=>{
       if(closed)return reject(new Error("Widget closed"));
@@ -66,7 +67,7 @@
     }
     if(!payload?.team){data=payload;events=[];cursor=0;selected=null;detail=null;render(true);return;}
     const changed=data?.team?.id!==payload.team.id;
-    if(changed||reset){launchSelection.clear();cancelSelection=null;launchNote="";launchRecovery=null;pauseLaunch=false;stopQueueConfirm=false;events=[];cursor=0;selected=null;detail=null;gitInfo=null;filePreview=null;scanInfo=null;performanceInfo=null;form=null;newEvents=0;}
+    if(changed||reset){launchSelection.clear();cancelSelection=null;launchNote="";launchRecovery=null;pauseLaunch=false;stopQueueConfirm=false;libraryData=null;libraryForm=null;libraryProfile=null;libraryError="";events=[];cursor=0;selected=null;detail=null;gitInfo=null;filePreview=null;scanInfo=null;performanceInfo=null;form=null;newEvents=0;}
     data={...payload,tasks:payload.tasks||[],members:payload.members||[]};
     const known=new Set(events.map(e=>e.seq));
     for(const e of payload.events||[])if(!known.has(e.seq)){events.push(e);known.add(e.seq);if(!changed&&!reset&&tab!=="activity"&&["joined","blocked","submitted","transferred","changes_requested","provisioning_failed","provisioning_ready","launch_joined","launch_claimed","launch_uncertain"].includes(e.kind))newEvents++;}
@@ -110,12 +111,57 @@
     const p=provisioning(t);
     if(p){if(p.message)n.append(el("p",p.message,"amber"));else if(p.phase)n.append(muted(p.phase+(p.attempt?" · attempt "+p.attempt+"/"+(p.maxAttempts||3):"")));if(p.paths?.length)n.append(muted(p.paths.join(" · ")));}
     if(t.waitingFor?.length)n.append(muted("Waiting for "+t.waitingFor.map(id=>data.tasks.find(x=>x.id===id)?.title||id).join(", ")));
-    if(t.operation)n.append(muted((t.operation.phase==="queued"?"Queued: ":"Tool request: ")+(t.operation.label||t.operation.tool)));return n;
+    if(t.agentProfile)n.append(muted(t.agentProfile.name+" · v"+t.agentProfile.version));
+    if(t.operation)n.append(muted((t.operation.phase==="queued"?"Queued: ":"Tool request: ")+(t.operation.label||t.operation.tool)));
+    if(t.lastActivity)n.append(muted("Last observed: "+activityLabel(t.lastActivity)+" · "+time(t.lastActivity.at)));return n;
+  }
+  function activityLabel(a){
+    return a.label||({task_created:"Task created",profile_applied:"Profile assigned",launch_requested:"Invitation prepared",launch_sent:"Host acknowledged",launch_draft:"Draft requested",launch_joined:"Worker joined",launch_claimed:"Task claimed",claimed:"Task claimed",operation:"Tool operation",criterion_report:"Evidence reported",criterion_verify:"Evidence verified",submitted:"Submitted",accepted:"Accepted",blocked:"Blocker raised",provisioning_failed:"Workspace preparation failed",released:"Released",transferred:"Transferred"})[a.kind]||a.kind.replaceAll("_"," ");
+  }
+  function inboxEntries(){
+    const entries=[];
+    for(const t of data.tasks){
+      if(t.workspaceAuthorized===false)entries.push({t,kind:"access",title:"Workspace access revoked",description:"Verify local project permissions before continuing.",priority:0});
+      if(t.blocker)entries.push({t,kind:"blocker",title:"Worker needs help",description:t.blocker,priority:0});
+      if(provisioning(t)?.state==="failed")entries.push({t,kind:"provisioning",title:"Workspace preparation failed",description:provisioning(t).message||"Inspect the provisioning error.",priority:0});
+      if(t.state==="pending"&&["uncertain","dispatching"].includes(t.launch?.state))entries.push({t,kind:"launch",title:"Launch needs reconciliation",description:"Verify the original conversation before invalidating or resuming.",priority:1});
+      if(t.state==="submitted")entries.push({t,kind:"review",title:"Ready for review",description:"Inspect the submitted result and verify its criteria.",priority:1});
+      if(t.state==="invalidated")entries.push({t,kind:"rollback",title:"Integrated result rolled back",description:"Inspect the task and downstream dependencies.",priority:0});
+    }
+    return entries.sort((a,b)=>a.priority-b.priority||(b.t.lastActivity?.at??0)-(a.t.lastActivity?.at??0));
+  }
+  function inboxView(compact=false){
+    const entries=inboxEntries(),n=panel(compact?"Needs attention":"Agent Inbox",muted(entries.length+" unresolved items · derived from current task state"));
+    for(const e of (compact?entries.slice(0,4):entries)){
+      const action=btn(e.kind==="review"?"Review submission":e.kind==="launch"?"Resolve launch":"Inspect task",()=>{
+        if(e.kind==="launch"){tab="invites";render(true);}else{tab=e.kind==="review"?"review":"tasks";choose(e.t.id);}
+      });
+      n.append(item(row(group(el("h3",e.title),muted(e.t.title+" · "+(e.t.owner||e.t.launch?.workerName||"Unassigned"))),el("span",e.priority===0?"Action needed":"To review","status amber")),el("p",e.description),action));
+    }
+    if(!entries.length)n.append(empty("You're caught up. No blockers, failed workspaces or submissions to review."));
+    if(compact&&entries.length>4)n.append(btn("Open inbox",()=>{tab="inbox";render(true);}));
+    return n;
+  }
+  function agentMonitor(){
+    const assigned=data.tasks.filter(t=>t.owner||t.launch||t.operation||t.provisioning);
+    const n=panel("Agent monitor",muted("Observed tool and task activity, not live model-thinking status."));
+    for(const t of assigned){
+      const worker=t.owner||t.launch?.workerName||t.provisioning?.worker||"Unassigned";
+      const line=item(row(group(btn(t.title,()=>choose(t.id),"link"),muted(worker+(t.agentProfile?" · "+t.agentProfile.name:""))),status(t)),progress(t));
+      const last=t.lastActivity;
+      if(last)line.append(muted(activityLabel(last)+" · "+time(last.at)));
+      if(t.operation)line.append(muted((t.operation.phase==="queued"?"Queued: ":"Tool request: ")+(t.operation.label||t.operation.tool)));
+      if(t.launch?.claimedAt!=null)line.append(muted("Claim confirmed "+time(t.launch.claimedAt)+" · "+((t.launch.claimedAt-t.launch.created)/1000).toFixed(1)+" s from launch preparation"));
+      else if(t.launch)line.append(muted(launchLabel(t.launch.state)));
+      n.append(line);
+    }
+    if(!assigned.length)n.append(empty("No workers observed yet."));
+    return n;
   }
   function overview(){
     const attention=data.tasks.filter(attentionNeeded);
     const visibleAttention=mode==="pip"?attention.slice(0,3):attention;
-    const alerts=panel("Needs attention",...(visibleAttention.length?visibleAttention.map(taskRow):[empty("No blockers or submitted tasks.")]));
+    const alerts=inboxView(true);
     if(data.team.role==="leader"&&data.tasks.some(t=>t.mode==="write"&&t.state==="pending")&&data.setup?.automatic===false)alerts.append(item(el("p","Automatic workspaces are not enabled for this project.","amber"),muted("Run rootbound teams enable PROJECT once locally, then restart Rootbound.")));
     if(data.team.role==="leader"&&data.tasks.some(t=>t.state==="pending"))alerts.append(btn("Invite workers",()=>{tab="invites";render(true);},"primary"));
     if(data.team.role==="leader")alerts.append(btn("Check launcher compatibility",()=>{tab="lab";render(true);}));
@@ -129,7 +175,7 @@
       members.append(item(row(group(el("h3",m.name+(m.self?" (you)":"")),muted((m.leader?"Leader":"Worker")+" · last observed "+time(m.seen))),el("span",tasks.length?"Assigned":m.leader?"Coordinator":"No active task","status muted")),...tasks.map(taskRow)));
     }
     if(mode==="pip")members.append(muted(data.members.length+" total members · expand for full roster"));
-    return box(mode==="pip"?"stack":"columns",alerts,members);
+    return box("stack",box(mode==="pip"?"stack":"columns",alerts,agentMonitor()),members);
   }
   function timeline(){
     const n=panel("Activity",muted("Latest 250 observed events · not model-thinking telemetry"));
@@ -481,6 +527,71 @@
     if(!show.length)n.append(empty("No tasks to launch."));
     n.append(btn("Back to tasks",()=>{tab="tasks";render(true);}));return n;
   }
+  async function loadLibrary(){
+    if(libraryBusy||!data?.team||data.team.role!=="leader")return;
+    const teamId=data.team.id;libraryBusy=true;libraryError="";render(true);
+    try{const result=await call("team.library",{teamId,action:"list"});if(!closed&&data?.team?.id===teamId)libraryData=result;}
+    catch(error){libraryError=error.message;}
+    finally{libraryBusy=false;render(true);}
+  }
+  async function libraryAction(args){
+    if(writing||libraryBusy||launching||data?.team?.role!=="leader")return;
+    const teamId=data.team.id;writing=true;libraryError="";clearTimeout(timer);
+    try{
+      const response=await call("team.library",{teamId,...args,confirmed:true});
+      if(closed||data?.team?.id!==teamId)return;
+      libraryForm=null;libraryData=null;
+      if(response.team){tab="overview";ingest(response,true);}
+      else{await refresh(true);await loadLibrary();}
+    }catch(error){libraryError=error.message;}
+    finally{writing=false;render(true);schedule();if(!libraryData&&tab==="library"&&!libraryError)void loadLibrary();}
+  }
+  function field(label,control){const n=el("label",label);n.append(control);return n;}
+  function textInput(value="",max=120){const n=el("input");n.type="text";n.value=value;n.maxLength=max;return n;}
+  function libraryEditor(){
+    const f=libraryForm,n=box("form");
+    if(f.kind==="profile"){
+      const name=textInput(f.name,80),modeSelect=el("select"),instructions=el("textarea"),skills=textInput(f.skills?.join(", ")||"",1200);
+      for(const value of ["readonly","write"]){const opt=el("option",value==="readonly"?"Read-only":"Isolated write");opt.value=value;modeSelect.append(opt);}
+      modeSelect.value=f.mode||"readonly";instructions.value=f.instructions||"";instructions.maxLength=4000;
+      n.append(el("h3",f.id?"Edit profile":"New custom profile"),field("Name",name),field("Task permission mode",modeSelect),field("Instructions",instructions),field("Skill labels (comma-separated)",skills),
+        muted("Skill labels are guidance, not installed tools or permission grants. Existing assigned tasks keep their snapshot."),
+        btn("Save profile",()=>libraryAction({action:"save_profile",...(f.id?{profileId:f.id,expectedVersion:f.version}:{}),name:name.value,mode:modeSelect.value,instructions:instructions.value,skills:skills.value.split(",").map(s=>s.trim()).filter(Boolean)}),"primary"));
+    }else if(f.kind==="save"){
+      const name=textInput(data.team.name,120);n.append(el("h3","Save this team"),muted("Stores all current task titles, briefs, criteria, profile snapshots and dependencies for reuse within this connection. No results or workspace files are copied."),field("Saved team name",name),btn("Save team template",()=>libraryAction({action:"save_team",name:name.value}),"primary"));
+    }else if(f.kind==="instantiate"){
+      const name=textInput(f.template.name+" — new run",120);
+      n.append(el("h3","Create from "+f.template.name),muted("Creates a new team on the current authorized project, with fresh task IDs and no old results. Recheck project-specific instructions before launch."),field("New team name",name),btn("Create team",()=>libraryAction({action:"instantiate",templateId:f.template.id,name:name.value}),"primary"));
+    }
+    n.append(btn("Cancel",()=>{libraryForm=null;render(true);}));return n;
+  }
+  function libraryView(){
+    const n=panel("Agent Library",muted("Reusable instructions and team structures. Model and reasoning level remain selected in ChatGPT."));
+    if(data.team.role!=="leader"){n.append(empty("Only the coordinator manages the library."));return n;}
+    if(libraryError)n.append(el("p",libraryError,"amber"));
+    if(!libraryData){n.append(btn(libraryBusy?"Loading…":"Load agent library",loadLibrary));return n;}
+    const top=row(btn("New profile",()=>{libraryForm={kind:"profile",mode:"readonly",skills:[]};render(true);},"primary"),btn("Save current team",()=>{libraryForm={kind:"save"};render(true);}));
+    n.append(top);
+    if(libraryForm)n.append(libraryEditor());
+    const profiles=panel("Profiles");
+    for(const p of libraryData.profiles){
+      const card=item(row(group(el("h3",p.name),muted((p.mode==="readonly"?"Read-only":"Isolated write")+" · "+(p.builtin?"Built-in":"Custom")+" · v"+p.version)),btn(libraryProfile===p.id?"Hide details":"Details",()=>{libraryProfile=libraryProfile===p.id?null:p.id;render(true);})));
+      if(libraryProfile===p.id){
+        card.append(el("p",p.instructions),muted("Skill labels: "+(p.skills.join(" · ")||"None")));
+        const eligible=data.tasks.filter(t=>t.state==="pending"&&!reservationStates.has(t.launch?.state)&&t.mode===p.mode);
+        if(eligible.length){
+          const pick=el("select");for(const t of eligible){const o=el("option",t.title);o.value=t.id;pick.append(o);}
+          card.append(field("Apply to pending task",pick),btn("Apply profile",()=>libraryAction({action:"apply_profile",profileId:p.id,taskId:pick.value}),"primary"));
+        }else card.append(muted("No pending tasks with matching permissions."));
+        card.append(btn(p.builtin?"Customize a copy":"Edit profile",()=>{libraryForm={kind:"profile",...p,...(p.builtin?{id:undefined,name:p.name+" copy"}:{})};render(true);}));
+      }
+      profiles.append(card);
+    }
+    const saved=panel("Saved teams",muted("Reusable task graphs, scoped to this Rootbound connection."));
+    for(const t of libraryData.templates)saved.append(item(row(group(el("h3",t.name),muted(t.taskCount+" tasks")),btn("Use template",()=>{libraryForm={kind:"instantiate",template:t};render(true);}))));
+    if(!libraryData.templates.length)saved.append(empty("Save an existing team to reuse its workflow."));
+    n.append(box("columns",profiles,saved));return n;
+  }
   function dependencies(){
     const n=panel("Dependency lanes",muted("Tasks are grouped by prerequisite depth. Select a task or its prerequisite to inspect it."));
     const byId=new Map(data.tasks.map(t=>[t.id,t])),depths=new Map();
@@ -542,7 +653,7 @@
   function render(force=false){
     connection();if(!data)return;
     // Keep an open form or keyboard focus intact during automatic updates.
-    if(!force&&(form||$("body").contains(document.activeElement)&&(tab!=="invites"||["TEXTAREA","INPUT"].includes(document.activeElement?.tagName))))return;
+    if(!force&&(form||libraryForm||$("body").contains(document.activeElement)&&(tab!=="invites"||["TEXTAREA","INPUT"].includes(document.activeElement?.tagName))))return;
     $("heading").textContent=data.team?.name||"Rootbound Teams";
     $("metrics").hidden=!data.team;$("tabs").hidden=!data.team;
     const body=$("body");body.replaceChildren();
@@ -552,8 +663,8 @@
     }
     const metrics=$("metrics");metrics.replaceChildren();
     for(const [v,l] of [[data.members.length,"Members"],[data.tasks.filter(t=>t.state==="claimed").length,"Claimed"],[data.tasks.filter(attentionNeeded).length,"Need attention"],[data.tasks.filter(t=>t.state==="accepted").length+"/"+data.tasks.length,"Accepted"]])metrics.append(box("metric",el("b",v),muted(l)));
-    const nav=$("tabs");nav.replaceChildren();for(const [key,label] of views.filter(([key])=>key!=="invites"||data.team.role==="leader")){const b=btn(key==="activity"&&newEvents?label+" · "+newEvents:label,()=>{tab=key;form=null;if(key==="activity")newEvents=0;if(key==="review"&&data.tasks.find(t=>t.id===selected)?.state!=="submitted"){selected=null;detail=null;gitInfo=null;}render(true);});b.setAttribute("aria-selected",String(tab===key));nav.append(b);}
-    body.append(mode==="pip"||tab==="overview"?overview():tab==="activity"?timeline():tab==="invites"?invites():tab==="lab"?labView():tab==="dependencies"?dependencies():tab==="resources"?resources():tasksView(tab==="review"));
+    const nav=$("tabs");nav.replaceChildren();for(const [key,label] of views.filter(([key])=>!["invites","lab","library"].includes(key)||data.team.role==="leader")){const b=btn(key==="inbox"&&inboxEntries().length?label+" · "+inboxEntries().length:key==="activity"&&newEvents?label+" · "+newEvents:label,()=>{tab=key;form=null;libraryForm=null;if(key==="activity")newEvents=0;if(key==="review"&&data.tasks.find(t=>t.id===selected)?.state!=="submitted"){selected=null;detail=null;gitInfo=null;}render(true);if(key==="library"&&!libraryData&&!libraryBusy)void loadLibrary();});b.setAttribute("aria-selected",String(tab===key));nav.append(b);}
+    body.append(mode==="pip"||tab==="overview"?overview():tab==="activity"?timeline():tab==="inbox"?inboxView():tab==="library"?libraryView():tab==="invites"?invites():tab==="lab"?labView():tab==="dependencies"?dependencies():tab==="resources"?resources():tasksView(tab==="review"));
   }
   $("refresh").addEventListener("click",()=>refresh(true));$("pause").addEventListener("click",()=>{paused=!paused;connection();if(paused)clearTimeout(timer);else refresh(true);});
   $("expand").addEventListener("click",()=>display(mode==="fullscreen"?"inline":"fullscreen"));$("pip").addEventListener("click",()=>display(mode==="pip"?"inline":"pip"));
