@@ -4,7 +4,7 @@ import {performance} from "node:perf_hooks";
 
 const config=Object.freeze({
   rtk:{env:"ROOTBOUND_RTK_BIN",operations:["status","diff_stat","log"],upstream:"https://github.com/rtk-ai/rtk",edition:"OSS"},
-  codegraph:{env:"ROOTBOUND_CODEGRAPH_BIN",operations:["context","impact","callers"],upstream:"https://github.com/colbymchenry/codegraph"}
+  codegraph:{env:"ROOTBOUND_CODEGRAPH_BIN",operations:["status","context","impact","callers"],upstream:"https://github.com/colbymchenry/codegraph"}
 });
 const rtkCommands=Object.freeze({
   status:["git","status","--short"],
@@ -12,6 +12,14 @@ const rtkCommands=Object.freeze({
   log:["git","log","-n","10","--oneline"]
 });
 const MAX_RESPONSE_BYTES=12000;
+export const providerRouting=Object.freeze({
+  default:"native_rootbound",
+  smallGit:"Use raw Git for short status, diff-stat and log results. RTK is an explicit lossy option, not an automatic wrapper.",
+  exactEvidence:"Use existing repo_search/read_many and exact source for evidence. Do not rely on graph edges or compressed output as proof.",
+  graph:"For structural questions on a read-only task, opt into CodeGraph only after its strict status succeeds at the assigned root. A graph may change after the check; verify exact source, never treat absence of an edge as independence.",
+  fallback:"If a provider is disabled, stale, unavailable or oversized, narrow the request or use native tools. Do not retry with elevated authority or automatically switch to another provider.",
+  profiles:"Ponytail and Caveman are existing optional skills; apply only when the user requests them, never at the expense of correctness. Context Mode and Serena remain pending confinement validation."
+});
 function fail(message,code="CONTEXT_PROVIDER_INVALID"){const e=new Error(message);e.code=code;throw e;}
 function inside(root,target){const rel=path.relative(root,target);return rel===""||(!path.isAbsolute(rel)&&rel!==".."&&!rel.startsWith(".."+path.sep));}
 function validateQuery(value){
@@ -20,11 +28,12 @@ function validateQuery(value){
 }
 export function providerCatalogue(env=process.env,platform=process.platform){
   return {
-    revision:"context-providers-1",
+    revision:"context-providers-1",routing:providerRouting,
     providers:Object.entries(config).map(([id,c])=>({id,operations:[...c.operations],upstream:c.upstream,configured:platform==="darwin"&&typeof env[c.env]==="string"&&path.isAbsolute(env[c.env]),status:platform!=="darwin"?"platform_not_validated":typeof env[c.env]==="string"&&path.isAbsolute(env[c.env])?"configured_not_verified":env[c.env]?"invalid_configuration":"disabled"})),
     candidates:[
       {id:"context-mode",status:"isolation_validation_required",upstream:"https://github.com/mksglu/context-mode"},
       {id:"serena",status:"isolation_validation_required",upstream:"https://github.com/oraios/serena"},
+      {id:"code-review-graph",status:"benchmark_and_isolation_required",upstream:"https://github.com/tirth8205/code-review-graph"},
       {id:"ponytail",status:"optional_operator_skill",upstream:"https://github.com/DietrichGebert/ponytail"},
       {id:"caveman",status:"optional_operator_skill",upstream:"https://github.com/JuliusBrussee/caveman"}
     ],
@@ -37,6 +46,7 @@ export function providerArguments(provider,operation,query,cwd){
     return [...rtkCommands[operation]];
   }
   if(provider!=="codegraph")fail("Unknown context provider");
+  if(operation==="status"){if(query!==undefined)fail("CodeGraph status does not accept a query");return ["status",cwd,"--json","--strict"];}
   const value=validateQuery(query);
   if(operation==="context")return ["context",value,"--path",cwd,"--format","json","--max-nodes","8","--no-code"];
   if(operation==="impact")return ["impact",value,"--path",cwd,"--depth","2","--json"];
@@ -68,5 +78,5 @@ export async function runContextProvider({provider,operation,query,cwd,mode,auth
     return {status:"failed",provider,operation,exitCode:result.exitCode,outputBytes:bytes,outputLimitBytes:MAX_RESPONSE_BYTES,outputOmitted:true,error:"Provider output exceeded the delivery budget. Narrow the query or use the existing paginated/raw Rootbound tools.",modelTurnStarted:false};
   }
   if(result.exitCode!==0)return {status:"failed",provider,operation,exitCode:result.exitCode,stderr,outputBytes:bytes,error:"Provider failed under the read-only authority. No automatic retry or privilege escalation.",modelTurnStarted:false};
-  return {status:"ok",provider,operation,exitCode:0,stdout,stderr,outputBytes:bytes,durationMs:Math.round(performance.now()-started),lossy:provider==="rtk",indexFreshness:provider==="codegraph"?"not_verified":null,modelTurnStarted:false};
+  return {status:"ok",provider,operation,exitCode:0,stdout,stderr,outputBytes:bytes,durationMs:Math.round(performance.now()-started),lossy:provider==="rtk",indexFreshness:provider==="codegraph"?(operation==="status"?"strict_status_passed_at_check":"not_verified"):null,modelTurnStarted:false};
 }

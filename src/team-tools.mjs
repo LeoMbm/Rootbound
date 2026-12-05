@@ -2,7 +2,7 @@ import path from "node:path";
 import {randomUUID} from "node:crypto";
 import {performance} from "node:perf_hooks";
 import {searchPageAuthorized} from "./repo-tools.mjs";
-import {providerCatalogue,runContextProvider} from "./team-context-providers.mjs";
+import {providerCatalogue,providerRouting,runContextProvider} from "./team-context-providers.mjs";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { realpath } from "node:fs/promises";
 import { createRequire } from "node:module";
@@ -27,6 +27,7 @@ const batchKey=z.string().min(1).max(120);
 const searchSpec=z.object({query:z.string().min(1).max(512),glob:z.string().min(1).max(4096).optional(),maxResults:z.number().int().min(1).max(20).default(10)}).strict();
 const workflow=Object.freeze({
   revision:"teams-workflow-3",
+  contextRouting:providerRouting,
   preferred:"Use team.join with claimTaskId; claim includes brief and criteria. Use team.control search_batch for independent searches, codex.read_many for known files, publish_batch for separate collective observations and team.submit with evidence.",
   compatibility:"If the connector exposes older join/submit schemas, use team.control actions join_claim and submit_bundle (same authorization and transaction). Never re-claim or inspect merely to retrieve a brief already returned.",
   actions:{
