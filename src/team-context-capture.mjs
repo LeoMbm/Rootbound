@@ -147,13 +147,13 @@ export async function searchIsolatedContext({installation,sources,queries,queryP
 // search. Do not equate array position with user intent.
 export function planCaptureQueries(queries,files){
   return queries.map((query,index)=>{
-    const lower=query.toLowerCase(),matches=[];
+    const matches=[];
     for(const file of files){
       const basename=path.basename(file.requestedPath),stem=basename.replace(/\.[^.]+$/,"");
-      const names=[basename,stem].filter((v,i,a)=>v.length>=3&&a.indexOf(v)===i);
+      const names=[basename,stem,stem.replace(/\.(test|spec)$/i,"")].filter((v,i,a)=>v.length>=3&&a.indexOf(v)===i);
       for(const name of names){
         const escaped=name.replace(/[.*+?^${}()|[\]\\]/g,"\\$&");
-        const match=new RegExp("(^|[^\\p{L}\\p{N}_])("+escaped+")(?=$|[^\\p{L}\\p{N}_])","iu").exec(lower);
+        const match=new RegExp("(^|[^\\p{L}\\p{N}_])("+escaped+")(?=$|[^\\p{L}\\p{N}_])","iu").exec(query);
         if(match){matches.push({file,start:match.index+match[1].length,length:match[2].length});break;}
       }
     }
@@ -271,5 +271,20 @@ export async function smokeContextCapture({cwd=process.cwd(),env=process.env}={}
   if(!a.excerpts.includes("Verification code VELA-8392")||!b.excerpts.includes("Verification code NOMA-4721"))fail("CONTEXT_CAPTURE_SMOKE_RETRIEVAL","Synthetic markers were not retrieved.");
   // Search may echo the question itself. Check actual fixture text and source labels.
   if(a.excerpts.includes("Verification code NOMA-4721")||b.excerpts.includes("Verification code VELA-8392")||a.excerpts.includes("fixture-source-beryl")||b.excerpts.includes("fixture-source-aster"))fail("CONTEXT_CAPTURE_SMOKE_ISOLATION","A fixture from another index appeared in the results.");
-  return {status:"ok",nodeProbe,retrieval:"2/2",crossIndexMarkerLeaks:0,parallel:true,providerTimings:[{initializeMs:a.initializeMs,indexMs:a.indexMs,searchMs:a.searchMs,providerMs:a.providerMs},{initializeMs:b.initializeMs,indexMs:b.indexMs,searchMs:b.searchMs,providerMs:b.providerMs}],scope:"Synthetic two-index smoke test, not a complete sandbox audit"};
+  // Exercise the new production compaction path with five distinct sources,
+  // identical query terms, file-name scoping and a strictly bounded response.
+  const markers=["ASTER-1031","BERYL-2042","CEDAR-3053","DELTA-4064","EMBER-5075"];
+  const files=markers.map((code,i)=>{
+    const text="# Verification\nVerification code "+code+"\n\n## Unrelated material\n"+"Fictional archival material. ".repeat(250);
+    return {requestedPath:"Fixture"+i+".test.tsx",text,chars:text.length,returnedChars:text.length,offset:0,truncated:false,sha256:createHash("sha256").update(text).digest("hex")};
+  });
+  const balanced=await captureReadPage({page:{files,hasMore:false,nextCursor:null,pagination:"balanced-v2"},
+    queries:files.map((_,i)=>"Fixture"+i+" verification code"),
+    search:args=>searchIsolatedContext({installation,...args})});
+  const sections=balanced.excerpts.split(/(?:^|\n\n)Query \d+:\n/).slice(1);
+  if(sections.length!==5||balanced.queryCoverage.some((row,i)=>row.source!=="rb-file-"+(i+1)||row.status!=="returned")||
+      sections.some((body,i)=>!body.includes(markers[i])||markers.some((marker,j)=>i!==j&&body.includes(marker)))||
+      bytes(balanced)>RESPONSE_LIMIT)fail("CONTEXT_CAPTURE_SMOKE_BALANCED","Five-source scoped retrieval or response budget failed.");
+  const balancedCapture={retrieval:"5/5",sources:balanced.files.length,rawPageBytes:balanced.rawPageBytes,compactBytesBeforeMetrics:balanced.compactBytesBeforeMetrics,estimatedResponseReductionPct:balanced.estimatedResponseReductionPct,outputPartial:balanced.outputPartial,timings:balanced.timings};
+  return {status:"ok",nodeProbe,retrieval:"2/2",balancedCapture,crossIndexMarkerLeaks:0,parallel:true,providerTimings:[{initializeMs:a.initializeMs,indexMs:a.indexMs,searchMs:a.searchMs,providerMs:a.providerMs},{initializeMs:b.initializeMs,indexMs:b.indexMs,searchMs:b.searchMs,providerMs:b.providerMs}],scope:"Synthetic two-index isolation and five-source retrieval smoke test, not a complete sandbox audit"};
 }

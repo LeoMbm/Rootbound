@@ -45,6 +45,8 @@ assert.equal(wide.files.length,5);assert.ok(Buffer.byteLength(JSON.stringify(wid
 for(let i=0;i<5;i++){assert.ok(wide.excerpts.includes("MARKER-"+i));assert.equal(wide.queryCoverage[i].outputClipped,true);}
 const planned=planCaptureQueries(["File0.tsx marker","file0 and file1","unknown","file2"],five.map((row,i)=>({...row,source:"rb-file-"+(i+1),returnedChars:i===2?0:12000})));
 assert.equal(planned[0].source,"rb-file-1");assert.equal(planned[0].searchQuery,"marker");assert.equal(planned[1].source,null);assert.equal(planned[2].source,null);assert.equal(planned[3].status,"source_not_in_page");
+assert.deepEqual(planCaptureQueries(["ChapterRecap objectives"],[{requestedPath:"ChapterRecap.test.tsx",source:"rb-file-1",returnedChars:30}]),[{queryIndex:0,searchQuery:"objectives",source:"rb-file-1",status:"planned"}]);
+assert.equal(planCaptureQueries(["ChapterRecap objectives"],[{requestedPath:"ChapterRecap.test.tsx",source:"rb-file-1",returnedChars:30},{requestedPath:"ChapterRecap.tsx",source:"rb-file-2",returnedChars:30}])[0].source,null);
 assert.deepEqual(allocateBalancedChars([30000,2000,30000,8000,40000],60000,20000),[16667,2000,16667,8000,16666]);
 assert.deepEqual(allocateBalancedChars([0,5,50],15,20),[0,5,10]);
 const root=await mkdtemp(path.join(os.tmpdir(),"rootbound-balanced-test-"));
