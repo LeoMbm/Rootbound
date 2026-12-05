@@ -7,6 +7,7 @@ const temp=await realpath(await mkdtemp(path.join(os.tmpdir(),"rootbound-file-te
 try{
   const source=path.join(temp,"source"),workspace=path.join(temp,"worker"),journal=path.join(temp,"journal");
   await mkdir(source);await writeFile(path.join(source,"a.md"),"original");await writeFile(path.join(source,"delete.md"),"old");
+  await mkdir(path.join(source,".codegraph"));await writeFile(path.join(source,".codegraph","codegraph.db"),"derived graph cache");
   await writeFile(path.join(source,".env"),"secret");await mkdir(path.join(source,"node_modules"));await writeFile(path.join(source,"node_modules","x"),"ignored");
   const failClone=async()=>{throw new Error("no clone")};
   await assert.rejects(provisionFileWorkspace({source,destination:workspace,clone:failClone}),/Copy-on-Write unavailable/);
@@ -14,6 +15,7 @@ try{
   assert.equal(result.mode,"copy");assert.equal(result.baseline.count,2);
   await assert.rejects(lstat(path.join(workspace,".git")),/ENOENT/);
   await assert.rejects(lstat(path.join(workspace,".env")),/ENOENT/);
+  await assert.rejects(lstat(path.join(workspace,".codegraph")),/ENOENT/);
   await writeFile(path.join(workspace,"a.md"),"updated");await unlink(path.join(workspace,"delete.md"));await writeFile(path.join(workspace,"new.md"),"new");
   assert.equal(await readFile(path.join(source,"a.md"),"utf8"),"original");
   let plan=await inspectChangePlan({source,workspace,baseline:result.baseline});

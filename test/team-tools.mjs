@@ -29,6 +29,7 @@ try{
     async resolveAuthority({cwd}){authorityCalls++;return {trustedAncestor:cwd,effectiveCwd:cwd};},
     async exec({command,cwd,access}){
       assert.equal(access,"readOnly");
+      if(command[0]==="/usr/bin/env"){assert.equal(cwd,source);assert.deepEqual(command.slice(-3),["git","status","--short"]);return {exitCode:0,stdout:"RTK fixture",stderr:""};}
       try{return {exitCode:0,stdout:execFileSync(command[0],command.slice(1),{cwd,stdio:["ignore","pipe","pipe"]}).toString()};}
       catch(e){return {exitCode:e.status??1,stdout:""};}
     },
@@ -161,6 +162,31 @@ try{
   assert.ok(metrics.teamOperations.agents.some(a=>a.taskId===compatTask&&a.count===3&&a.failed===2&&a.stageSamples===3));
   const batchOp=log.find(e=>e.kind==="operation"&&e.body.taskId===compatTask&&e.body.tool==="codex.search_many");
   assert.equal(batchOp.body.requestedOperations,2);assert.ok(batchOp.body.requestId);assert.ok(batchOp.body.executionMs>=0);
+  const catalog=await ok("compat-worker","team.control",{teamId,action:"providers"});
+  assert.equal(catalog.revision,"context-providers-1");
+  await bad("foreign","team.control",{teamId,action:"providers"},"different-user");
+  const providerRequest={teamId,taskId:compatTask,action:"provider_call",provider:"rtk",operation:"status"};
+  await bad("leader","team.control",providerRequest);
+  await bad("worker8","team.control",providerRequest);
+  const oldRtk=process.env.ROOTBOUND_RTK_BIN,oldGraph=process.env.ROOTBOUND_CODEGRAPH_BIN;
+  try{
+    delete process.env.ROOTBOUND_RTK_BIN;
+    await bad("compat-worker","team.control",providerRequest);
+    if(process.platform==="darwin"){
+      // Only the fake authority above handles this argv; no external provider runs in CI.
+      process.env.ROOTBOUND_RTK_BIN=process.execPath;
+      process.env.ROOTBOUND_CODEGRAPH_BIN=process.execPath;
+      const compact=await ok("compat-worker","team.control",providerRequest);
+      assert.equal(compact.stdout,"RTK fixture");assert.equal(compact.lossy,true);
+      await bad("compat-worker","team.control",{...providerRequest,cwd:work});
+      await bad("compat-worker","team.control",{...providerRequest,provider:"codegraph",operation:"context",query:"foo"});
+      const providerMetrics=await ok("leader","team.control",{teamId,action:"performance"});
+      assert.ok(providerMetrics.teamOperations.agents.some(a=>a.taskId===compatTask&&a.count===6&&a.failed===4));
+    }
+  }finally{
+    if(oldRtk===undefined)delete process.env.ROOTBOUND_RTK_BIN;else process.env.ROOTBOUND_RTK_BIN=oldRtk;
+    if(oldGraph===undefined)delete process.env.ROOTBOUND_CODEGRAPH_BIN;else process.env.ROOTBOUND_CODEGRAPH_BIN=oldGraph;
+  }
   const bundle={teamId,taskId:compatTask,action:"submit_bundle",result:"Finished",evidence:[{criterionId:compat.task.criteria[0].id,note:"Read source"}]};
   assert.equal((await ok("compat-worker","team.control",bundle)).state,"submitted");
   assert.equal((await ok("compat-worker","team.control",bundle)).state,"submitted");

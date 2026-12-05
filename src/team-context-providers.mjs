@@ -21,7 +21,7 @@ function validateQuery(value){
 export function providerCatalogue(env=process.env,platform=process.platform){
   return {
     revision:"context-providers-1",
-    providers:Object.entries(config).map(([id,c])=>({id,operations:[...c.operations],upstream:c.upstream,configured:platform==="darwin"&&typeof env[c.env]==="string"&&path.isAbsolute(env[c.env]),status:platform!=="darwin"?"platform_not_validated":env[c.env]?"configured_not_verified":"disabled"})),
+    providers:Object.entries(config).map(([id,c])=>({id,operations:[...c.operations],upstream:c.upstream,configured:platform==="darwin"&&typeof env[c.env]==="string"&&path.isAbsolute(env[c.env]),status:platform!=="darwin"?"platform_not_validated":typeof env[c.env]==="string"&&path.isAbsolute(env[c.env])?"configured_not_verified":env[c.env]?"invalid_configuration":"disabled"})),
     candidates:[
       {id:"context-mode",status:"isolation_validation_required",upstream:"https://github.com/mksglu/context-mode"},
       {id:"serena",status:"isolation_validation_required",upstream:"https://github.com/oraios/serena"},
