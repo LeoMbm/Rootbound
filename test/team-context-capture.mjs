@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
-import {captureReadiness,captureSandboxProfile,captureReadPage} from "../src/team-context-capture.mjs";
+import {captureReadiness,captureSandboxProfile,captureReadPage,captureStartupFailure} from "../src/team-context-capture.mjs";
+assert.match(captureStartupFailure("sandbox-exec: sandbox_apply: Operation not permitted"),/second macOS sandbox/);
+assert.match(captureStartupFailure("sandbox-exec: invalid profile"),/rejected/);
+assert.doesNotMatch(captureStartupFailure("sensitive diagnostic content"),/sensitive diagnostic content/);
 
 const pin="a".repeat(64),env={ROOTBOUND_CONTEXT_MODE_SERVER:"/approved/server.mjs",ROOTBOUND_CONTEXT_MODE_SHA256:pin};
 assert.equal(captureReadiness({}, "darwin","v24.23.0").status,"disabled");

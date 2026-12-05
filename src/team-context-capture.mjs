@@ -48,6 +48,11 @@ function textResult(result){
 }
 // One provider process and database per request. Never pass the actual project root,
 // identity, credentials or command arguments to the external provider.
+export function captureStartupFailure(stderr){
+  if(/sandbox_apply:\s*Operation not permitted/i.test(stderr))return "The parent process does not permit a second macOS sandbox. Run the synthetic smoke test directly in the local terminal, not through a sandboxed project command.";
+  if(/sandbox-exec:/i.test(stderr))return "macOS rejected the provider sandbox. The unsandboxed provider will not be used.";
+  return "The pinned Context Mode process could not initialize inside its sandbox. Check the local synthetic smoke test; native reads remain available.";
+}
 export async function searchIsolatedContext({installation,sources,queries,signal}){
   assertQueries(queries);
   const {Client}=await import("@modelcontextprotocol/client");
@@ -61,14 +66,20 @@ export async function searchIsolatedContext({installation,sources,queries,signal
     const profile=captureSandboxProfile({scratch,node,server});
     transport=new StdioClientTransport({command:"/usr/bin/env",
       args:["-i","HOME="+scratch,"TMPDIR="+scratch,"PATH=/usr/bin:/bin","LANG=C","CONTEXT_MODE_DATA_DIR="+data,"DO_NOT_TRACK=1","/usr/bin/sandbox-exec","-p",profile,node,server,"--agent","codex"],
-      cwd:project,stderr:"ignore",maxBufferSize:256*1024});
+      cwd:project,stderr:"pipe",maxBufferSize:256*1024});
+    let startupStderr="",initializing=true;
+    // Drain stderr, but retain only bounded startup diagnostics, never source-dependent logs.
+    transport.stderr?.on("data",chunk=>{if(initializing&&startupStderr.length<2048)startupStderr+=String(chunk).slice(0,2048-startupStderr.length);});
     client=new Client({name:"rootbound-context-capture",version:"0.1.0"});
     const timeout=AbortSignal.timeout(25000);
     const combined=signal?AbortSignal.any([signal,timeout]):timeout;
     const options={signal:combined,timeout:10000};
     const started=performance.now();
     // The pinned plugin accepts MCP stdio; no sampling, elicitation or roots are registered.
-    await client.connect(transport,options);
+    try{await client.connect(transport,options);}catch(error){
+      if(combined.aborted)throw combined.reason;
+      fail("CONTEXT_CAPTURE_STARTUP_FAILED",captureStartupFailure(startupStderr));
+    }finally{initializing=false;startupStderr="";}
     const initializeMs=ms(started);
     const meta={"codex/sandbox-state-meta":{sandboxCwd:project},sessionId:randomUUID()};
     const call=(name,args)=>client.callTool({name,arguments:args,_meta:meta},options);
@@ -126,13 +137,17 @@ export async function runContextCapture({authorityExecutor,cwd,paths,queries,cur
 // Local operator smoke test uses synthetic strings only; no project authority or live files.
 export async function smokeContextCapture({cwd=process.cwd(),env=process.env}={}){
   const installation=await approvedInstallation(await realpath(cwd),env);
-  const sample=(marker,code)=>({label:"fixture",content:"# Synthetic fixture\n"+("unrelated filler words\n".repeat(900))+"\n## "+marker+"\nVerification code "+code+"\n"});
-  const [a,b]=await Promise.all([
-    searchIsolatedContext({installation,sources:[sample("Aster","VELA-8392")],queries:["Aster verification code","NOMA-4721"]}),
-    searchIsolatedContext({installation,sources:[sample("Beryl","NOMA-4721")],queries:["Beryl verification code","VELA-8392"]})
+  const sample=(label,marker,code)=>({label,content:"# Synthetic fixture\n"+("unrelated filler words\n".repeat(900))+"\n## "+marker+"\nVerification code "+code+"\n"});
+  // Wait for both cleanups even if either concurrent request fails.
+  const settled=await Promise.allSettled([
+    searchIsolatedContext({installation,sources:[sample("fixture-source-aster","Aster","VELA-8392")],queries:["Aster verification code","NOMA-4721"]}),
+    searchIsolatedContext({installation,sources:[sample("fixture-source-beryl","Beryl","NOMA-4721")],queries:["Beryl verification code","VELA-8392"]})
   ]);
-  if(!a.excerpts.includes("VELA-8392")||!b.excerpts.includes("NOMA-4721"))fail("CONTEXT_CAPTURE_SMOKE_RETRIEVAL","Synthetic markers were not retrieved.");
-  // Search may echo the question itself. Look for actual fixture content, not the query.
-  if(a.excerpts.includes("Verification code NOMA-4721")||b.excerpts.includes("Verification code VELA-8392"))fail("CONTEXT_CAPTURE_SMOKE_ISOLATION","A fixture from another index appeared in the results.");
+  const rejected=settled.find(item=>item.status==="rejected");
+  if(rejected)throw rejected.reason;
+  const [a,b]=settled.map(item=>item.value);
+  if(!a.excerpts.includes("Verification code VELA-8392")||!b.excerpts.includes("Verification code NOMA-4721"))fail("CONTEXT_CAPTURE_SMOKE_RETRIEVAL","Synthetic markers were not retrieved.");
+  // Search may echo the question itself. Check actual fixture text and source labels.
+  if(a.excerpts.includes("Verification code NOMA-4721")||b.excerpts.includes("Verification code VELA-8392")||a.excerpts.includes("fixture-source-beryl")||b.excerpts.includes("fixture-source-aster"))fail("CONTEXT_CAPTURE_SMOKE_ISOLATION","A fixture from another index appeared in the results.");
   return {status:"ok",retrieval:"2/2",crossIndexMarkerLeaks:0,parallel:true,providerTimings:[{initializeMs:a.initializeMs,indexMs:a.indexMs,searchMs:a.searchMs,providerMs:a.providerMs},{initializeMs:b.initializeMs,indexMs:b.indexMs,searchMs:b.searchMs,providerMs:b.providerMs}],scope:"Synthetic two-index smoke test, not a complete sandbox audit"};
 }
