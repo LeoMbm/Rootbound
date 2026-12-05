@@ -92,9 +92,10 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
   async function dashboard(who,teamId,args={}) {
     const current=await dashboardAccess(who,teamId);
     const data=teams.dashboard(who,teamId,args);
+    const launches=data.team.role==="leader"?teams.launchStatuses(who,teamId):new Map();
     for(const task of data.tasks){
       task.operation=operations.get(task.id)??null;
-      task.launch=data.team.role==="leader"?teams.launchStatus(who,teamId,task.id):null;
+      task.launch=launches.get(task.id)??null;
       const managed=teams.managedWorkspaceMeta(task.id);
       task.provisioning=teams.provisioning(task.id);
       if(task.state==="pending"&&["queued","provisioning","retrying"].includes(task.provisioning?.state)&&!busy.has(task.id))task.provisioning={...task.provisioning,state:"failed",code:"PROVISIONING_INTERRUPTED",message:"Previous provisioning is no longer active. Ask the same worker to retry; interrupted files are retained for local recovery."};
@@ -290,7 +291,7 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
   }
   function register(server) {
     function tool(name,description,schema,fn,readOnly=false,meta=null) {
-      server.registerTool(name,{description,inputSchema:schema,annotations:{readOnlyHint:readOnly,destructiveHint:!readOnly,idempotentHint:false,openWorldHint:false},...(meta?{_meta:meta}:{})},
+      server.registerTool(name,{...(name==="team.status"?{title:"Rootbound Teams"}:{}),description,inputSchema:schema,annotations:{readOnlyHint:readOnly,destructiveHint:!readOnly,idempotentHint:false,openWorldHint:false},...(meta?{_meta:meta}:{})},
         (args,ctx)=>typedToolResponse(()=>measured(name==="team.dashboard"?"dashboard":name==="team.claim"||name==="team.join"&&args.claimTaskId?"provision":name==="team.inspect"&&(args.gitEvidence||args.file)||["team.scan","team.integrate","team.submit","team.review"].includes(name)?"execution":"control",async()=>fn(await identity(ctx),args,ctx)),{operation:name,compactText:name==="team.dashboard"}));
     }
     const obj=fields=>z.object(fields).strict();

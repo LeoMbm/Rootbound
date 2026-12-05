@@ -149,10 +149,10 @@ try{
   await bad("foreign","team.launch",intent,"different-user");
   const prepared=await ok("leader","team.launch",intent);
   await bad("leader","team.launch",intent);
-  await bad("worker8","team.claim",{teamId,taskId:launchTask});
   const pendingLaunch=await ok("leader","team.dashboard",{teamId});
   assert.equal(pendingLaunch.tasks.find(t=>t.id===launchTask).launch.state,"dispatching");
   assert.equal(authorityCalls,launchBefore,"launch ledger is model/sandbox free");
+  await bad("worker8","team.claim",{teamId,taskId:launchTask});
   const invitation={teamId,claimTaskId:launchTask,launchId:prepared.launch.id};
   await bad("leader","team.join",invitation);
   const concurrent=await Promise.all(["native1","native2"].map(session=>call(session,"team.join",invitation)));

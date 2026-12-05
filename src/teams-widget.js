@@ -393,7 +393,7 @@
           card.append(label,row(send,draft));
         }else if(task.waitingFor?.length)card.append(muted("Dependencies must be accepted before launch."));
         else if(task.assignee)card.append(muted("Already assigned to "+task.assignee+". Use that worker conversation."));
-        if(!task.waitingFor?.length)card.append(copyPrompt(manualInvite(task),"Invite prompt for "+task.title));
+        if(!task.waitingFor?.length&&!task.assignee)card.append(copyPrompt(manualInvite(task),"Invite prompt for "+task.title));
       }
       n.append(card);
     }
@@ -461,7 +461,7 @@
   function render(force=false){
     connection();if(!data)return;
     // Keep an open form or keyboard focus intact during automatic updates.
-    if(!force&&(form||$("body").contains(document.activeElement)))return;
+    if(!force&&(form||$("body").contains(document.activeElement)&&(tab!=="invites"||["TEXTAREA","INPUT"].includes(document.activeElement?.tagName))))return;
     $("heading").textContent=data.team?.name||"Rootbound Teams";
     $("metrics").hidden=!data.team;$("tabs").hidden=!data.team;
     const body=$("body");body.replaceChildren();

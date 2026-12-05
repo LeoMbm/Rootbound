@@ -315,15 +315,19 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
       return tx(()=>{joinMember(identity,ref,name);return snapshot(identity,ref);});
     },
     launchStatus(identity,ref,taskId){
-      member(identity,ref,false,false);task(ref,taskId);
+      member(identity,ref,true,false);task(ref,taskId);
       return publicLaunch(launchFor(taskId));
+    },
+    launchStatuses(identity,ref){
+      member(identity,ref,true,false);
+      return new Map(all("SELECT l.* FROM team_launches l JOIN tasks t ON t.id=l.task WHERE t.team=?",ref).map(l=>[l.task,publicLaunch(l)]));
     },
     prepareLaunch(identity,ref,taskId,mode){
       return tx(()=>{
         member(identity,ref,true,false);
         const item=task(ref,taskId),previous=launchFor(taskId);
         if(!LAUNCH_MODES.includes(mode))fail("Unsupported native launch mode");
-        if(item.state!=="pending"||item.assignee)fail("Only unassigned pending tasks can be launched");
+        if(item.state!=="pending"||item.invalidated_at||item.assignee)fail("Only unassigned pending tasks can be launched");
         if(JSON.parse(item.deps).some(dep=>!dependencyAccepted(ref,dep)))fail("Task dependencies are not accepted");
         if(previous&&isReservedLaunch(previous.state))fail("An invitation is already reserved; reconcile or cancel it first");
         const count=query("SELECT count(*) AS n FROM members WHERE team=? AND left_at IS NULL",ref).n;
@@ -375,10 +379,10 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
         if(!l||l.launch_id!==launchId||l.state==="cancelled")fail("Launch invitation expired or is no longer current");
         if(l.worker_session&&l.worker_session!==identity.session)fail("Launch invitation already belongs to another conversation");
         if(l.state==="claimed"){
-          if(item.owner!==identity.session||!["claimed","submitted","accepted"].includes(item.state))fail("Launch already completed; request a new invitation");
+          if(item.invalidated_at||item.owner!==identity.session||!["claimed","submitted","accepted"].includes(item.state))fail("Launch already completed; request a new invitation");
           member(identity,ref,false,false);return {joined:true,launch:publicLaunch(l)};
         }
-        if(item.state!=="pending"||(item.assignee&&item.assignee!==identity.session)||JSON.parse(item.deps).some(dep=>!dependencyAccepted(ref,dep)))fail("Launched task is no longer available");
+        if(item.state!=="pending"||item.invalidated_at||(item.assignee&&item.assignee!==identity.session)||JSON.parse(item.deps).some(dep=>!dependencyAccepted(ref,dep)))fail("Launched task is no longer available");
         if(this.active(identity))fail("Conversation already has a different task");
         const other=query("SELECT l.task FROM team_launches l JOIN tasks t ON t.id=l.task JOIN teams tm ON tm.id=t.team WHERE tm.scope=? AND l.worker_session=? AND l.state='joined' AND l.task<>?",identity.scope,identity.session,taskId);
         if(other)fail("Conversation already has a pending launch");

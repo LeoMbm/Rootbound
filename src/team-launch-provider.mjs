@@ -3,7 +3,6 @@
 // Future providers can implement this boundary without changing task ownership.
 export const NATIVE_CHAT_PROVIDER = "native-chat";
 export const LAUNCH_MODES = Object.freeze(["send", "draft"]);
-export const MAX_LAUNCH_BATCH = 4;
 export const RESERVED_LAUNCH_STATES = Object.freeze(["dispatching","sent","draft","uncertain","joined"]);
 export function isReservedLaunch(state) { return RESERVED_LAUNCH_STATES.includes(state); }
 export function buildLaunchInvitation({teamId,taskId,launchId,workerName}){
