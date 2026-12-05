@@ -160,6 +160,7 @@ try{
     const card=library.ui.locator(".item").filter({has:library.ui.getByRole("heading",{name:"Research specialist",exact:true})});
     await card.getByRole("button",{name:"Details",exact:true}).click();
     await card.getByRole("button",{name:"Apply profile",exact:true}).click();
+    await library.ui.getByRole("heading",{name:"Native lab",exact:true}).waitFor();
     await library.ui.getByRole("button",{name:"Save current team",exact:true}).click();
     await library.ui.getByLabel("Saved team name",{exact:true}).fill("Reusable research");
     await library.ui.getByRole("button",{name:"Save team template",exact:true}).click();

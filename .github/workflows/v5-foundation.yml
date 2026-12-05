@@ -82,7 +82,11 @@ jobs:
           node test/team-widget-browser.mjs
           node test/team-managed-widget-browser.mjs
           node test/team-native-launch-browser.mjs
-          node test/team-design-browser.mjs
+        env:
+          ROOTBOUND_PLAYWRIGHT_PATH: ${{ runner.temp }}/rootbound-ui/node_modules/playwright
+      - name: Studio visual and interaction checks
+        if: ${{ !cancelled() }}
+        run: node test/team-design-browser.mjs
         env:
           ROOTBOUND_PLAYWRIGHT_PATH: ${{ runner.temp }}/rootbound-ui/node_modules/playwright
           ROOTBOUND_UI_SCREENSHOT_DIR: ${{ runner.temp }}/rootbound-ui/screenshots

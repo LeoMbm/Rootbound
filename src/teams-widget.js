@@ -71,7 +71,7 @@
   function updateMetrics(){
     const values=[[data.tasks.length,"Tasks"],[data.tasks.filter(t=>t.state==="claimed").length,"Assigned"],[inboxEntries().length,"Need attention"],[data.tasks.filter(t=>t.state==="accepted").length+"/"+data.tasks.length,"Accepted"]];
     const n=$("metrics");if(n.children.length!==values.length){n.replaceChildren(...values.map(([,label])=>box("metric"+(label==="Need attention"?" attention":""),el("b",""),muted(label))));}
-    values.forEach(([value],i)=>textOf(n.children[i].firstChild,value));
+    values.forEach(([value,label],i)=>{textOf(n.children[i].firstChild,value);n.children[i].classList.toggle("attention",label==="Need attention"&&Number(value)>0);});
   }
   function request(method,params,timeout=30000){
     return new Promise((resolve,reject)=>{
@@ -154,7 +154,8 @@
     finally{busy=false;connection();if(refreshQueued){refreshQueued=false;queueMicrotask(()=>refresh(true));}else schedule();}
   }
   const provisioning=t=>t.state==="pending"?t.provisioning:null;
-  const attentionNeeded=t=>!!(t.state==="pending"&&["uncertain","dispatching"].includes(t.launch?.state)||t.blocker||t.state==="submitted"||t.state==="invalidated"||t.workspaceAuthorized===false||provisioning(t)?.state==="failed");
+  const liveDispatch=t=>launching&&t.launch?.state==="dispatching"&&data?.setup?.launchQueue?.items.some(e=>e.taskId===t.id&&e.state==="dispatching");
+  const attentionNeeded=t=>!!(t.state==="pending"&&["uncertain","dispatching"].includes(t.launch?.state)&&!liveDispatch(t)||t.blocker||t.state==="submitted"||t.state==="invalidated"||t.workspaceAuthorized===false||provisioning(t)?.state==="failed");
   const taskStatus=t=>provisioning(t)?.state==="failed"?["Provisioning failed","amber"]:provisioning(t)?.state==="retrying"?["Retrying snapshot","amber"]:provisioning(t)?.state==="provisioning"?["Preparing workspace","blue"]:provisioning(t)?.state==="queued"?["Workspace queued","muted"]:t.state==="invalidated"?["Rolled back","amber"]:t.workspaceAuthorized===false?["Access revoked","amber"]:t.blocker?["Blocked","amber"]:t.state==="submitted"?["Needs review","amber"]:t.state==="accepted"?["Accepted","green"]:t.waitingFor?.length?["Waiting on dependency","muted"]:t.state==="claimed"?["Claimed","blue"]:t.launch?.state==="uncertain"?["Delivery uncertain","amber"]:t.launch?.state==="dispatching"?["Delivery unconfirmed","amber"]:t.launch?.state==="draft"?["Draft prepared","muted"]:t.launch?.state==="sent"?["Waiting for worker","blue"]:t.launch?.state==="joined"?["Worker joined","blue"]:data?.setup?.launchQueue?.state!=="stopped"&&data?.setup?.launchQueue?.items.some(i=>i.taskId===t.id&&i.state==="queued")?["Queued to launch","muted"]:["Available","muted"];
   const status=t=>{const [label,color]=taskStatus(t);return el("span",label,"status "+color);};
   function progress(t){
@@ -182,7 +183,7 @@
       if(t.workspaceAuthorized===false)entries.push({t,kind:"access",title:"Workspace access revoked",description:"Verify local project permissions before continuing.",priority:0});
       if(t.blocker)entries.push({t,kind:"blocker",title:"Worker needs help",description:t.blocker,priority:0});
       if(provisioning(t)?.state==="failed")entries.push({t,kind:"provisioning",title:"Workspace preparation failed",description:provisioning(t).message||"Inspect the provisioning error.",priority:0});
-      if(t.state==="pending"&&["uncertain","dispatching"].includes(t.launch?.state))entries.push({t,kind:"launch",title:"Launch needs reconciliation",description:"Verify the original conversation before invalidating or resuming.",priority:1});
+      if(t.state==="pending"&&["uncertain","dispatching"].includes(t.launch?.state)&&!liveDispatch(t))entries.push({t,kind:"launch",title:"Launch needs reconciliation",description:"Verify the original conversation before invalidating or resuming.",priority:1});
       if(t.state==="submitted")entries.push({t,kind:"review",title:"Ready for review",description:"Inspect the submitted result and verify its criteria.",priority:1});
       if(t.state==="invalidated")entries.push({t,kind:"rollback",title:"Integrated result rolled back",description:"Inspect the task and downstream dependencies.",priority:0});
     }
@@ -203,7 +204,7 @@
   function laneFor(t){
     if(attentionNeeded(t))return "attention";
     if(t.state==="accepted")return "done";
-    if(t.state==="claimed"||t.operation||["queued","provisioning","retrying"].includes(provisioning(t)?.state)||["sent","joined"].includes(t.launch?.state))return "working";
+    if(t.state==="claimed"||t.operation||liveDispatch(t)||["queued","provisioning","retrying"].includes(provisioning(t)?.state)||["sent","joined"].includes(t.launch?.state))return "working";
     return "ready";
   }
   const laneNames={ready:"Ready / waiting",working:"Assigned / starting",attention:"Needs attention",done:"Accepted"};
@@ -222,6 +223,7 @@
     if(t.launch?.state==="sent")return ["Waiting for agent","blue"];
     if(t.launch?.state==="joined")return ["Agent joined","blue"];
     if(t.launch?.state==="draft")return ["Draft ready","muted"];
+    if(liveDispatch(t))return ["Sending invitation","blue"];
     if(["dispatching","uncertain"].includes(t.launch?.state))return ["Check launch","amber"];
     return taskStatus(t);
   }
@@ -309,7 +311,7 @@
     textOf(ui.count,tasks.length+" "+(ui.review?"submission": "task")+(tasks.length===1?"":"s"));
     show(ui.setup,!ui.review&&data.team.role==="leader"&&data.tasks.some(t=>t.mode==="write"&&t.state==="pending")&&data.setup?.automatic===false);
     if(ui.launch){const eligible=data.tasks.filter(launchEligible).length;const queue=data.setup?.launchQueue;const pending=data.tasks.some(t=>t.state==="pending");
-      ui.launch.disabled=writing||launching||(!pending&&!["ready","reconcile"].includes(queue?.state));ui.launch.title=eligible?Math.min(4,eligible)+" tasks available":"Manage pending invitations";
+      ui.launch.disabled=writing||launching||(!pending&&!data.tasks.some(t=>t.launch)&&!["ready","reconcile"].includes(queue?.state));ui.launch.title=eligible?Math.min(4,eligible)+" tasks available":"Manage pending invitations";
     }
     show(ui.rows,!!tasks.length&&!boardMode);show(ui.lanes,!!tasks.length&&boardMode);show(ui.nothing,!tasks.length);
     if(boardMode){
@@ -573,7 +575,7 @@
     finally{writing=false;if(data?.team?.id===teamId){await refresh(true);render(true);}}
   }
   function queueView(queue){
-    const prepared=queue.items.filter(e=>e.state!=="queued").length,claimed=queue.items.filter(e=>e.state==="claimed").length;
+    const prepared=queue.items.filter(e=>e.launchId).length,claimed=queue.items.filter(e=>e.state==="claimed").length;
     const n=panel("Launch queue",box("launch-summary",group(el("strong",claimed+" / "+queue.items.length+" agents confirmed"),muted(prepared+" invitations prepared")),el("span",({ready:"Ready to resume",reconcile:"Check invitation",complete:"Requests processed",stopped:"Stopped"})[queue.state],"status "+(queue.state==="reconcile"?"amber":"muted"))));
     const entries=el("details");entries.append(el("summary","Invitation details"));entries.open=queue.state==="reconcile";
     for(const entry of queue.items){
@@ -720,7 +722,7 @@
       const response=await call("team.library",{teamId,...args,confirmed:true});
       if(closed||data?.team?.id!==teamId)return;
       libraryForm=null;libraryData=null;
-      if(response.team){tab="overview";ingest(response,true);}
+      if(response.team&&typeof response.team==="object"&&Array.isArray(response.tasks)){tab="overview";ingest(response,true);}
       else{writing=false;await refresh(true);await loadLibrary();}
     }catch(error){libraryError=error.message;}
     finally{writing=false;render(true);schedule();if(!libraryData&&tab==="library"&&!libraryError)void loadLibrary();}
