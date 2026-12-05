@@ -64,7 +64,6 @@
     for(const b of [...$("tabs").children,...$("secondary").children]){
       const key=b.dataset.view,isCurrent=key===current;
       if(isCurrent)b.setAttribute("aria-current","page");else b.removeAttribute("aria-current");
-      b.setAttribute("aria-selected",String(isCurrent));
       textOf(b.lastChild,counts[key]||"");
     }
     if(secondaryViews.some(([k])=>k===view))$("more").open=true;
@@ -168,22 +167,11 @@
     if(mode==="pip")return;
     if(selected!==id){selected=id;detail=null;gitInfo=null;filePreview=null;form=null;}
     if(tab!=="review")tab="overview";render(true);void refresh(true);
-    if(matchMedia("(max-width:1039px)").matches)queueMicrotask(()=>agentUi?.rail.querySelector("button")?.focus({preventScroll:true}));
+    if(matchMedia("(max-width:1039px)").matches)queueMicrotask(()=>agentUi?.rail.querySelector("button")?.focus());
   }
   function closeInspector(){
     const previous=selected;selected=null;detail=null;gitInfo=null;filePreview=null;form=null;render(true);void refresh(true);
     queueMicrotask(()=>agentUi?.nodes.get(previous)?.button.focus({preventScroll:true}));
-  }
-  function taskRow(t){
-    const n=item(row(group(btn(t.title,()=>choose(t.id),"link"),muted((t.owner||t.assignee||provisioning(t)?.worker||"Unassigned")+" · "+(t.mode==="readonly"?"Read-only":"Write workspace"))),status(t)),progress(t));
-    if(t.blocker)n.append(el("p",t.blocker,"amber"));
-    if(t.launch)n.append(muted("Native launch · "+launchLabel(t.launch.state)+" · attempt "+t.launch.attempt));
-    const p=provisioning(t);
-    if(p){if(p.message)n.append(el("p",p.message,"amber"));else if(p.phase)n.append(muted(p.phase+(p.attempt?" · attempt "+p.attempt+"/"+(p.maxAttempts||3):"")));if(p.paths?.length)n.append(muted(p.paths.join(" · ")));}
-    if(t.waitingFor?.length)n.append(muted("Waiting for "+t.waitingFor.map(id=>data.tasks.find(x=>x.id===id)?.title||id).join(", ")));
-    if(t.agentProfile)n.append(muted(t.agentProfile.name+" · v"+t.agentProfile.version));
-    if(t.operation)n.append(muted((t.operation.phase==="queued"?"Queued: ":"Tool request: ")+(t.operation.label||t.operation.tool)));
-    if(t.lastActivity)n.append(muted("Last observed: "+activityLabel(t.lastActivity)+" · "+time(t.lastActivity.at)));return n;
   }
   function activityLabel(a){
     return a.label||({task_created:"Task created",profile_applied:"Profile assigned",launch_requested:"Invitation prepared",launch_sent:"Host acknowledged",launch_draft:"Draft requested",launch_joined:"Worker joined",launch_claimed:"Task claimed",claimed:"Task claimed",operation:"Tool operation",criterion_report:"Evidence reported",criterion_verify:"Evidence verified",submitted:"Submitted",accepted:"Accepted",blocked:"Blocker raised",provisioning_failed:"Workspace preparation failed",released:"Released",transferred:"Transferred"})[a.kind]||a.kind.replaceAll("_"," ");
@@ -244,6 +232,7 @@
     const verified=el("span",null,"verified"),reported=el("span",null,"reported"),bar=box("bar",verified,reported),criterion=muted("");
     bar.setAttribute("role","img");
     root.append(avatar,box("agent-main",box("agent-top",title,state),meta,last,box("agent-bottom",bar,criterion),alert));
+    root.addEventListener("click",event=>{if(!event.target.closest("button")&&mode!=="pip"&&!window.getSelection()?.toString())choose(t.id);});
     return {root,button:title,state,meta,last,alert,verified,reported,bar,criterion};
   }
   function updateAgentNode(n,t){
@@ -310,6 +299,7 @@
   }
   function paintAgentRows(){
     const ui=agentUi;if(!ui)return;
+    const focused=document.activeElement,wasFocused=ui.mainpane.contains(focused);
     const tasks=visibleAgents(ui.review),allIds=new Set(data.tasks.map(t=>t.id));
     for(const [id,n] of ui.nodes)if(!allIds.has(id)){n.root.remove();ui.nodes.delete(id);}
     for(const t of tasks){let n=ui.nodes.get(t.id);if(!n){n=makeAgentNode(t);ui.nodes.set(t.id,n);}updateAgentNode(n,t);}
@@ -329,6 +319,7 @@
       for(const lane of ui.laneMap.values())reconcileChildren(lane.items,[]);
       reconcileChildren(ui.rows,tasks.map(t=>ui.nodes.get(t.id).root));
     }
+    if(wasFocused&&focused?.isConnected&&!focused.disabled&&focused!==document.activeElement&&focused.closest(".agent-row"))focused.focus({preventScroll:true});
   }
   function paintInspector(force=false){
     const ui=agentUi;if(!ui)return;
@@ -337,10 +328,11 @@
     if(!shown){if(ui.rail.children.length)ui.rail.replaceChildren();ui.inspectorKey=null;return;}
     // Open evidence forms remain mounted across polling, except revoked access.
     if(!force&&form?.taskId===selected&&t.workspaceAuthorized!==false)return;
-    const key=JSON.stringify([selected,t,detail,gitInfo,filePreview,form,data.team.role,data.members,data.setup?.allowUiExclusions]);
+    const {lastActivity,operation,launch,...inspectable}=t;
+    const key=JSON.stringify([selected,inspectable,detail,gitInfo,filePreview,form,data.team.role,data.members.map(({name,self,leader})=>({name,self,leader})),data.tasks.filter(x=>["claimed","submitted"].includes(x.state)).map(x=>x.owner),data.setup?.allowUiExclusions]);
     if(!force&&ui.inspectorKey===key)return;
     ui.inspectorKey=key;
-    const back=btn("Back to agents",closeInspector,"ghost");back.prepend(glyph("back"));back.setAttribute("aria-label",ui.review?"Back to review":"Back to agents");
+    const back=btn(ui.review?"Back to review":"Back to agents",closeInspector,"ghost");back.prepend(glyph("back"));
     const head=box("inspector-header",el("span","Task inspector","eyebrow"),back);
     ui.rail.replaceChildren(head,inspector());
   }
@@ -581,11 +573,14 @@
     finally{writing=false;if(data?.team?.id===teamId){await refresh(true);render(true);}}
   }
   function queueView(queue){
-    const n=panel("Launch queue",muted(queue.nextIndex+" of "+queue.items.length+" invitations prepared · "+({ready:"Ready to resume",reconcile:"Check invitation",complete:"Requests processed",stopped:"Stopped"})[queue.state]));
+    const prepared=queue.items.filter(e=>e.state!=="queued").length,claimed=queue.items.filter(e=>e.state==="claimed").length;
+    const n=panel("Launch queue",box("launch-summary",group(el("strong",claimed+" / "+queue.items.length+" agents confirmed"),muted(prepared+" invitations prepared")),el("span",({ready:"Ready to resume",reconcile:"Check invitation",complete:"Requests processed",stopped:"Stopped"})[queue.state],"status "+(queue.state==="reconcile"?"amber":"muted"))));
+    const entries=el("details");entries.append(el("summary","Invitation details"));entries.open=queue.state==="reconcile";
     for(const entry of queue.items){
       const title=data.tasks.find(t=>t.id===entry.taskId)?.title||"Task";
-      n.append(row(group(el("strong",title),muted(entry.skipped||"")),el("span",entry.state==="queued"?(queue.state==="stopped"?"Discarded":"Not sent"):entry.state==="skipped"?"Skipped":entry.state==="superseded"?"Invitation replaced":launchLabel(entry.state),"status "+(entry.state==="claimed"?"green":entry.state==="uncertain"?"amber":"muted"))));
+      entries.append(item(row(group(el("strong",title),muted(entry.skipped||"")),el("span",entry.state==="queued"?(queue.state==="stopped"?"Discarded":"Not sent"):entry.state==="skipped"?"Skipped":entry.state==="superseded"?"Invitation replaced":launchLabel(entry.state),"status "+(entry.state==="claimed"?"green":entry.state==="uncertain"?"amber":"muted")))));
     }
+    n.append(entries);
     if(launching){
       const pause=btn(pauseLaunch?"Pausing after this request…":"Pause after current request",()=>{pauseLaunch=true;render(true);});pause.disabled=pauseLaunch;n.append(pause);
     }else if(["ready","reconcile"].includes(queue.state)){
@@ -671,10 +666,11 @@
       if(!count)n.append(quick);
       n.append(row(all,launch),muted("Up to four new conversations per click. First validate a single agent on this client; if the host rejects or times out, the batch stops."));
     }
-    const show=data.tasks.filter(t=>t.state==="pending"||t.launch);
-    for(const task of show){
+    const availableTasks=data.tasks.filter(t=>t.state==="pending"),history=data.tasks.filter(t=>t.state!=="pending"&&t.launch);
+    const launchCards=box("launch-cards");
+    for(const task of availableTasks){
       const l=task.launch,available=launchEligible(task);
-      const card=item(row(group(el("h3",task.title),muted(task.mode==="write"?"Isolated workspace when locally enabled":"Read-only · no extra workspace")),status(task)));
+      const card=item(row(group(el("h3",task.title),muted(task.mode==="write"?"Isolated workspace":"Read-only")),status(task)));card.classList.add("launch-card");
       if(l){card.append(muted(launchLabel(l.state)+" · attempt "+l.attempt+" · "+time(l.updated)));if(l.diagnostic)card.append(el("p",({timeout:"Host request timed out; delivery is unknown.",rejected:"Host rejected the request. This client may not support new-chat sending.",invalid_response:"Host returned an unexpected response.",interrupted:"Widget was interrupted before acknowledgement."})[l.diagnostic]||"Delivery unknown","amber"));}
       if(task.state==="pending"&&reservationStates.has(l?.state)){
         if(l.state==="joined"){
@@ -695,7 +691,7 @@
         if(capable&&available&&!queueOpen){
           const label=el("label","Select for batch"),check=el("input");check.type="checkbox";check.checked=launchSelection.has(task.id);check.disabled=launching||writing||(!check.checked&&launchSelection.size>=4);
           check.addEventListener("change",()=>{if(check.checked&&launchSelection.size<4)launchSelection.add(task.id);else launchSelection.delete(task.id);render(true);});label.prepend(check);
-          const send=btn("Launch agent",()=>launchBatch([task.id],"send"),"primary");
+          const send=btn("Launch agent",()=>launchBatch([task.id],"send"));
           const draft=btn("Choose model in draft",()=>launchBatch([task.id],"draft"));
           send.disabled=draft.disabled=launching||writing;
           card.append(label,row(send,draft));
@@ -703,9 +699,11 @@
         else if(task.assignee)card.append(muted("Already assigned to "+task.assignee+". Use that worker conversation."));
         if(!task.waitingFor?.length&&!task.assignee){const fallback=el("details");fallback.append(el("summary","Manual invitation"),copyPrompt(manualInvite(task),"Invite prompt for "+task.title));if(!capable)fallback.open=true;card.append(fallback);}
       }
-      n.append(card);
+      launchCards.append(card);
     }
-    if(!show.length)n.append(empty("No tasks to launch."));
+    if(availableTasks.length)n.append(el("h2","Available and pending tasks"),launchCards);
+    else n.append(empty("No tasks to launch."));
+    if(history.length){const recent=panel("Recent launches");for(const task of history){recent.append(item(row(group(el("h3",task.title),muted(launchLabel(task.launch.state)+" · attempt "+task.launch.attempt)),status(task))));}n.append(recent);}
     n.append(btn("Back to agents",()=>go("overview")));return n;
   }
   async function loadLibrary(){
@@ -730,7 +728,7 @@
   function field(label,control){const n=el("label",label);n.append(control);return n;}
   function textInput(value="",max=120){const n=el("input");n.type="text";n.value=value;n.maxLength=max;return n;}
   function libraryEditor(){
-    const f=libraryForm,n=box("form");
+    const f=libraryForm,n=box("form library-editor");
     if(f.kind==="profile"){
       const name=textInput(f.name,80),modeSelect=el("select"),instructions=el("textarea"),skills=textInput(f.skills?.join(", ")||"",1200);
       for(const value of ["readonly","write"]){const opt=el("option",value==="readonly"?"Read-only":"Isolated write");opt.value=value;modeSelect.append(opt);}
@@ -747,17 +745,18 @@
     }
     n.append(btn("Cancel",()=>{libraryForm=null;render(true);}));return n;
   }
+  function focusLibraryEditor(){queueMicrotask(()=>$("body").querySelector(".library-editor input")?.focus());}
   function libraryView(){
     const n=panel("Agent Library",muted("Reusable roles and teams. Choose models and reasoning levels in ChatGPT."));
     if(data.team.role!=="leader"){n.append(empty("Only the coordinator manages the library."));return n;}
     if(libraryError)n.append(el("p",libraryError,"amber"));
     if(!libraryData){n.append(btn(libraryBusy?"Loading…":"Load agent library",loadLibrary));return n;}
-    const top=row(btn("New profile",()=>{libraryForm={kind:"profile",mode:"readonly",skills:[]};render(true);},"primary"),btn("Save current team",()=>{libraryForm={kind:"save"};render(true);}));
+    const top=row(btn("New profile",()=>{libraryForm={kind:"profile",mode:"readonly",skills:[]};render(true);focusLibraryEditor();},"primary"),btn("Save current team",()=>{libraryForm={kind:"save"};render(true);focusLibraryEditor();}));
     n.append(top);
     if(libraryForm)n.append(libraryEditor());
     const profiles=panel("Profiles");
     for(const p of libraryData.profiles){
-      const card=item(row(group(el("h3",p.name),muted((p.mode==="readonly"?"Read-only":"Isolated write")+" · "+(p.builtin?"Built-in":"Custom")+" · v"+p.version)),btn(libraryProfile===p.id?"Hide details":"Details",()=>{libraryProfile=libraryProfile===p.id?null:p.id;render(true);})));
+      const card=item(row(box("avatar",glyph(({architect:"graph",engineer:"bot",qa:"review",designer:"library",performance:"activity",security:"settings"})[p.id]||"bot")),group(el("h3",p.name),muted((p.mode==="readonly"?"Read-only":"Isolated write")+" · "+(p.builtin?"Built-in":"Custom")+" · v"+p.version)),btn(libraryProfile===p.id?"Hide details":"Details",()=>{libraryProfile=libraryProfile===p.id?null:p.id;render(true);})));card.classList.add("profile-card");
       if(libraryProfile===p.id){
         card.append(el("p",p.instructions),muted("Skill labels: "+(p.skills.join(" · ")||"None")));
         const eligible=data.tasks.filter(t=>t.state==="pending"&&!reservationStates.has(t.launch?.state)&&t.mode===p.mode);
@@ -765,14 +764,14 @@
           const pick=el("select");for(const t of eligible){const o=el("option",t.title);o.value=t.id;pick.append(o);}
           card.append(field("Apply to pending task",pick),btn("Apply profile",()=>libraryAction({action:"apply_profile",profileId:p.id,expectedVersion:p.version,taskId:pick.value}),"primary"));
         }else card.append(muted("No pending tasks with matching permissions."));
-        card.append(btn(p.builtin?"Customize a copy":"Edit profile",()=>{libraryForm={kind:"profile",...p,...(p.builtin?{id:undefined,name:p.name+" copy"}:{})};render(true);}));
+        card.append(btn(p.builtin?"Customize a copy":"Edit profile",()=>{libraryForm={kind:"profile",...p,...(p.builtin?{id:undefined,name:p.name+" copy"}:{})};render(true);focusLibraryEditor();}));
       }
       profiles.append(card);
     }
     const saved=panel("Saved teams",muted("Reusable task graphs, scoped to this Rootbound connection."));
-    for(const t of libraryData.templates)saved.append(item(row(group(el("h3",t.name),muted(t.taskCount+" tasks")),btn("Use template",()=>{libraryForm={kind:"instantiate",template:t};render(true);}))));
+    for(const t of libraryData.templates)saved.append(item(row(group(el("h3",t.name),muted(t.taskCount+" tasks")),btn("Use template",()=>{libraryForm={kind:"instantiate",template:t};render(true);focusLibraryEditor();}))));
     if(!libraryData.templates.length)saved.append(empty("Save an existing team to reuse its workflow."));
-    n.append(box("columns",profiles,saved));return n;
+    n.append(box("columns library-columns",profiles,saved));return n;
   }
   function dependencies(){
     const n=panel("Dependency lanes",muted("Tasks are grouped by prerequisite depth. Select a task or its prerequisite to inspect it."));

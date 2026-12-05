@@ -190,6 +190,23 @@ body[data-mode=pip] .agent-layout[data-inspecting=true] .agent-mainpane{display:
 body[data-mode=pip] .inspector-rail{display:none}
 body[data-mode=pip] .metrics{margin-bottom:8px}
 @media(prefers-reduced-motion:reduce){*,*::before,*::after{transition:none!important;animation:none!important;scroll-behavior:auto!important}}
+
+.nav-count:empty{display:none}
+.agent-row{cursor:pointer}
+body[data-mode=pip] .agent-row{cursor:default}
+.agent-row:focus-within{outline:2px solid var(--focus);outline-offset:-2px}
+.launch-cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,240px),1fr));gap:10px;margin-bottom:12px}
+.launch-cards>.launch-card{padding:12px;border:1px solid var(--line);border-radius:var(--r);background:var(--surface)}
+.launch-card .row{gap:7px}
+.launch-card .primary{white-space:normal}
+.launch-summary strong{font-size:15px;letter-spacing:-.3px}
+.library-columns{margin-top:14px}
+.profile-card .avatar{border-radius:7px}
+.library-editor{margin:12px 0}
+.profile-card>.row{align-items:center}
+.profile-card>.row>.grow{flex:1}
+.profile-card .avatar{display:grid}
+@media(max-width:410px){.profile-card .avatar{width:24px;height:24px}.profile-card .avatar svg{width:13px;height:13px}}
 </style>
 </head>
 <body>
