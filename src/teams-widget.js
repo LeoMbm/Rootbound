@@ -9,6 +9,7 @@
   const muted=text=>el("p",text,"muted"),empty=text=>el("p",text,"empty");
   const time=t=>t?new Date(t).toLocaleTimeString([],{hour:"2-digit",minute:"2-digit",second:"2-digit"}):"—";
   let data=null,events=[],cursor=0,selected=null,detail=null,gitInfo=null,filePreview=null,scanInfo=null,performanceInfo=null,tab="overview",form=null,activityFilter="all",newEvents=0;
+  let renderDeferred=false;
   let ready=false,legacy=false,closed=false,paused=false,busy=false,writing=false,refreshQueued=false,intersecting=true,timer=null,failures=0,errorText="",mode="inline",modes=[],sequence=0;
   const pending=new Map(),active=new Set(["starting","running","stopping"]);
   const views=[["overview","Overview"],["tasks","Tasks"],["activity","Activity"],["review","Review"],["dependencies","Dependencies"],["resources","Resources"]];
@@ -60,7 +61,7 @@
       for(const task of p.taskUpserts||[])tasks.set(task.id,task);
       const {taskUpserts,taskRemovals,taskOrder,...sections}=p;
       payload={...data,...sections,tasks:taskOrder?taskOrder.map(id=>tasks.get(id)).filter(Boolean):[...tasks.values()],versions:payload.versions,events:payload.events,nextCursor:payload.nextCursor,hasMore:payload.hasMore,at:payload.at};
-      if(!changes&&!payload.events?.length){data=payload;connection();return;}
+      if(!changes&&!payload.events?.length){data=payload;connection();if(renderDeferred)render(false);return;}
     }
     if(!payload?.team){data=payload;events=[];cursor=0;selected=null;detail=null;render(true);return;}
     const changed=data?.team?.id!==payload.team.id;
@@ -280,7 +281,7 @@
   function invites(){
     const n=panel("Invite workers",muted("Open a new ChatGPT conversation for each task. The prompt contains the exact team and task IDs, so no task can be chosen by mistake."));
     for(const task of data.tasks.filter(t=>t.state==="pending")){
-      const prompt="Use Rootbound Teams. Join team "+data.team.id+" as "+(task.assignee||task.title.slice(0,60)+" "+task.id.slice(0,6))+". Use team.join with claimTaskId "+task.id+" to join and claim that exact task together, without selecting a workspace manually. Read the brief and criteria returned by the claim. Execute only the assigned task, use report_batch or submit evidence in team.submit. For managed file work, do not initialize Git or commit. Never modify the original project.";
+      const prompt="Use Rootbound Teams. Join team "+data.team.id+" as "+(task.assignee||task.title.slice(0,60)+" "+task.id.slice(0,6))+". Use team.join with claimTaskId "+task.id+" to join and claim that exact task together. If your connector lacks claimTaskId, use team.control action join_claim with teamId, taskId and memberName. Read the returned brief and criteria. Group independent searches with team.control search_batch and known file reads with codex.read_many. Publish separate notes with team.control publish_batch (notes, batchId). Submit evidence in team.submit or team.control submit_bundle if evidence is not exposed. For managed file work, do not initialize Git or commit. Never modify the original project.";
       const area=el("textarea");area.value=prompt;area.readOnly=true;area.setAttribute("aria-label","Invite prompt for "+task.title);
       const copy=btn("Copy prompt",async()=>{try{await navigator.clipboard.writeText(prompt);copy.textContent="Copied";}catch{area.focus();area.select();copy.textContent="Selected · copy manually";}});
       n.append(item(el("h3",task.title),muted(task.mode==="write"?"Automatic isolated workspace when locally enabled":"Read-only · no extra workspace"),area,copy));
@@ -346,10 +347,16 @@
     }
     n.append(muted("Read-only tasks create no extra checkout. Allocated blocks may be shared on APFS; unique physical usage is unknown."));return n;
   }
+  function renderMetrics(){
+    if(!data?.team)return;
+    const metrics=$("metrics");metrics.replaceChildren();
+    for(const [v,l] of [[data.members.length,"Members"],[data.tasks.filter(t=>t.state==="claimed").length,"Claimed"],[data.tasks.filter(attentionNeeded).length,"Need attention"],[data.tasks.filter(t=>t.state==="accepted").length+"/"+data.tasks.length,"Accepted"]])metrics.append(box("metric",el("b",v),muted(l)));
+  }
   function render(force=false){
     connection();if(!data)return;
     // Keep an open form or keyboard focus intact during automatic updates.
-    if(!force&&(form||$("body").contains(document.activeElement)))return;
+    if(!force&&(form||$("body").contains(document.activeElement))){renderDeferred=true;renderMetrics();return;}
+    renderDeferred=false;
     $("heading").textContent=data.team?.name||"Rootbound Teams";
     $("metrics").hidden=!data.team;$("tabs").hidden=!data.team;
     const body=$("body");body.replaceChildren();
@@ -357,13 +364,13 @@
       for(const t of data.teams||[])body.append(item(row(group(el("h3",t.name),muted(t.projectRef)),btn("Open",async()=>{try{ingest(await call("team.dashboard",{teamId:t.id}),true);schedule();}catch(e){notice(e.message);}}))));
       if(!(data.teams||[]).length)body.append(empty("No teams. Ask ChatGPT to create one."));return;
     }
-    const metrics=$("metrics");metrics.replaceChildren();
-    for(const [v,l] of [[data.members.length,"Members"],[data.tasks.filter(t=>t.state==="claimed").length,"Claimed"],[data.tasks.filter(attentionNeeded).length,"Need attention"],[data.tasks.filter(t=>t.state==="accepted").length+"/"+data.tasks.length,"Accepted"]])metrics.append(box("metric",el("b",v),muted(l)));
+    renderMetrics();
     const nav=$("tabs");nav.replaceChildren();for(const [key,label] of views){const b=btn(key==="activity"&&newEvents?label+" · "+newEvents:label,()=>{tab=key;form=null;if(key==="activity")newEvents=0;if(key==="review"&&data.tasks.find(t=>t.id===selected)?.state!=="submitted"){selected=null;detail=null;gitInfo=null;}render(true);});b.setAttribute("aria-selected",String(tab===key));nav.append(b);}
     body.append(mode==="pip"||tab==="overview"?overview():tab==="activity"?timeline():tab==="invites"?invites():tab==="dependencies"?dependencies():tab==="resources"?resources():tasksView(tab==="review"));
   }
   $("refresh").addEventListener("click",()=>refresh(true));$("pause").addEventListener("click",()=>{paused=!paused;connection();if(paused)clearTimeout(timer);else refresh(true);});
   $("expand").addEventListener("click",()=>display(mode==="fullscreen"?"inline":"fullscreen"));$("pip").addEventListener("click",()=>display(mode==="pip"?"inline":"pip"));
+  document.addEventListener("focusout",()=>queueMicrotask(()=>{if(renderDeferred&&!closed)render(false);}));
   document.addEventListener("visibilitychange",()=>{if(document.hidden)clearTimeout(timer);else refresh();});
   if(typeof IntersectionObserver==="function"){const observer=new IntersectionObserver(entries=>{intersecting=entries.some(e=>e.isIntersecting);if(!intersecting)clearTimeout(timer);else schedule();});observer.observe(document.querySelector("main"));window.addEventListener("pagehide",()=>observer.disconnect(),{once:true});}
   function teardown(){closed=true;clearTimeout(timer);for(const p of pending.values()){clearTimeout(p.deadline);p.reject(new Error("Widget closed"));}pending.clear();}

@@ -68,6 +68,7 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
       kind TEXT NOT NULL, body TEXT NOT NULL, created INTEGER NOT NULL
     );
     CREATE INDEX IF NOT EXISTS team_events_cursor ON team_events(team,seq);
+    CREATE TABLE IF NOT EXISTS team_memory_batches (team TEXT NOT NULL REFERENCES teams(id), actor TEXT NOT NULL, batch_id TEXT NOT NULL, notes TEXT NOT NULL, PRIMARY KEY(team,actor,batch_id));
   `);
   const query = (sql, ...args) => db.prepare(sql).get(...args);
   const all = (sql, ...args) => db.prepare(sql).all(...args);
@@ -409,12 +410,24 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
         return this.detail(identity,ref,taskId);
       });
     },
-    recordOperation(identity,taskId,{tool,outcome,durationMs,commandId=null,exitCode=null,label=null,file=null}) {
+    recordOperation(identity,taskId,{tool,outcome,durationMs,commandId=null,exitCode=null,label=null,file=null,requestId=null,phase=null,queueMs=null,guardMs=null,executionMs=null,requestedOperations=null}) {
       const current=this.active(identity);
       if(!current||current.id!==taskId)return;
       if(!/^codex\.[a-z_]+$/.test(tool)||!["ok","failed","started"].includes(outcome))fail("Invalid operation event");
       event(identity,current.team,"operation",{taskId,tool,outcome,durationMs:Math.max(0,Math.round(durationMs)),commandId,exitCode,
-        ...(label?{label:bounded(label,100)}:{}),...(file?{file:bounded(file,4096)}:{})});
+        ...(label?{label:bounded(label,100)}:{}),...(file?{file:bounded(file,4096)}:{}),
+        ...(requestId?{requestId,phase,queueMs,guardMs,executionMs}:{}),...(requestedOperations!==null?{requestedOperations}:{})});
+    },
+    operationSummary(identity,ref) {
+      member(identity,ref,true,false);
+      const rows=all("SELECT e.body,m.name FROM team_events e JOIN members m ON m.team=e.team AND m.session=e.actor WHERE e.team=? AND e.kind='operation' ORDER BY e.seq DESC LIMIT 1001",ref);
+      const groups=new Map();
+      for(const row of rows.slice(0,1000)){
+        const e=JSON.parse(row.body),key=JSON.stringify([e.taskId,row.name]);
+        const g=groups.get(key)??{taskId:e.taskId,agent:row.name,count:0,failed:0,totalDurationMs:0};
+        g.count++;if(e.outcome==="failed")g.failed++;g.totalDurationMs+=e.durationMs;groups.set(key,g);
+      }
+      return {scope:"latest 1000 recorded project operations in this team; excludes client/model latency",truncated:rows.length>1000,agents:[...groups.values()]};
     },
     active(identity) {
       const row = query("SELECT tasks.* FROM tasks JOIN teams ON teams.id=tasks.team WHERE teams.scope=? AND owner=? AND state IN ('claimed','submitted')", identity.scope,identity.session);
@@ -505,6 +518,21 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
         if(!accept)run("UPDATE team_criteria SET state='reported',review=NULL WHERE task=? AND state='verified'",taskId);
         event(identity,ref,accept?"accepted":"changes_requested",{taskId});
         return publicTask(task(ref,taskId));
+      });
+    },
+    publishBatch(identity,ref,notes,batchId) {
+      return tx(()=>{
+        member(identity,ref);
+        const key=bounded(batchId,120);
+        if(!Array.isArray(notes)||notes.length<1||notes.length>8)fail("Invalid memory batch");
+        const texts=notes.map(note=>bounded(note,4000));
+        if(texts.reduce((n,note)=>n+note.length,0)>16000)fail("Oversized memory batch");
+        const payload=JSON.stringify(texts);
+        const previous=query("SELECT notes FROM team_memory_batches WHERE team=? AND actor=? AND batch_id=?",ref,identity.session,key);
+        if(previous){if(previous.notes!==payload)fail("Batch key already used with different notes");return {published:true,count:texts.length,replayed:true};}
+        run("INSERT INTO team_memory_batches VALUES(?,?,?,?)",ref,identity.session,key,payload);
+        for(const text of texts)event(identity,ref,"memory",{text,batchId:key});
+        return {published:true,count:texts.length,replayed:false};
       });
     },
     publish(identity,ref,kind,body,to=null) {
