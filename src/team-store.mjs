@@ -1,6 +1,7 @@
 import { DatabaseSync } from "node:sqlite";
 import { randomUUID } from "node:crypto";
 import { NATIVE_CHAT_PROVIDER, LAUNCH_MODES, isReservedLaunch, buildLaunchInvitation, nextLaunchReceipt } from "./team-launch-provider.mjs";
+import { BUILTIN_PROFILES,validateProfile,orderTemplateTasks } from "./team-agent-library.mjs";
 import { teamTemplate } from "./team-templates.mjs";
 
 const fail = message => { throw new Error(message); };
@@ -73,6 +74,18 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
     CREATE TABLE IF NOT EXISTS team_lab_runs (
       team TEXT PRIMARY KEY REFERENCES teams(id), expected INTEGER NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS team_agent_profiles (
+      id TEXT PRIMARY KEY, scope TEXT NOT NULL, version INTEGER NOT NULL, data TEXT NOT NULL,
+      updated INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS team_profiles_scope ON team_agent_profiles(scope);
+    CREATE TABLE IF NOT EXISTS team_saved_templates (
+      id TEXT PRIMARY KEY, scope TEXT NOT NULL, name TEXT NOT NULL, data TEXT NOT NULL, created INTEGER NOT NULL,
+      UNIQUE(scope,name)
+    );
+    CREATE TABLE IF NOT EXISTS team_task_activity (
+      task TEXT PRIMARY KEY REFERENCES tasks(id), kind TEXT NOT NULL, at INTEGER NOT NULL, label TEXT
+    );
     CREATE TABLE IF NOT EXISTS team_cleanup_locks (
       workspace TEXT PRIMARY KEY
     );
@@ -115,6 +128,7 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
     const columns=all("PRAGMA table_info(tasks)");
     if(!columns.some(c=>c.name==="workspace_kind"))db.exec("ALTER TABLE tasks ADD COLUMN workspace_kind TEXT");
     if(!columns.some(c=>c.name==="submission_digest"))db.exec("ALTER TABLE tasks ADD COLUMN submission_digest TEXT");
+    if(!columns.some(c=>c.name==="agent_profile"))db.exec("ALTER TABLE tasks ADD COLUMN agent_profile TEXT");
     if(!columns.some(c=>c.name==="invalidated_at"))db.exec("ALTER TABLE tasks ADD COLUMN invalidated_at INTEGER");
   });
   function team(identity, ref) {
@@ -131,7 +145,12 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
     return query("SELECT * FROM tasks WHERE id=? AND team=?", taskId, ref) ?? fail("Task not found");
   }
   function event(identity, ref, kind, body) {
-    run("INSERT INTO team_events(team,actor,kind,body,created) VALUES(?,?,?,?,?)", ref, identity.session, kind, JSON.stringify(body), now());
+    const at=now();
+    run("INSERT INTO team_events(team,actor,kind,body,created) VALUES(?,?,?,?,?)", ref, identity.session, kind, JSON.stringify(body), at);
+    if(typeof body?.taskId==="string"&&query("SELECT 1 FROM tasks WHERE id=? AND team=?",body.taskId,ref)){
+      const label=kind==="operation"?String(body.label||body.tool||"Tool operation").slice(0,100):null;
+      run("INSERT INTO team_task_activity VALUES(?,?,?,?) ON CONFLICT(task) DO UPDATE SET kind=excluded.kind,at=excluded.at,label=excluded.label",body.taskId,kind,at,label);
+    }
   }
   function launchFor(taskId){return query("SELECT * FROM team_launches WHERE task=?",taskId)??null;}
   function publicLaunch(l){
@@ -191,10 +210,10 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
   }
   function dependencyAccepted(ref,taskId){const item=task(ref,taskId);return item.state==="accepted"&&!item.invalidated_at;}
   function publicTask(t) {
-    const { owner, assignee, ...rest } = t;
+    const { owner, assignee, agent_profile, ...rest } = t;
     const person = owner ? query("SELECT name FROM members WHERE team=? AND session=?", t.team, owner) : null;
     const assigned = assignee ? query("SELECT name FROM members WHERE team=? AND session=?", t.team, assignee) : null;
-    return { ...rest, state:t.invalidated_at?"invalidated":t.state, owner: person?.name ?? null, assignee: assigned?.name ?? null, deps: JSON.parse(t.deps) };
+    return { ...rest, state:t.invalidated_at?"invalidated":t.state, owner: person?.name ?? null, assignee: assigned?.name ?? null, deps: JSON.parse(t.deps), agentProfile:agent_profile?JSON.parse(agent_profile):null };
   }
   function snapshot(identity, ref, touch = true) {
     const t = member(identity, ref, false, touch);
@@ -205,7 +224,7 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
       modelTurnStarted: false,
     };
   }
-  function insertTask(identity, ref, { title, brief, mode, deps = [], criteria = [] }) {
+  function insertTask(identity, ref, { title, brief, mode, deps = [], criteria = [], agentProfile = null }) {
     member(identity, ref, true);
     if (!["readonly","write"].includes(mode) || !Array.isArray(deps) || deps.length > 32 || new Set(deps).size !== deps.length) fail("Invalid task mode or dependencies");
     if (query("SELECT count(*) AS n FROM tasks WHERE team=?",ref).n >= 256) fail("Team task limit reached");
@@ -215,6 +234,7 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
     if (new Set(titles).size !== titles.length) fail("Duplicate criteria");
     const taskId = id();
     run("INSERT INTO tasks(id,team,title,brief,mode,deps,state,created) VALUES(?,?,?,?,?,?,?,?)", taskId,ref,bounded(title,200),bounded(brief),mode,JSON.stringify(deps),"pending",now());
+    if(agentProfile){if(agentProfile.mode!==mode)fail("Profile mode must match task permissions");run("UPDATE tasks SET agent_profile=? WHERE id=?",JSON.stringify(agentProfile),taskId);}
     titles.forEach((title,index) => run("INSERT INTO team_criteria(id,task,title,position,state) VALUES(?,?,?,?,?)",id(),taskId,title,index,"pending"));
     event(identity,ref,"task_created",{taskId});
     return publicTask(task(ref,taskId));
@@ -346,7 +366,7 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
     detailAccess(identity,ref){member(identity,ref,false,false);},
     lookup(identity, ref) { const t = team(identity, ref); return { projectRef: t.project_ref }; },
     list(identity) { return all("SELECT t.id,t.name,t.project_ref AS projectRef,CASE WHEN m.session IS NULL THEN NULL WHEN t.leader=m.session THEN 'leader' ELSE 'worker' END AS role FROM teams t LEFT JOIN members m ON m.team=t.id AND m.session=? AND m.left_at IS NULL WHERE t.scope=? ORDER BY t.created DESC LIMIT 100", identity.session,identity.scope); },
-    create(identity, { name, projectRef, memberName, tasks = [], labSize = null }) {
+    create(identity, { name, projectRef, memberName, tasks = [], labSize = null, savedTemplateId = null }) {
       return tx(() => {
         const existing=query("SELECT * FROM teams WHERE scope=? AND name=?",identity.scope,bounded(name,120));
         if(existing){if(existing.leader!==identity.session||existing.project_ref!==projectRef)fail("Team name already exists");return snapshot(identity,existing.id);}
@@ -355,7 +375,12 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
         run("INSERT INTO members(team,session,name,seen) VALUES(?,?,?,?)", ref, identity.session, bounded(memberName,80), now());
         event(identity, ref, "created", {});
         if(!Array.isArray(tasks)||tasks.length>16)fail("At most 16 initial tasks");
-        for(const spec of tasks)insertTask(identity,ref,spec);
+        if(savedTemplateId){
+          const saved=query("SELECT data FROM team_saved_templates WHERE id=? AND scope=?",savedTemplateId,identity.scope);
+          if(!saved)fail("Saved team not found");
+          const refs=new Map();
+          for(const spec of orderTemplateTasks(JSON.parse(saved.data))){const created=insertTask(identity,ref,{...spec,deps:spec.deps.map(d=>refs.get(d))});refs.set(spec.key,created.id);}
+        }else for(const spec of tasks)insertTask(identity,ref,spec);
         if(labSize!==null){if(![1,4].includes(labSize)||tasks.length!==labSize||tasks.some(t=>t.mode!=="readonly"))fail("Invalid diagnostic team");run("INSERT INTO team_lab_runs VALUES(?,?)",ref,labSize);}
         return snapshot(identity, ref);
       });
@@ -382,6 +407,56 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
         const batch=batchFor(ref);
         if(batch&&["ready","reconcile"].includes(batch.state))fail("Resume or stop the existing launch queue first");
         return prepareLaunchInternal(identity,ref,taskId,mode);
+      });
+    },
+    library(identity,ref){
+      member(identity,ref,true,false);
+      return {profiles:[...BUILTIN_PROFILES,...all("SELECT * FROM team_agent_profiles WHERE scope=? ORDER BY updated DESC",identity.scope).map(p=>({id:p.id,version:p.version,builtin:false,...JSON.parse(p.data)}))],
+        templates:all("SELECT id,name,created,json_array_length(data) AS taskCount FROM team_saved_templates WHERE scope=? ORDER BY created DESC",identity.scope)};
+    },
+    saveProfile(identity,ref,input){
+      return tx(()=>{
+        member(identity,ref,true,false);
+        const value=validateProfile(input);
+        if(input.profileId){
+          const existing=query("SELECT * FROM team_agent_profiles WHERE id=? AND scope=?",input.profileId,identity.scope);
+          if(!existing||existing.version!==input.expectedVersion)fail("Profile changed or is not editable; refresh");
+          const version=existing.version+1;
+          run("UPDATE team_agent_profiles SET version=?,data=?,updated=? WHERE id=?",version,JSON.stringify(value),now(),existing.id);
+          return {id:existing.id,version,builtin:false,...value};
+        }
+        if(query("SELECT count(*) AS n FROM team_agent_profiles WHERE scope=?",identity.scope).n>=64)fail("Profile library limit reached");
+        const profileId=id();
+        run("INSERT INTO team_agent_profiles VALUES(?,?,?,?,?)",profileId,identity.scope,1,JSON.stringify(value),now());
+        return {id:profileId,version:1,builtin:false,...value};
+      });
+    },
+    applyProfile(identity,ref,taskId,profileId){
+      return tx(()=>{
+        member(identity,ref,true,false);const item=task(ref,taskId);
+        if(item.state!=="pending"||isReservedLaunch(launchFor(taskId)?.state))fail("Apply profiles before launch or claim");
+        const profile=this.library(identity,ref).profiles.find(p=>p.id===profileId);
+        if(!profile)fail("Profile not found");
+        if(profile.mode!==item.mode)fail("Profile mode must match task permissions");
+        run("UPDATE tasks SET agent_profile=? WHERE id=?",JSON.stringify(profile),taskId);
+        event(identity,ref,"profile_applied",{taskId});
+        return this.detail(identity,ref,taskId);
+      });
+    },
+    saveTeamTemplate(identity,ref,name){
+      return tx(()=>{
+        member(identity,ref,true,false);
+        const rows=all("SELECT * FROM tasks WHERE team=? ORDER BY created,id",ref);
+        if(rows.length<1||rows.length>16)fail("Saved teams require 1–16 tasks");
+        if(query("SELECT count(*) AS n FROM team_saved_templates WHERE scope=?",identity.scope).n>=64)fail("Saved team library limit reached");
+        const keys=new Map(rows.map((t,i)=>[t.id,String(i)]));
+        const specs=rows.map(t=>({key:keys.get(t.id),title:t.title,brief:t.brief,mode:t.mode,deps:JSON.parse(t.deps).map(d=>keys.get(d)),
+          criteria:all("SELECT title FROM team_criteria WHERE task=? ORDER BY position",t.id).map(c=>c.title),
+          agentProfile:t.agent_profile?JSON.parse(t.agent_profile):null}));
+        orderTemplateTasks(specs);
+        const templateId=id(),title=bounded(name,120);
+        run("INSERT INTO team_saved_templates VALUES(?,?,?,?,?)",templateId,identity.scope,title,JSON.stringify(specs),now());
+        return {id:templateId,name:title,taskCount:specs.length};
       });
     },
     launchBatch(identity,ref){
@@ -570,10 +645,12 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
         if(!byTask.has(c.task))byTask.set(c.task,[]);
         byTask.get(c.task).push(c);
       }
+      const activity=new Map(all("SELECT a.* FROM team_task_activity a JOIN tasks t ON t.id=a.task WHERE t.team=?",ref).map(a=>[a.task,a]));
       const tasks=state.tasks.map(t=>{
         const list=byTask.get(t.id)??[];
-        const {brief,result,review,...summary}=t;
-        return {...summary,waitingFor:t.deps.filter(dep=>states.get(dep)!=="accepted"),
+        const {brief,result,review,agentProfile,...summary}=t;
+        const last=activity.get(t.id);
+        return {...summary,agentProfile:agentProfile?{id:agentProfile.id,name:agentProfile.name,version:agentProfile.version}:null,lastActivity:last?{kind:last.kind,at:last.at,label:last.label}:null,waitingFor:t.deps.filter(dep=>states.get(dep)!=="accepted"),
           progress:{total:list.length,reported:list.filter(c=>c.state==="reported").length,verified:list.filter(c=>c.state==="verified").length},
           blocker:blockers.get(t.id)?.reason??null};
       });

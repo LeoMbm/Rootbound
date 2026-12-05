@@ -22,7 +22,7 @@ const evidenceBatch=z.array(evidenceSpec).min(1).max(24);
 const versionHash=z.string().regex(/^[a-f0-9]{64}$/);
 const knownVersions=z.object({sections:z.record(z.enum(["team","members","setup","capacity","detail","modelTurnStarted"]),versionHash),tasks:z.record(ref,versionHash).refine(v=>Object.keys(v).length<=256)}).strict();
 const taskSpec=z.object({title:label,brief:body,mode:z.enum(["readonly","write"]),criteria:z.array(z.string().min(1).max(240)).max(24).default([])}).strict();
-export const TEAM_TOOL_NAMES=Object.freeze(["team.create","team.join","team.status","team.tasks","team.claim","team.submit","team.review","team.memory","team.messages","team.dashboard","team.control","team.inspect","team.scan","team.integrate","team.performance","team.launch"]);
+export const TEAM_TOOL_NAMES=Object.freeze(["team.create","team.join","team.status","team.tasks","team.claim","team.submit","team.review","team.memory","team.messages","team.dashboard","team.control","team.inspect","team.scan","team.integrate","team.performance","team.launch","team.library"]);
 const uri="ui://rootbound/teams-v2.html";
 const widgetMeta={ui:{resourceUri:uri,visibility:["model","app"]},"openai/outputTemplate":uri};
 const globalWidgetMeta={...widgetMeta,"openai/ui":{entrypoints:[{type:"global"}]}};
@@ -416,6 +416,22 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
       if(args.action==="cancel")return teams.cancelLaunch(who,args.teamId,args.taskId,args.launchId);
       return teams.prepareLaunch(who,args.teamId,args.taskId,args.mode);
     },false,appMeta);
+    tool("team.library","Leader manages reusable instructional profiles and saved team structures. Profiles never change sandbox permissions or select a model. Saved teams contain task briefs, criteria and dependency structure, not results or workspaces.",z.discriminatedUnion("action",[
+      obj({...teamField,action:z.literal("list")}),
+      obj({...teamField,action:z.literal("save_profile"),profileId:ref.optional(),expectedVersion:z.number().int().min(1).optional(),name:label,mode:z.enum(["readonly","write"]),instructions:z.string().min(1).max(4000),skills:z.array(z.string().min(1).max(100)).max(12),confirmed:z.literal(true)}),
+      obj({...teamField,action:z.literal("apply_profile"),taskId:ref,profileId:z.string().min(1).max(100),confirmed:z.literal(true)}),
+      obj({...teamField,action:z.literal("save_team"),name:label,confirmed:z.literal(true)}),
+      obj({...teamField,action:z.literal("instantiate"),templateId:ref,name:label,projectRef:projectRef.optional(),confirmed:z.literal(true)})
+    ]),async(who,args)=>{
+      await dashboardAccess(who,args.teamId);teams.assertLeader(who,args.teamId);
+      if(args.action==="list")return teams.library(who,args.teamId);
+      if(args.action==="save_profile")return teams.saveProfile(who,args.teamId,args);
+      if(args.action==="apply_profile")return exclusive(args.taskId,()=>teams.applyProfile(who,args.teamId,args.taskId,args.profileId));
+      if(args.action==="save_team")return teams.saveTeamTemplate(who,args.teamId,args.name);
+      const target=await project(args.projectRef??teams.lookup(who,args.teamId).projectRef);
+      const created=teams.create(who,{name:args.name,projectRef:target.projectRef,memberName:"Coordinator",savedTemplateId:args.templateId});
+      return dashboard(who,created.team.id);
+    },false,interactiveMeta);
     tool("team.dashboard","Refresh the Teams widget from coordination state only. Does not launch model or authority processes.",obj({...teamField,after:z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),taskId:ref.optional(),known:knownVersions.optional()}),async(who,{teamId,after,taskId,known})=>dashboardDelta(await dashboard(who,teamId,{after:after??null,taskId:taskId??null}),known),true,appMeta);
     tool("team.inspect","Read task brief, criteria, evidence, blockers and submission. Optionally inspect actual Git changes in the authorized worker workspace. No merge or write.",obj({...teamField,taskId:ref,gitEvidence:z.boolean().default(false),file:z.string().min(1).max(4096).optional()}),async(who,{teamId,taskId,gitEvidence,file})=>{
       await dashboardAccess(who,teamId);
