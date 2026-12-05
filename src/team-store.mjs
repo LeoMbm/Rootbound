@@ -297,7 +297,7 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
     },
     detailAccess(identity,ref){member(identity,ref,false,false);},
     lookup(identity, ref) { const t = team(identity, ref); return { projectRef: t.project_ref }; },
-    list(identity) { return all("SELECT id,name,project_ref AS projectRef FROM teams WHERE scope=? ORDER BY created DESC LIMIT 100", identity.scope); },
+    list(identity) { return all("SELECT t.id,t.name,t.project_ref AS projectRef,CASE WHEN m.session IS NULL THEN NULL WHEN t.leader=m.session THEN 'leader' ELSE 'worker' END AS role FROM teams t LEFT JOIN members m ON m.team=t.id AND m.session=? AND m.left_at IS NULL WHERE t.scope=? ORDER BY t.created DESC LIMIT 100", identity.session,identity.scope); },
     create(identity, { name, projectRef, memberName, tasks = [] }) {
       return tx(() => {
         const existing=query("SELECT * FROM teams WHERE scope=? AND name=?",identity.scope,bounded(name,120));
@@ -336,6 +336,12 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
         event(identity,ref,"launch_requested",{taskId,attempt,mode});
         return {launch:publicLaunch(launchFor(taskId)),prompt:buildLaunchInvitation({teamId:ref,taskId,launchId,workerName})};
       });
+    },
+    launchInvitation(identity,ref,taskId,launchId){
+      member(identity,ref,true,false);task(ref,taskId);
+      const l=launchFor(taskId);
+      if(!l||l.launch_id!==launchId||!isReservedLaunch(l.state))fail("No current reserved invitation");
+      return {launch:publicLaunch(l),prompt:buildLaunchInvitation({teamId:ref,taskId,launchId,workerName:l.worker_name})};
     },
     launchReceipt(identity,ref,taskId,launchId,outcome){
       return tx(()=>{
@@ -565,7 +571,10 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
         const t = member(identity,ref);
         const item = task(ref,taskId);
         if (item.state !== "claimed" || (item.owner !== identity.session && t.leader !== identity.session)) fail("Release requires the task owner or leader and a claimed task");
-        run("UPDATE team_launches SET state='cancelled',updated=? WHERE task=? AND state='claimed'",now(),taskId);
+        if(launchFor(taskId)?.state==="claimed"){
+          run("UPDATE team_launches SET state='cancelled',updated=? WHERE task=?",now(),taskId);
+          run("UPDATE tasks SET assignee=NULL WHERE id=?",taskId);
+        }
         run("UPDATE tasks SET state='pending',owner=NULL,workspace=NULL,base_sha=NULL,branch=NULL,result=NULL,commit_sha=NULL,review=NULL,workspace_kind=NULL,submission_digest=NULL WHERE id=?",taskId);
         run("UPDATE team_criteria SET state='pending',evidence=NULL,review=NULL WHERE task=?",taskId);
         run("DELETE FROM team_blockers WHERE task=?",taskId);

@@ -11,7 +11,9 @@
   let data=null,events=[],cursor=0,selected=null,detail=null,gitInfo=null,filePreview=null,scanInfo=null,performanceInfo=null,tab="overview",form=null,activityFilter="all",newEvents=0;
   let ready=false,legacy=false,closed=false,paused=false,busy=false,writing=false,refreshQueued=false,intersecting=true,timer=null,failures=0,errorText="",mode="inline",modes=[],sequence=0;
   const pending=new Map(),active=new Set(["starting","running","stopping"]);
-  const views=[["overview","Overview"],["tasks","Tasks"],["activity","Activity"],["review","Review"],["dependencies","Dependencies"],["resources","Resources"]];
+  let nativeMessage=false,launching=false,launchSelection=new Set(),cancelSelection=null,launchNote="",launchRecovery=null;
+  const reservationStates=new Set(["dispatching","sent","draft","uncertain","joined"]);
+  const views=[["overview","Overview"],["tasks","Tasks"],["invites","Launch agents"],["activity","Activity"],["review","Review"],["dependencies","Dependencies"],["resources","Resources"]];
   function request(method,params,timeout=30000){
     return new Promise((resolve,reject)=>{
       if(closed)return reject(new Error("Widget closed"));
@@ -47,7 +49,7 @@
   function schedule(){
     clearTimeout(timer);
     if(closed||paused||document.hidden||!intersecting||!data?.team||!(ready||legacy))return;
-    const working=data.tasks.some(t=>t.state==="claimed"||["queued","provisioning","retrying"].includes(t.provisioning?.state)||t.operation||t.commands?.some(c=>active.has(c.status)));
+    const working=data.tasks.some(t=>t.state==="claimed"||reservationStates.has(t.launch?.state)||["queued","provisioning","retrying"].includes(t.provisioning?.state)||t.operation||t.commands?.some(c=>active.has(c.status)));
     timer=setTimeout(()=>refresh(),failures?Math.min(60000,5000*2**failures):working?5000:15000);
   }
   function ingest(payload,reset=false){
@@ -64,10 +66,10 @@
     }
     if(!payload?.team){data=payload;events=[];cursor=0;selected=null;detail=null;render(true);return;}
     const changed=data?.team?.id!==payload.team.id;
-    if(changed||reset){events=[];cursor=0;selected=null;detail=null;gitInfo=null;filePreview=null;scanInfo=null;performanceInfo=null;form=null;newEvents=0;}
+    if(changed||reset){launchSelection.clear();cancelSelection=null;launchNote="";launchRecovery=null;events=[];cursor=0;selected=null;detail=null;gitInfo=null;filePreview=null;scanInfo=null;performanceInfo=null;form=null;newEvents=0;}
     data={...payload,tasks:payload.tasks||[],members:payload.members||[]};
     const known=new Set(events.map(e=>e.seq));
-    for(const e of payload.events||[])if(!known.has(e.seq)){events.push(e);known.add(e.seq);if(!changed&&!reset&&tab!=="activity"&&["joined","blocked","submitted","transferred","changes_requested","provisioning_failed","provisioning_ready"].includes(e.kind))newEvents++;}
+    for(const e of payload.events||[])if(!known.has(e.seq)){events.push(e);known.add(e.seq);if(!changed&&!reset&&tab!=="activity"&&["joined","blocked","submitted","transferred","changes_requested","provisioning_failed","provisioning_ready","launch_joined","launch_claimed","launch_uncertain"].includes(e.kind))newEvents++;}
     events.sort((a,b)=>a.seq-b.seq);events=events.slice(-250);cursor=Math.max(cursor,payload.nextCursor||0);
     if(payload.detail?.id===selected)detail=payload.detail;
     else if(payload.detail===null)detail=null;
@@ -91,7 +93,7 @@
     finally{busy=false;connection();if(refreshQueued){refreshQueued=false;queueMicrotask(()=>refresh(true));}else schedule();}
   }
   const provisioning=t=>t.state==="pending"?t.provisioning:null;
-  const attentionNeeded=t=>!!(t.blocker||t.state==="submitted"||t.state==="invalidated"||t.workspaceAuthorized===false||provisioning(t)?.state==="failed");
+  const attentionNeeded=t=>!!(t.launch?.state==="uncertain"||t.blocker||t.state==="submitted"||t.state==="invalidated"||t.workspaceAuthorized===false||provisioning(t)?.state==="failed");
   const taskStatus=t=>provisioning(t)?.state==="failed"?["Provisioning failed","amber"]:provisioning(t)?.state==="retrying"?["Retrying snapshot","amber"]:provisioning(t)?.state==="provisioning"?["Preparing workspace","blue"]:provisioning(t)?.state==="queued"?["Workspace queued","muted"]:t.state==="invalidated"?["Rolled back","amber"]:t.workspaceAuthorized===false?["Access revoked","amber"]:t.blocker?["Blocked","amber"]:t.state==="submitted"?["Needs review","amber"]:t.state==="accepted"?["Accepted","green"]:t.waitingFor?.length?["Waiting on dependency","muted"]:t.state==="claimed"?["Claimed","blue"]:["Available","muted"];
   const status=t=>{const [label,color]=taskStatus(t);return el("span",label,"status "+color);};
   function progress(t){
@@ -104,6 +106,7 @@
   function taskRow(t){
     const n=item(row(group(btn(t.title,()=>choose(t.id),"link"),muted((t.owner||t.assignee||provisioning(t)?.worker||"Unassigned")+" · "+(t.mode==="readonly"?"Read-only":"Write workspace"))),status(t)),progress(t));
     if(t.blocker)n.append(el("p",t.blocker,"amber"));
+    if(t.launch)n.append(muted("Native launch · "+launchLabel(t.launch.state)+" · attempt "+t.launch.attempt));
     const p=provisioning(t);
     if(p){if(p.message)n.append(el("p",p.message,"amber"));else if(p.phase)n.append(muted(p.phase+(p.attempt?" · attempt "+p.attempt+"/"+(p.maxAttempts||3):"")));if(p.paths?.length)n.append(muted(p.paths.join(" · ")));}
     if(t.waitingFor?.length)n.append(muted("Waiting for "+t.waitingFor.map(id=>data.tasks.find(x=>x.id===id)?.title||id).join(", ")));
@@ -131,7 +134,7 @@
     const n=panel("Activity",muted("Latest 250 observed events · not model-thinking telemetry"));
     const filters=box("actions");for(const [key,label] of [["all","All"],["messages","Messages & memory"],["work","Work events"]]){const b=btn(label,()=>{activityFilter=key;render(true);});b.setAttribute("aria-pressed",String(key===activityFilter));filters.append(b);}n.append(filters);
     if(!events.length)n.append(empty("No events observed."));
-    const names={joined:"Member joined",left:"Member left",created:"Team created",task_created:"Task created",assigned:"Task assigned",claimed:"Task claimed",submitted:"Submitted",accepted:"Accepted",changes_requested:"Changes requested",blocked:"Blocker raised",blocker_resolved:"Blocker resolved",transferred:"Task transferred",criterion_report:"Evidence reported",criterion_verify:"Criterion verified",criterion_reopen:"Criterion reopened",released:"Task released",provisioning_queued:"Workspace queued",provisioning_retrying:"Snapshot retry",provisioning_failed:"Provisioning failed",provisioning_ready:"Workspace ready",future_exclusion_added:"Future exclusion approved"};
+    const names={joined:"Member joined",left:"Member left",created:"Team created",task_created:"Task created",assigned:"Task assigned",claimed:"Task claimed",submitted:"Submitted",accepted:"Accepted",changes_requested:"Changes requested",blocked:"Blocker raised",blocker_resolved:"Blocker resolved",transferred:"Task transferred",criterion_report:"Evidence reported",criterion_verify:"Criterion verified",criterion_reopen:"Criterion reopened",released:"Task released",provisioning_queued:"Workspace queued",provisioning_retrying:"Snapshot retry",provisioning_failed:"Provisioning failed",provisioning_ready:"Workspace ready",future_exclusion_added:"Future exclusion approved",launch_requested:"Launch requested",launch_sent:"Host acknowledged send",launch_draft:"Host acknowledged draft",launch_uncertain:"Launch outcome uncertain",launch_joined:"Worker joined",launch_claimed:"Worker claimed exact task",launch_cancelled:"Invitation invalidated"};
     for(const e of [...events].reverse().filter(e=>activityFilter==="all"||(activityFilter==="messages")===["message","memory"].includes(e.kind))){
       const b=e.body||{},t=data.tasks.find(x=>x.id===b.taskId),title=e.kind==="operation"?(b.label||b.tool)+" · "+b.outcome:e.kind==="command_state"?"Command "+b.status:names[e.kind]||e.kind;
       n.append(box("event",el("span",time(e.created),"muted mono"),group(el("h3",e.name+" · "+title),muted([t?.title,b.to,b.text,b.note,b.message,b.relative,b.file,b.paths?.join(", "),b.commitSha?.slice(0,12),b.durationMs!=null?b.durationMs+" ms":null,b.exitCode!=null?"exit "+b.exitCode:null].filter(Boolean).join(" · ")))));
@@ -277,16 +280,125 @@
     if(!review&&data.team.role==="leader"){list.append(btn("Invite workers",()=>{tab="invites";render(true);}));list.append(btn("Add workflow template",()=>openForm({kind:"template",options:["research","delivery","audit"]})));if(form?.kind==="template")list.append(formView());}
     return box("columns",list,inspector());
   }
-  function invites(){
-    const n=panel("Invite workers",muted("Open a new ChatGPT conversation for each task. The prompt contains the exact team and task IDs, so no task can be chosen by mistake."));
-    for(const task of data.tasks.filter(t=>t.state==="pending")){
-      const prompt="Use Rootbound Teams. Join team "+data.team.id+" as "+(task.assignee||task.title.slice(0,60)+" "+task.id.slice(0,6))+". Use team.join with claimTaskId "+task.id+" to join and claim that exact task together, without selecting a workspace manually. Read the brief and criteria returned by the claim. Execute only the assigned task, use report_batch or submit evidence in team.submit. For managed file work, do not initialize Git or commit. Never modify the original project.";
-      const area=el("textarea");area.value=prompt;area.readOnly=true;area.setAttribute("aria-label","Invite prompt for "+task.title);
-      const copy=btn("Copy prompt",async()=>{try{await navigator.clipboard.writeText(prompt);copy.textContent="Copied";}catch{area.focus();area.select();copy.textContent="Selected · copy manually";}});
-      n.append(item(el("h3",task.title),muted(task.mode==="write"?"Automatic isolated workspace when locally enabled":"Read-only · no extra workspace"),area,copy));
+  function launchLabel(state){
+    return ({dispatching:"Request prepared · delivery unconfirmed",sent:"Host acknowledged · waiting for worker",draft:"Draft requested · choose model and send",uncertain:"Delivery uncertain · reconcile before retry",joined:"Worker joined · claim not yet confirmed",claimed:"Worker claimed task",cancelled:"Invitation invalidated"})[state]||state;
+  }
+  function launchEligible(t){return t.state==="pending"&&!t.assignee&&!t.waitingFor?.length&&!reservationStates.has(t.launch?.state);}
+  function copyPrompt(prompt,title){
+    const area=el("textarea");area.value=prompt;area.readOnly=true;area.setAttribute("aria-label",title);
+    const copy=btn("Copy prompt",async()=>{try{await navigator.clipboard.writeText(prompt);copy.textContent="Copied";}catch{area.focus();area.select();copy.textContent="Selected · copy manually";}});
+    return box("stack",area,copy);
+  }
+  function manualInvite(task){
+    return "Use Rootbound Teams. Join team "+data.team.id+" as "+(task.assignee||task.title.slice(0,60)+" "+task.id.slice(0,6))+". Use team.join with claimTaskId "+task.id+" to claim that exact task together. Read the brief and criteria returned by the claim. Execute only the assigned task, report evidence and submit. Never modify the original project or integrate changes.";
+  }
+  async function launchBatch(taskIds,launchMode){
+    if(launching||writing||closed||!ready||!nativeMessage||data?.team?.role!=="leader")return;
+    if(!taskIds.length||taskIds.length>4||(launchMode==="draft"&&taskIds.length!==1))return;
+    const teamId=data.team.id;launching=true;writing=true;clearTimeout(timer);
+    launchNote="Preparing "+taskIds.length+" invitation"+(taskIds.length===1?"":"s")+"…";render(true);
+    let acknowledged=0;
+    try{
+      for(const taskId of taskIds){
+        if(closed||data?.team?.id!==teamId)break;
+        // Only reserve a task immediately before dispatch. If the widget is
+        // destroyed, untouched tasks remain available and no resend occurs.
+        const prepared=await call("team.launch",{teamId,action:"prepare",taskId,mode:launchMode,confirmed:true});
+        const launchId=prepared.launch.id;
+        let outcome="uncertain";
+        try{
+          if(closed||data?.team?.id!==teamId)throw new Error("Launcher context changed");
+          const result=await request("ui/message",{role:"user",content:[{type:"text",text:prepared.prompt}],_meta:{"openai/message":{target:"new",send:launchMode==="send"}}},30000);
+          if(!result||typeof result!=="object"||result.isError||result.error)throw new Error("Host did not acknowledge the request");
+          outcome=launchMode==="send"?"sent":"draft";
+        }catch{
+          // A timeout or rejection does not establish that no chat was opened.
+          // Never fall back to the active chat or resend automatically.
+        }
+        try{await call("team.launch",{teamId,action:"receipt",taskId,launchId,outcome});}
+        catch{launchNote="Receipt not recorded. The reservation remains; refresh and reconcile before retrying.";break;}
+        if(outcome==="uncertain"){launchNote="Delivery uncertain. Remaining tasks were not launched. Refresh and reconcile before retrying.";break;}
+        acknowledged++;launchSelection.delete(taskId);
+        launchNote=acknowledged+"/"+taskIds.length+" host requests acknowledged. Waiting for actual worker claims.";
+        if(launchMode==="draft")break;
+        // Sequential host requests, not a promise of parallel model execution.
+      }
+    }catch(error){launchNote="Launch stopped: "+error.message+". Refresh before retrying.";}
+    finally{
+      launching=false;writing=false;
+      if(!closed&&data?.team?.id===teamId){await refresh(true);render(true);schedule();}
     }
-    n.append(btn("Back to tasks",()=>{tab="tasks";render(true);}));
-    return n;
+  }
+  async function recoverInvite(task){
+    if(writing||launching)return;
+    const teamId=data.team.id;
+    try{
+      const response=await call("team.launch",{teamId,action:"invitation",taskId:task.id,launchId:task.launch.id});
+      if(data?.team?.id!==teamId)return;
+      launchRecovery={taskId:task.id,id:task.launch.id,prompt:response.prompt};render(true);
+    }catch(error){notice(error.message);}
+  }
+  async function cancelInvitation(task){
+    if(writing||launching)return;
+    const teamId=data.team.id;writing=true;
+    try{
+      await call("team.launch",{teamId,action:"cancel",taskId:task.id,launchId:task.launch.id,confirmed:true});
+      cancelSelection=null;launchRecovery=null;launchNote="Invitation invalidated. An old prompt cannot claim this task.";
+    }catch(error){notice(error.message);}
+    finally{writing=false;await refresh(true);render(true);}
+  }
+  function invites(){
+    const n=panel("Native Agent Launcher",muted("Launch independent ChatGPT conversations from this team. A host acknowledgement is not proof of a running agent."));
+    if(data.team.role!=="leader"){n.append(empty("Only the coordinator can launch agents. Return to the original leader conversation."));return n;}
+    n.append(muted("Model selection belongs to ChatGPT. Direct launch uses the host's available default; an editable draft lets you choose any model and reasoning level available to your account before sending."));
+    const capable=ready&&nativeMessage;
+    if(!capable)n.append(el("p","This client has not advertised native messaging. Manual invitations remain available; no automatic sending will be attempted.","amber"));
+    if(launchNote)n.append(el("p",launchNote,"notice"));
+    const eligible=data.tasks.filter(launchEligible);
+    for(const id of [...launchSelection])if(!eligible.some(t=>t.id===id))launchSelection.delete(id);
+    if(capable&&eligible.length){
+      const chosen=[...launchSelection],count=chosen.length;
+      const all=btn("Select up to 4 available",()=>{launchSelection=new Set(eligible.slice(0,4).map(t=>t.id));render(true);});
+      const launch=btn("Launch selected ("+count+")",()=>launchBatch([...launchSelection],"send"),"primary");
+      launch.disabled=launching||writing||!count||count>4;all.disabled=launching||writing;
+      n.append(row(all,launch),muted("Up to four new conversations per click. First validate a single agent on this client; if the host rejects or times out, the batch stops."));
+    }
+    const show=data.tasks.filter(t=>t.state==="pending"||t.launch);
+    for(const task of show){
+      const l=task.launch,available=launchEligible(task);
+      const card=item(row(group(el("h3",task.title),muted(task.mode==="write"?"Isolated workspace when locally enabled":"Read-only · no extra workspace")),status(task)));
+      if(l)card.append(muted(launchLabel(l.state)+" · attempt "+l.attempt+" · "+time(l.updated)));
+      if(task.state==="pending"&&reservationStates.has(l?.state)){
+        if(l.state==="joined"){
+          card.append(muted("Worker "+l.workerName+" has joined. Retry the claim in that same conversation if provisioning failed; do not launch a duplicate."));
+        }else{
+          card.append(muted("An invitation is reserved. Check whether ChatGPT opened or sent it; do not launch a duplicate."));
+          const recover=btn("Recover exact invitation",()=>recoverInvite(task));recover.disabled=launching||writing;card.append(recover);
+          if(launchRecovery?.id===l.id)card.append(copyPrompt(launchRecovery.prompt,"Reserved invitation for "+task.title));
+          if(cancelSelection===l.id){
+            card.append(el("p","Confirm only after checking the original chat or draft. This invalidates the invitation, not the ChatGPT conversation.","amber"));
+            const confirm=btn("Confirm invalidation",()=>cancelInvitation(task));confirm.disabled=launching||writing;
+            card.append(row(confirm,btn("Keep reservation",()=>{cancelSelection=null;render(true);})));
+          }else{
+            const cancel=btn("Invalidate invitation",()=>{cancelSelection=l.id;render(true);});cancel.disabled=launching||writing;card.append(cancel);
+          }
+        }
+      }else if(task.state==="pending"){
+        if(capable&&available){
+          const label=el("label","Select for batch"),check=el("input");check.type="checkbox";check.checked=launchSelection.has(task.id);check.disabled=launching||writing||(!check.checked&&launchSelection.size>=4);
+          check.addEventListener("change",()=>{if(check.checked&&launchSelection.size<4)launchSelection.add(task.id);else launchSelection.delete(task.id);render(true);});label.prepend(check);
+          const send=btn("Launch agent",()=>launchBatch([task.id],"send"),"primary");
+          const draft=btn("Choose model in draft",()=>launchBatch([task.id],"draft"));
+          send.disabled=draft.disabled=launching||writing;
+          card.append(label,row(send,draft));
+        }else if(task.waitingFor?.length)card.append(muted("Dependencies must be accepted before launch."));
+        else if(task.assignee)card.append(muted("Already assigned to "+task.assignee+". Use that worker conversation."));
+        if(!task.waitingFor?.length)card.append(copyPrompt(manualInvite(task),"Invite prompt for "+task.title));
+      }
+      n.append(card);
+    }
+    if(!show.length)n.append(empty("No tasks to launch."));
+    n.append(btn("Back to tasks",()=>{tab="tasks";render(true);}));return n;
   }
   function dependencies(){
     const n=panel("Dependency lanes",muted("Tasks are grouped by prerequisite depth. Select a task or its prerequisite to inspect it."));
@@ -354,12 +466,12 @@
     $("metrics").hidden=!data.team;$("tabs").hidden=!data.team;
     const body=$("body");body.replaceChildren();
     if(!data.team){
-      for(const t of data.teams||[])body.append(item(row(group(el("h3",t.name),muted(t.projectRef)),btn("Open",async()=>{try{ingest(await call("team.dashboard",{teamId:t.id}),true);schedule();}catch(e){notice(e.message);}}))));
+      for(const t of data.teams||[]){const open=btn("Open",async()=>{try{ingest(await call("team.dashboard",{teamId:t.id}),true);schedule();}catch(e){notice(e.message);}});if(t.role===null)open.disabled=true;body.append(item(row(group(el("h3",t.name),muted(t.role===null?"Open the original team conversation to manage this team":t.projectRef)),open)));}
       if(!(data.teams||[]).length)body.append(empty("No teams. Ask ChatGPT to create one."));return;
     }
     const metrics=$("metrics");metrics.replaceChildren();
     for(const [v,l] of [[data.members.length,"Members"],[data.tasks.filter(t=>t.state==="claimed").length,"Claimed"],[data.tasks.filter(attentionNeeded).length,"Need attention"],[data.tasks.filter(t=>t.state==="accepted").length+"/"+data.tasks.length,"Accepted"]])metrics.append(box("metric",el("b",v),muted(l)));
-    const nav=$("tabs");nav.replaceChildren();for(const [key,label] of views){const b=btn(key==="activity"&&newEvents?label+" · "+newEvents:label,()=>{tab=key;form=null;if(key==="activity")newEvents=0;if(key==="review"&&data.tasks.find(t=>t.id===selected)?.state!=="submitted"){selected=null;detail=null;gitInfo=null;}render(true);});b.setAttribute("aria-selected",String(tab===key));nav.append(b);}
+    const nav=$("tabs");nav.replaceChildren();for(const [key,label] of views.filter(([key])=>key!=="invites"||data.team.role==="leader")){const b=btn(key==="activity"&&newEvents?label+" · "+newEvents:label,()=>{tab=key;form=null;if(key==="activity")newEvents=0;if(key==="review"&&data.tasks.find(t=>t.id===selected)?.state!=="submitted"){selected=null;detail=null;gitInfo=null;}render(true);});b.setAttribute("aria-selected",String(tab===key));nav.append(b);}
     body.append(mode==="pip"||tab==="overview"?overview():tab==="activity"?timeline():tab==="invites"?invites():tab==="dependencies"?dependencies():tab==="resources"?resources():tasksView(tab==="review"));
   }
   $("refresh").addEventListener("click",()=>refresh(true));$("pause").addEventListener("click",()=>{paused=!paused;connection();if(paused)clearTimeout(timer);else refresh(true);});
@@ -382,7 +494,7 @@
   }
   window.addEventListener("openai:set_globals",legacyInit);
   if(window.parent!==window)request("ui/initialize",{appInfo:{name:"Rootbound Teams",version:"2.0.0"},appCapabilities:{},protocolVersion:"2026-01-26"},5000).then(result=>{
-    ready=true;legacy=false;window.parent.postMessage({jsonrpc:"2.0",method:"ui/notifications/initialized"},"*");hostContext(result?.hostContext);schedule();
+    ready=true;legacy=false;nativeMessage=Object.hasOwn(result?.hostCapabilities?.experimental??{},"openai/message")&&!!result?.hostCapabilities?.message?.text;window.parent.postMessage({jsonrpc:"2.0",method:"ui/notifications/initialized"},"*");hostContext(result?.hostContext);schedule();
   }).catch(()=>{legacyInit();if(!legacy)notice("Direct calls unavailable. Ask ChatGPT to show team status.");});
   legacyInit();
 })();

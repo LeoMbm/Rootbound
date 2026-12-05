@@ -388,9 +388,11 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
     tool("team.launch","App-only native conversation launch ledger. Prepare one exact pending task after user approval, record the host receipt, or cancel an unclaimed invitation. This tool does not send a message or start a model.",z.discriminatedUnion("action",[
       obj({...teamField,action:z.literal("prepare"),taskId:ref,mode:z.enum(["send","draft"]),confirmed:z.literal(true)}),
       obj({...teamField,action:z.literal("receipt"),taskId:ref,launchId:ref,outcome:z.enum(["sent","draft","uncertain"])}),
+      obj({...teamField,action:z.literal("invitation"),taskId:ref,launchId:ref}),
       obj({...teamField,action:z.literal("cancel"),taskId:ref,launchId:ref,confirmed:z.literal(true)})
     ]),async(who,args)=>{
       await dashboardAccess(who,args.teamId);teams.assertLeader(who,args.teamId);
+      if(args.action==="invitation")return teams.launchInvitation(who,args.teamId,args.taskId,args.launchId);
       if(args.action==="receipt")return teams.launchReceipt(who,args.teamId,args.taskId,args.launchId,args.outcome);
       if(busy.has(args.taskId))throw new Error("Task operation in progress");
       if(args.action==="cancel")return teams.cancelLaunch(who,args.teamId,args.taskId,args.launchId);
