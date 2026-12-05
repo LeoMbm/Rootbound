@@ -205,7 +205,7 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
     let acquired=false, releaseExecution=null;
     const startedAt=Date.now(),started=performance.now(),requestId=randomUUID();
     let phase="admission",queueMs=null,guardMs=null,executionMs=null;
-    const record=(outcome,extra={})=>{try{teams.recordOperation(who,task.id,{tool:name,outcome,durationMs:performance.now()-started,requestId,phase,queueMs,guardMs,executionMs,...extra});}catch{teamPerformance?.record("telemetryFailure",0);}};
+    const record=(outcome,extra={})=>{try{teams.recordOperation(who,task.id,{tool:name,outcome,durationMs:performance.now()-started,requestId,phase,queueMs,guardMs,executionMs,...extra});}catch{teamPerformance?.record?.("telemetryFailure",0);}};
     try {
       if(!readonlyTools.has(name)&&!writeTools.has(name)) throw new Error("This tool is unavailable during an active Teams task; use the assigned workspace tools");
       if(args.bindingRef||args.rescueRef) throw new Error("Continuity bindings cannot be combined with a Teams task");
@@ -309,7 +309,7 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
   function register(server) {
     function tool(name,description,schema,fn,readOnly=false,meta=null) {
       server.registerTool(name,{description,inputSchema:schema,annotations:{readOnlyHint:readOnly,destructiveHint:!readOnly,idempotentHint:false,openWorldHint:false},...(meta?{_meta:meta}:{})},
-        (args,ctx)=>typedToolResponse(()=>measured(name==="team.dashboard"?"dashboard":name==="team.claim"||name==="team.join"&&args.claimTaskId?"provision":name==="team.inspect"&&(args.gitEvidence||args.file)||["team.scan","team.integrate","team.submit","team.review"].includes(name)?"execution":"control",async()=>fn(await identity(ctx),args,ctx)),{operation:name,compactText:name==="team.dashboard"}));
+        (args,ctx)=>typedToolResponse(()=>measured(name==="team.dashboard"?"dashboard":name==="team.claim"||name==="team.join"&&args.claimTaskId||name==="team.control"&&args.action==="join_claim"?"provision":name==="team.inspect"&&(args.gitEvidence||args.file)||(["team.scan","team.integrate","team.submit","team.review"].includes(name)||name==="team.control"&&args.action==="submit_bundle")?"execution":"control",async()=>fn(await identity(ctx),args,ctx)),{operation:name,compactText:name==="team.dashboard"}));
     }
     const obj=fields=>z.object(fields).strict();
     tool("team.create","Create a persistent model-free team for an already authorized project, optionally with up to 16 independent tasks in one transaction. The widget generates invitations; agents claim their exact task and automatic workspaces are created on demand.",obj({name:label,projectRef,memberName:label,tasks:z.array(taskSpec).max(16).default([])}),async(who,args)=>{

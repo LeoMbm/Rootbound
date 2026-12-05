@@ -319,6 +319,11 @@
         if(pool)pane.append(muted("Executor roots "+pool.roots+"/"+pool.limit+" · created "+pool.created+" · evictions "+pool.evictions+" · waiting "+pool.waiting));
         if(p?.process)pane.append(muted("Node RSS "+(p.process.rssBytes/1048576).toFixed(1)+" MiB · mean CPU "+p.process.cpuMeanPercent+"% · event loop p95 "+(p.process.eventLoopP95Ms??"—")+" ms"));
         for(const [stage,m] of Object.entries(p?.stages||{}))pane.append(row(group(el("b",stage),muted(m.count+" observations · "+m.sampleCount+" recent samples")),muted("p50 "+m.p50+" · p95 "+m.p95+" · p99 "+m.p99+" ms")));
+        const teamOps=performanceInfo.teamOperations;
+        if(teamOps){
+          pane.append(el("h3","Current team · recorded operations"),muted(teamOps.scope+(teamOps.truncated?" · truncated":"")));
+          for(const a of teamOps.agents)pane.append(row(group(el("b",a.agent),muted((data.tasks.find(t=>t.id===a.taskId)?.title??a.taskId)+" · "+a.count+" calls · "+a.failed+" failed")),muted((a.totalDurationMs/1000).toFixed(2)+" s server time")));
+        }
         pane.append(muted("Stages can overlap. Values do not sum to end-to-end ChatGPT latency."));
         n.append(pane);
       }

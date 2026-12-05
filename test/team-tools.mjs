@@ -26,7 +26,7 @@ try{
   let grants=[mainRef,workRef,workRef2], authorityCalls=0;
   const store={listProjects:()=>projects,getCommand:()=>null};
   const authority={
-    async resolveAuthority({cwd}){authorityCalls++;return {trustedAncestor:cwd};},
+    async resolveAuthority({cwd}){authorityCalls++;return {trustedAncestor:cwd,effectiveCwd:cwd};},
     async exec({command,cwd,access}){
       assert.equal(access,"readOnly");
       try{return {exitCode:0,stdout:execFileSync(command[0],command.slice(1),{cwd,stdio:["ignore","pipe","pipe"]}).toString()};}
@@ -147,6 +147,9 @@ try{
   await bad("worker8","team.control",{teamId,taskId:compatTask,action:"search_batch",queries:[{query:"base"}]});
   const found=await ok("compat-worker","team.control",{teamId,taskId:compatTask,action:"search_batch",queries:[{query:"changed",glob:"a.txt"},{query:"not-present",glob:"a.txt"}]});
   assert.equal(found.logicalOperations,2);assert.equal(found.searches[0].count,1);assert.equal(found.searches[1].count,0);
+  const rejected=await runtime.invoke("codex.apply_patch",{patch:"no"},ctx("compat-worker"),passthrough);
+  assert.equal(rejected.isError,true);
+  await runtime.invoke("codex.command_exec",{access:"readOnly"},ctx("compat-worker"),async()=>({structuredContent:{exitCode:7}}));
   const memory={teamId,action:"publish_batch",notes:["Unique note 1","Unique note 2"],batchId:"compat-memory"};
   assert.equal((await ok("compat-worker","team.control",memory)).count,2);
   assert.equal((await ok("compat-worker","team.control",memory)).replayed,true);
@@ -155,7 +158,9 @@ try{
   assert.equal(log.filter(e=>e.body.batchId==="compat-memory").length,2);
   await bad("compat-worker","team.control",{teamId,action:"performance"});
   const metrics=await ok("leader","team.control",{teamId,action:"performance"});
-  assert.ok(metrics.teamOperations.agents.some(a=>a.taskId===compatTask&&a.count===1));
+  assert.ok(metrics.teamOperations.agents.some(a=>a.taskId===compatTask&&a.count===3&&a.failed===2&&a.stageSamples===3));
+  const batchOp=log.find(e=>e.kind==="operation"&&e.body.taskId===compatTask&&e.body.tool==="codex.search_many");
+  assert.equal(batchOp.body.requestedOperations,2);assert.ok(batchOp.body.requestId);assert.ok(batchOp.body.executionMs>=0);
   const bundle={teamId,taskId:compatTask,action:"submit_bundle",result:"Finished",evidence:[{criterionId:compat.task.criteria[0].id,note:"Read source"}]};
   assert.equal((await ok("compat-worker","team.control",bundle)).state,"submitted");
   assert.equal((await ok("compat-worker","team.control",bundle)).state,"submitted");

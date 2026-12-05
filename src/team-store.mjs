@@ -413,7 +413,7 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
     recordOperation(identity,taskId,{tool,outcome,durationMs,commandId=null,exitCode=null,label=null,file=null,requestId=null,phase=null,queueMs=null,guardMs=null,executionMs=null,requestedOperations=null}) {
       const current=this.active(identity);
       if(!current||current.id!==taskId)return;
-      if(!/^codex\.[a-z_]+$/.test(tool)||!["ok","failed","started"].includes(outcome))fail("Invalid operation event");
+      if(!/^(?:codex|local_mcp|studio)\.[a-z_]+$/.test(tool)||!["ok","failed","started"].includes(outcome))fail("Invalid operation event");
       event(identity,current.team,"operation",{taskId,tool,outcome,durationMs:Math.max(0,Math.round(durationMs)),commandId,exitCode,
         ...(label?{label:bounded(label,100)}:{}),...(file?{file:bounded(file,4096)}:{}),
         ...(requestId?{requestId,phase,queueMs,guardMs,executionMs}:{}),...(requestedOperations!==null?{requestedOperations}:{})});
@@ -424,8 +424,10 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
       const groups=new Map();
       for(const row of rows.slice(0,1000)){
         const e=JSON.parse(row.body),key=JSON.stringify([e.taskId,row.name]);
-        const g=groups.get(key)??{taskId:e.taskId,agent:row.name,count:0,failed:0,totalDurationMs:0};
-        g.count++;if(e.outcome==="failed")g.failed++;g.totalDurationMs+=e.durationMs;groups.set(key,g);
+        const g=groups.get(key)??{taskId:e.taskId,agent:row.name,count:0,failed:0,totalDurationMs:0,stageSamples:0,queueMs:0,guardMs:0,executionMs:0};
+        g.count++;if(e.outcome==="failed")g.failed++;g.totalDurationMs+=e.durationMs;
+        if(e.requestId){g.stageSamples++;g.queueMs+=e.queueMs??0;g.guardMs+=e.guardMs??0;g.executionMs+=e.executionMs??0;}
+        groups.set(key,g);
       }
       return {scope:"latest 1000 recorded project operations in this team; excludes client/model latency",truncated:rows.length>1000,agents:[...groups.values()]};
     },
