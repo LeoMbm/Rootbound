@@ -370,19 +370,19 @@
       if(l)card.append(muted(launchLabel(l.state)+" · attempt "+l.attempt+" · "+time(l.updated)));
       if(task.state==="pending"&&reservationStates.has(l?.state)){
         if(l.state==="joined"){
-          card.append(muted("Worker "+l.workerName+" has joined. Retry the claim in that same conversation if provisioning failed; do not launch a duplicate."));
+          card.append(muted("Worker "+l.workerName+" has joined. Retry the claim in that same conversation if provisioning failed. If the conversation is lost, explicitly invalidate its unclaimed reservation."));
         }else{
           card.append(muted("An invitation is reserved. Check whether ChatGPT opened or sent it; do not launch a duplicate."));
+        }
           const recover=btn("Recover exact invitation",()=>recoverInvite(task));recover.disabled=launching||writing;card.append(recover);
           if(launchRecovery?.id===l.id)card.append(copyPrompt(launchRecovery.prompt,"Reserved invitation for "+task.title));
           if(cancelSelection===l.id){
-            card.append(el("p","Confirm only after checking the original chat or draft. This invalidates the invitation, not the ChatGPT conversation.","amber"));
+            card.append(el("p",l.state==="joined"?"Confirm only if this worker cannot resume. Its unclaimed assignment is released; any workspace is retained. The original conversation is not stopped or deleted.":"Confirm only after checking the original chat or draft. This invalidates the invitation, not the ChatGPT conversation.","amber"));
             const confirm=btn("Confirm invalidation",()=>cancelInvitation(task));confirm.disabled=launching||writing;
             card.append(row(confirm,btn("Keep reservation",()=>{cancelSelection=null;render(true);})));
           }else{
             const cancel=btn("Invalidate invitation",()=>{cancelSelection=l.id;render(true);});cancel.disabled=launching||writing;card.append(cancel);
           }
-        }
       }else if(task.state==="pending"){
         if(capable&&available){
           const label=el("label","Select for batch"),check=el("input");check.type="checkbox";check.checked=launchSelection.has(task.id);check.disabled=launching||writing||(!check.checked&&launchSelection.size>=4);

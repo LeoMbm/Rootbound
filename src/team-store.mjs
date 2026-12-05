@@ -139,8 +139,14 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
   function launchAllowsClaim(identity,item){
     const l=launchFor(item.id);
     if(l&&isReservedLaunch(l.state)&&l.worker_session!==identity.session)return false;
+    if(l?.state==="cancelled"&&l.worker_session===identity.session&&item.assignee!==identity.session)return false;
     const pending=query("SELECT l.task FROM team_launches l JOIN tasks t ON t.id=l.task JOIN teams tm ON tm.id=t.team WHERE tm.scope=? AND l.worker_session=? AND l.state='joined' AND t.state='pending' AND l.task<>?",identity.scope,identity.session,item.id);
     return !pending;
+  }
+  function assertExpectedLaunch(identity,item,expectedLaunchId){
+    if(!expectedLaunchId)return;
+    const l=launchFor(item.id);
+    if(l?.launch_id!==expectedLaunchId||l.worker_session!==identity.session||!["joined","claimed"].includes(l.state))fail("Launch invitation expired or is no longer current");
   }
   function dependencyAccepted(ref,taskId){const item=task(ref,taskId);return item.state==="accepted"&&!item.invalidated_at;}
   function publicTask(t) {
@@ -273,8 +279,9 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
       });
     },
     assertLeader(identity,ref) {member(identity,ref,true,false);},
-    taskForClaim(identity,ref,taskId) {
+    taskForClaim(identity,ref,taskId,expectedLaunchId=null) {
       const t=member(identity,ref,false,false),item=task(ref,taskId);
+      assertExpectedLaunch(identity,item,expectedLaunchId);
       if(t.leader===identity.session)fail("Leader cannot claim tasks");
       if(item.state!=="pending"||(item.assignee&&item.assignee!==identity.session)||!launchAllowsClaim(identity,item))fail("Task is not available to this worker");
       if(JSON.parse(item.deps).some(dep=>!dependencyAccepted(ref,dep)))fail("Task dependencies are not accepted");
@@ -313,6 +320,11 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
     },
     join(identity, ref, name) {
       return tx(()=>{joinMember(identity,ref,name);return snapshot(identity,ref);});
+    },
+    claimLaunchId(identity,ref,taskId){
+      member(identity,ref,false,false);task(ref,taskId);
+      const l=launchFor(taskId);
+      return l?.state==="joined"&&l.worker_session===identity.session?l.launch_id:null;
     },
     launchStatus(identity,ref,taskId){
       member(identity,ref,true,false);task(ref,taskId);
@@ -366,7 +378,11 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
         member(identity,ref,true,false);const item=task(ref,taskId),l=launchFor(taskId);
         if(!l||l.launch_id!==launchId)fail("Launch attempt no longer current");
         if(l.state==="cancelled")return publicLaunch(l);
-        if(item.state!=="pending"||l.worker_session||!isReservedLaunch(l.state))fail("Cannot cancel a launch after a worker has joined; recover in the worker conversation");
+        if(item.state!=="pending"||!isReservedLaunch(l.state))fail("Cannot invalidate a claimed task; use existing task recovery");
+        if(l.worker_session){
+          if(l.state!=="joined"||item.assignee!==l.worker_session||this.active({scope:identity.scope,session:l.worker_session}))fail("Worker has active or changed assignments");
+          run("UPDATE tasks SET assignee=NULL WHERE id=?",taskId);
+        }
         run("UPDATE team_launches SET state='cancelled',updated=? WHERE task=?",now(),taskId);
         event(identity,ref,"launch_cancelled",{taskId,attempt:l.attempt});
         return publicLaunch(launchFor(taskId));
@@ -508,6 +524,7 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
         const target=query("SELECT session FROM members WHERE team=? AND name=? AND left_at IS NULL",ref,bounded(memberName,80));
         if(!target||target.session===t.leader||target.session===item.owner)fail("Choose a different joined worker");
         if(this.active({scope:identity.scope,session:target.session}))fail("Target worker already has an active task");
+        if(!launchAllowsClaim({scope:identity.scope,session:target.session},item))fail("Target worker has a pending native launch");
         run("UPDATE tasks SET owner=?,assignee=? WHERE id=?",target.session,target.session,taskId);
         event(identity,ref,"transferred",{taskId,to:memberName,note:bounded(note)});
         return this.detail(identity,ref,taskId);
@@ -524,10 +541,11 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
       const row = query("SELECT tasks.* FROM tasks JOIN teams ON teams.id=tasks.team WHERE teams.scope=? AND owner=? AND state IN ('claimed','submitted')", identity.scope,identity.session);
       return row ?? null;
     },
-    claim(identity, ref, taskId, workspace, { baseSha = null, branch = null, workspaceKind = null } = {}) {
+    claim(identity, ref, taskId, workspace, { baseSha = null, branch = null, workspaceKind = null, expectedLaunchId = null } = {}) {
       return tx(() => {
         const t = member(identity,ref);
         const item = task(ref,taskId);
+        assertExpectedLaunch(identity,item,expectedLaunchId);
         if (t.leader === identity.session) fail("The leader coordinates and reviews; use a worker conversation to claim tasks");
         if (item.state === "claimed" && item.owner === identity.session && item.workspace === workspace) return publicTask(item);
         if (item.state !== "pending" || (item.assignee && item.assignee!==identity.session)||!launchAllowsClaim(identity,item)) fail("Task is not available to this worker");

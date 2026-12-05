@@ -38,7 +38,6 @@ try{
   const joined=store.joinLaunch(worker(1),team,a,prepared.launch.id);
   assert.equal(joined.launch.state,"joined");
   assert.throws(()=>store.joinLaunch(worker(2),team,a,prepared.launch.id),/another conversation/i);
-  assert.throws(()=>store.cancelLaunch(leader,team,a,prepared.launch.id),/after a worker/i);
   assert.throws(()=>store.claim(worker(1),team,b,"main"),/not available/i);
   assert.equal(store.joinLaunch(worker(1),team,a,prepared.launch.id).launch.state,"joined");
   store.claim(worker(1),team,a,"main");
@@ -73,6 +72,14 @@ try{
   const launchE=store.prepareLaunch(leader,team,e,"send");
   store.joinLaunch(worker(4),team,d,launchD.launch.id);
   assert.throws(()=>store.joinLaunch(worker(4),team,e,launchE.launch.id),/pending launch/i);
+  assert.equal(store.claimLaunchId(worker(4),team,d),launchD.launch.id);
+  store.cancelLaunch(leader,team,d,launchD.launch.id);
+  assert.equal(store.detail(leader,team,d).assignee,null);
+  assert.throws(()=>store.claim(worker(4),team,d,"main",{expectedLaunchId:launchD.launch.id}),/expired/i);
+  assert.throws(()=>store.claim(worker(4),team,d,"main"),/not available/i);
+  const replacement=store.prepareLaunch(leader,team,d,"send");
+  store.joinLaunch(worker(6),team,d,replacement.launch.id);store.claim(worker(6),team,d,"main",{expectedLaunchId:replacement.launch.id});
+  assert.throws(()=>store.cancelLaunch(leader,team,d,replacement.launch.id),/claimed task/i);
   assert.equal(store.list(leader)[0].role,"leader");
   assert.equal(store.list(worker(5))[0].role,null);
   assert.equal(store.list(worker(4))[0].role,"worker");

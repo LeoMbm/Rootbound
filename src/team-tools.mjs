@@ -244,25 +244,26 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
     }
     finally { releaseExecution?.();if(acquired){busy.delete(task.id);starting.delete(task.id);operations.delete(task.id);} }
   }
-  async function claimTask(who,{teamId,taskId,workspaceRef},ctx){
+  async function claimTask(who,{teamId,taskId,workspaceRef,expectedLaunchId=null},ctx){
       const main=await authorizedTeam(who,teamId);
       const current=teams.active(who);
       taskId=taskId??(current?.team===teamId?current.id:teams.available(who,teamId)[0]?.id);
       if(!taskId)throw new Error("No eligible tasks available");
       const item=teams.inspectTask(who,teamId,taskId);
+      expectedLaunchId=expectedLaunchId??teams.claimLaunchId(who,teamId,taskId);
       if(current?.id===taskId && current.state==="claimed" && (item.mode==="readonly"||!workspaceRef||workspaceRef===current.workspace)) return teams.detail(who,teamId,taskId);
       if(claiming.has(who.session))throw new Error("This session already has a claim in progress");
       claiming.add(who.session);
       try{
-      if(item.mode==="readonly"){teams.claim(who,teamId,taskId,main.projectRef);return teams.detail(who,teamId,taskId);}
+      if(item.mode==="readonly"){teams.claim(who,teamId,taskId,main.projectRef,{expectedLaunchId});return teams.detail(who,teamId,taskId);}
       return await exclusive(taskId,async()=>{
-        teams.taskForClaim(who,teamId,taskId);
+        teams.taskForClaim(who,teamId,taskId,expectedLaunchId);
         if(!workspaceRef&&managedWorkspaces&&await managedWorkspaces.enabled(main)){
           teams.provisioningStatus(who,teamId,taskId,"queued");
           try{
             const record=await managedWorkspaces.provision(main,item,progress=>teams.provisioningStatus(who,teamId,taskId,progress.phase==="retrying"?"retrying":"provisioning",progress),ctx?.mcpReq?.signal??ctx?.signal);
             await project(record.workspaceRef);
-            const claimed=teams.claim(who,teamId,taskId,record.workspaceRef,{baseSha:record.baseline.digest,workspaceKind:"files"});
+            const claimed=teams.claim(who,teamId,taskId,record.workspaceRef,{baseSha:record.baseline.digest,workspaceKind:"files",expectedLaunchId});
             teams.provisioningStatus(who,teamId,taskId,"ready",{mode:record.mode});
             return {...claimed,...teams.detail(who,teamId,taskId),workspaceRoot:record.root,isolation:record.mode,skippedPaths:record.baseline.skipped,submissionInstructions:"Edit in the assigned workspace. No Git commit required; report evidence and call team.submit."};
           }catch(error){
@@ -277,12 +278,12 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
           await git(main,"merge-base","--is-ancestor",baseSha,"HEAD");
           return {baseSha,branch};
         };
-        if(workspaceRef){teams.claim(who,teamId,taskId,workspaceRef,await validate(workspaceRef));return teams.detail(who,teamId,taskId);}
+        if(workspaceRef){teams.claim(who,teamId,taskId,workspaceRef,{...await validate(workspaceRef),expectedLaunchId});return teams.detail(who,teamId,taskId);}
         for(const candidate of (await access()).projectRefs){
           if(candidate===main.projectRef)continue;
           let info;
           try{info=await validate(candidate);}catch{continue;}
-          try{teams.claim(who,teamId,taskId,candidate,info);return teams.detail(who,teamId,taskId);}
+          try{teams.claim(who,teamId,taskId,candidate,{...info,expectedLaunchId});return teams.detail(who,teamId,taskId);}
           catch(error){if(!String(error.message).includes("Workspace already reserved"))throw error;}
         }
         throw new Error("No eligible workspace. Enable automatic workspaces once with rootbound teams enable PROJECT, or connect a manual Git workspace.");
@@ -305,7 +306,7 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
         teams.joinLaunch(who,teamId,claimTaskId,launchId);
         const existing=teams.inspectTask(who,teamId,claimTaskId);
         if(existing.state==="submitted"||existing.state==="accepted")return {joined:true,task:teams.detail(who,teamId,claimTaskId)};
-        return {joined:true,task:await claimTask(who,{teamId,taskId:claimTaskId},ctx)};
+        return {joined:true,task:await claimTask(who,{teamId,taskId:claimTaskId,expectedLaunchId:launchId},ctx)};
       }
       await dashboardAccess(who,teamId);if(leave){if(claimTaskId)throw new Error("Cannot claim while leaving");return teams.leave(who,teamId);}if(!name)throw new Error("Joining requires a member name");
       const joined=teams.join(who,teamId,name);
