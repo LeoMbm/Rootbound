@@ -164,6 +164,10 @@ try{
   assert.equal(batchOp.body.requestedOperations,2);assert.ok(batchOp.body.requestId);assert.ok(batchOp.body.executionMs>=0);
   const catalog=await ok("compat-worker","team.control",{teamId,action:"providers"});
   assert.equal(catalog.revision,"context-providers-1");
+  assert.ok(catalog.contextCapture);
+  const captureRequest={teamId,taskId:compatTask,action:"context_read",paths:["a.txt"],queries:["base"]};
+  await bad("leader","team.control",captureRequest);
+  await bad("worker8","team.control",captureRequest);
   await bad("foreign","team.control",{teamId,action:"providers"},"different-user");
   const providerRequest={teamId,taskId:compatTask,action:"provider_call",provider:"rtk",operation:"status"};
   await bad("leader","team.control",providerRequest);
