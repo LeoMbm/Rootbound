@@ -2,6 +2,7 @@ import path from "node:path";
 import {randomUUID} from "node:crypto";
 import {performance} from "node:perf_hooks";
 import {searchPageAuthorized} from "./repo-tools.mjs";
+import {providerCatalogue,runContextProvider} from "./team-context-providers.mjs";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { realpath } from "node:fs/promises";
 import { createRequire } from "node:module";
@@ -33,7 +34,9 @@ const workflow=Object.freeze({
     search_batch:"teamId, taskId, queries: [{query, glob?, maxResults?}] (1–5, read-only)",
     publish_batch:"teamId, notes: [text], batchId (stable unique retry key)",
     submit_bundle:"teamId, taskId, result, evidence: [{criterionId,note}]",
-    performance:"teamId (leader only)"
+    performance:"teamId (leader only)",
+    providers:"teamId (read provider catalogue)",
+    provider_call:"teamId, taskId, provider (rtk/codegraph), operation, query? (opt-in read-only CLI)"
   }
 });
 const versionHash=z.string().regex(/^[a-f0-9]{64}$/);
@@ -44,11 +47,11 @@ const uri="ui://rootbound/teams-v2.html";
 const widgetMeta={ui:{resourceUri:uri,visibility:["model","app"]},"openai/outputTemplate":uri};
 const appMeta={ui:{visibility:["app"]},"openai/widgetAccessible":true};
 const interactiveMeta={ui:{visibility:["model","app"]},"openai/widgetAccessible":true};
-const readonlyTools=new Set(["codex.search_many","codex.repo_search","codex.read_many","codex.git_status","codex.git_diff","codex.project_context","codex.skill_list","codex.skill_read"]);
+const readonlyTools=new Set(["codex.provider_rtk","codex.provider_codegraph","codex.search_many","codex.repo_search","codex.read_many","codex.git_status","codex.git_diff","codex.project_context","codex.skill_list","codex.skill_read"]);
 const commandControls=new Set(["codex.command_poll","codex.command_write","codex.command_terminate"]);
 const writeTools=new Set(["codex.apply_patch","codex.precise_edit","codex.command_start","codex.command_exec"]);
 const activeStatuses=new Set(["starting","running","stopping"]);
-const leaseTools=new Set(["codex.search_many","codex.repo_search","codex.read_many","codex.git_status","codex.git_diff","codex.apply_patch","codex.precise_edit","codex.command_exec"]);
+const leaseTools=new Set(["codex.provider_rtk","codex.provider_codegraph","codex.search_many","codex.repo_search","codex.read_many","codex.git_status","codex.git_diff","codex.apply_patch","codex.precise_edit","codex.command_exec"]);
 // Deliberately omit raw argv, shell strings, stdout and file contents from telemetry.
 function operationLabel(name,args){
   if(!Array.isArray(args.command))return null;
@@ -477,12 +480,14 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
           incomplete:items.length<tasks.length||items.some(x=>x.error||x.truncated||x.storage?.truncated)||overlaps.length>200,modelTurnStarted:false};
       }finally{scans.delete(teamId);}
     },true,interactiveMeta);
-    tool("team.control","Teams workflow and compatibility actions: join_claim (teamId, taskId, memberName), search_batch (teamId, taskId, queries), publish_batch (teamId, notes, batchId), submit_bundle (teamId, taskId, result, evidence), performance (teamId). Also report_batch/verify_batch/reopen_batch (entries), report, verify, reopen, blocker, transfer and exclude_future. No model turn or conversation launch.",z.discriminatedUnion("action",[
+    tool("team.control","Teams workflow and compatibility actions: join_claim (teamId, taskId, memberName), search_batch (teamId, taskId, queries), publish_batch (teamId, notes, batchId), submit_bundle (teamId, taskId, result, evidence), performance (teamId), providers (teamId), provider_call (teamId, taskId, provider, operation, query?). Also report_batch/verify_batch/reopen_batch (entries), report, verify, reopen, blocker, transfer and exclude_future. No model turn or conversation launch.",z.discriminatedUnion("action",[
       obj({...teamField,action:z.literal("join_claim"),taskId:ref,memberName:label}),
       obj({...teamField,action:z.literal("search_batch"),taskId:ref,queries:z.array(searchSpec).min(1).max(5)}),
       obj({...teamField,action:z.literal("publish_batch"),notes:noteBatch,batchId:batchKey}),
       obj({...teamField,action:z.literal("submit_bundle"),taskId:ref,result:body,evidence:z.array(evidenceSpec).max(24).default([])}),
       obj({...teamField,action:z.literal("performance")}),
+      obj({...teamField,action:z.literal("providers")}),
+      obj({...teamField,action:z.literal("provider_call"),taskId:ref,provider:z.enum(["rtk","codegraph"]),operation:z.enum(["status","diff_stat","log","context","impact","callers"]),query:z.string().min(1).max(240).optional()}),
       obj({...teamField,taskId:ref,action:z.enum(["report","verify","reopen"]),criterionId:ref,note:body}),
       obj({...teamField,taskId:ref,action:z.enum(["report_batch","verify_batch","reopen_batch"]),entries:evidenceBatch}),
       obj({...teamField,taskId:ref,action:z.literal("blocker"),reason:z.string().min(1).max(1000).nullable()}),
@@ -497,6 +502,14 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
       if(args.action==="submit_bundle")return submitTask(who,args);
       if(args.action==="publish_batch")return teams.publishBatch(who,args.teamId,args.notes,args.batchId);
       if(args.action==="performance")return performanceSnapshot(who,args);
+      if(args.action==="providers"){teams.status(who,args.teamId);return providerCatalogue();}
+      if(args.action==="provider_call"){
+        const current=teams.active(who);
+        if(!current||current.team!==args.teamId||current.id!==args.taskId||current.state!=="claimed")throw new Error("Claim the exact task before using a context provider");
+        const response=await guarded(who,"codex.provider_"+args.provider,{},ctx,async({cwd})=>typedToolResponse(()=>runContextProvider({provider:args.provider,operation:args.operation,query:args.query,cwd,mode:current.mode,authorityExecutor}),{operation:"context_provider"}));
+        if(response.isError)throw Object.assign(new Error(response.structuredContent?.error??"Context provider failed"),{code:response.structuredContent?.errorCode??"CONTEXT_PROVIDER_FAILED",details:response.structuredContent});
+        return response.structuredContent;
+      }
       if(args.action==="search_batch"){
         const current=teams.active(who);
         if(!current||current.team!==args.teamId||current.id!==args.taskId||current.state!=="claimed")throw new Error("Claim the exact task before batch search");

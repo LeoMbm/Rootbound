@@ -1,0 +1,72 @@
+import path from "node:path";
+import {lstat,realpath} from "node:fs/promises";
+import {performance} from "node:perf_hooks";
+
+const config=Object.freeze({
+  rtk:{env:"ROOTBOUND_RTK_BIN",operations:["status","diff_stat","log"],upstream:"https://github.com/rtk-ai/rtk",edition:"OSS"},
+  codegraph:{env:"ROOTBOUND_CODEGRAPH_BIN",operations:["context","impact","callers"],upstream:"https://github.com/colbymchenry/codegraph"}
+});
+const rtkCommands=Object.freeze({
+  status:["git","status","--short"],
+  diff_stat:["git","diff","--stat"],
+  log:["git","log","-n","10","--oneline"]
+});
+const MAX_RESPONSE_BYTES=12000;
+function fail(message,code="CONTEXT_PROVIDER_INVALID"){const e=new Error(message);e.code=code;throw e;}
+function inside(root,target){const rel=path.relative(root,target);return rel===""||(!path.isAbsolute(rel)&&rel!==".."&&!rel.startsWith(".."+path.sep));}
+function validateQuery(value){
+  if(typeof value!=="string"||!value.trim()||value.length>240||value.trim().startsWith("-")||/[\x00-\x1f\x7f]/.test(value))fail("Provide a bounded symbol or task query, not CLI options");
+  return value.trim();
+}
+export function providerCatalogue(env=process.env,platform=process.platform){
+  return {
+    revision:"context-providers-1",
+    providers:Object.entries(config).map(([id,c])=>({id,operations:[...c.operations],upstream:c.upstream,configured:platform==="darwin"&&typeof env[c.env]==="string"&&path.isAbsolute(env[c.env]),status:platform!=="darwin"?"platform_not_validated":env[c.env]?"configured_not_verified":"disabled"})),
+    candidates:[
+      {id:"context-mode",status:"isolation_validation_required",upstream:"https://github.com/mksglu/context-mode"},
+      {id:"serena",status:"isolation_validation_required",upstream:"https://github.com/oraios/serena"},
+      {id:"ponytail",status:"optional_operator_skill",upstream:"https://github.com/DietrichGebert/ponytail"},
+      {id:"caveman",status:"optional_operator_skill",upstream:"https://github.com/JuliusBrussee/caveman"}
+    ],
+    scope:"Experimental opt-in CLI adapters; no auto install, no external MCP delegation, no model turns. Configuration does not prove availability."
+  };
+}
+export function providerArguments(provider,operation,query,cwd){
+  if(provider==="rtk"){
+    if(!Object.hasOwn(rtkCommands,operation)||query!==undefined)fail("Unsupported RTK operation");
+    return [...rtkCommands[operation]];
+  }
+  if(provider!=="codegraph")fail("Unknown context provider");
+  const value=validateQuery(query);
+  if(operation==="context")return ["context",value,"--path",cwd,"--format","json","--max-nodes","8","--no-code"];
+  if(operation==="impact")return ["impact",value,"--path",cwd,"--depth","2","--json"];
+  if(operation==="callers")return ["callers",value,"--path",cwd,"--limit","10","--json"];
+  fail("Unsupported CodeGraph operation");
+}
+export async function runContextProvider({provider,operation,query,cwd,mode,authorityExecutor,env=process.env,platform=process.platform,fs={lstat,realpath}}){
+  if(!Object.hasOwn(config,provider))fail("Unknown context provider");
+  if(platform!=="darwin")fail("Context provider adapter is experimental on macOS only","CONTEXT_PROVIDER_PLATFORM");
+  const args=providerArguments(provider,operation,query,cwd);
+  const configured=env[config[provider].env];
+  if(!configured||!path.isAbsolute(configured))fail("Provider disabled; the local operator must configure an absolute executable path","CONTEXT_PROVIDER_DISABLED");
+  const bin=await fs.realpath(configured);
+  const binary=await fs.lstat(bin);
+  if(!binary.isFile()||!(binary.mode&0o111)||inside(cwd,bin))fail("Provider executable must be an executable file outside the assigned workspace","CONTEXT_PROVIDER_BINARY");
+  if(provider==="codegraph"){
+    if(mode!=="readonly")fail("CodeGraph is restricted to read-only tasks until independent workspace indexing is validated","CONTEXT_PROVIDER_WORKSPACE");
+    const indexDir=path.join(cwd,".codegraph"),db=path.join(indexDir,"codegraph.db");
+    const directory=await fs.lstat(indexDir).catch(()=>null),file=await fs.lstat(db).catch(()=>null);
+    if(!directory?.isDirectory()||directory.isSymbolicLink()||!file?.isFile()||file.isSymbolicLink()||await fs.realpath(indexDir)!==indexDir||await fs.realpath(db)!==db)fail("A locally prepared, non-symlink CodeGraph index must exist at the exact workspace root","CONTEXT_PROVIDER_INDEX_REQUIRED");
+  }
+  const command=["/usr/bin/env","RTK_TELEMETRY_DISABLED=1","CODEGRAPH_TELEMETRY=0","GIT_OPTIONAL_LOCKS=0",bin,...args];
+  const started=performance.now();
+  // Only the existing Rootbound authority lane may execute the external binary.
+  const result=await authorityExecutor.exec({command,cwd,access:"readOnly",timeoutMs:20000});
+  const stdout=String(result.stdout??""),stderr=String(result.stderr??"");
+  const bytes=Buffer.byteLength(stdout)+Buffer.byteLength(stderr);
+  if(result.stdoutTruncated||result.stderrTruncated||bytes>MAX_RESPONSE_BYTES){
+    return {status:"failed",provider,operation,exitCode:result.exitCode,outputBytes:bytes,outputLimitBytes:MAX_RESPONSE_BYTES,outputOmitted:true,error:"Provider output exceeded the delivery budget. Narrow the query or use the existing paginated/raw Rootbound tools.",modelTurnStarted:false};
+  }
+  if(result.exitCode!==0)return {status:"failed",provider,operation,exitCode:result.exitCode,stderr,outputBytes:bytes,error:"Provider failed under the read-only authority. No automatic retry or privilege escalation.",modelTurnStarted:false};
+  return {status:"ok",provider,operation,exitCode:0,stdout,stderr,outputBytes:bytes,durationMs:Math.round(performance.now()-started),lossy:provider==="rtk",indexFreshness:provider==="codegraph"?"not_verified":null,modelTurnStarted:false};
+}
