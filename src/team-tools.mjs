@@ -21,9 +21,10 @@ const evidenceBatch=z.array(evidenceSpec).min(1).max(24);
 const versionHash=z.string().regex(/^[a-f0-9]{64}$/);
 const knownVersions=z.object({sections:z.record(z.enum(["team","members","setup","capacity","detail","modelTurnStarted"]),versionHash),tasks:z.record(ref,versionHash).refine(v=>Object.keys(v).length<=256)}).strict();
 const taskSpec=z.object({title:label,brief:body,mode:z.enum(["readonly","write"]),criteria:z.array(z.string().min(1).max(240)).max(24).default([])}).strict();
-export const TEAM_TOOL_NAMES=Object.freeze(["team.create","team.join","team.status","team.tasks","team.claim","team.submit","team.review","team.memory","team.messages","team.dashboard","team.control","team.inspect","team.scan","team.integrate","team.performance"]);
+export const TEAM_TOOL_NAMES=Object.freeze(["team.create","team.join","team.status","team.tasks","team.claim","team.submit","team.review","team.memory","team.messages","team.dashboard","team.control","team.inspect","team.scan","team.integrate","team.performance","team.launch"]);
 const uri="ui://rootbound/teams-v2.html";
 const widgetMeta={ui:{resourceUri:uri,visibility:["model","app"]},"openai/outputTemplate":uri};
+const globalWidgetMeta={...widgetMeta,"openai/ui":{entrypoints:[{type:"global"}]}};
 const appMeta={ui:{visibility:["app"]},"openai/widgetAccessible":true};
 const interactiveMeta={ui:{visibility:["model","app"]},"openai/widgetAccessible":true};
 const readonlyTools=new Set(["codex.repo_search","codex.read_many","codex.git_status","codex.git_diff","codex.project_context","codex.skill_list","codex.skill_read"]);
@@ -91,8 +92,10 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
   async function dashboard(who,teamId,args={}) {
     const current=await dashboardAccess(who,teamId);
     const data=teams.dashboard(who,teamId,args);
+    const launches=data.team.role==="leader"?teams.launchStatuses(who,teamId):new Map();
     for(const task of data.tasks){
       task.operation=operations.get(task.id)??null;
+      task.launch=launches.get(task.id)??null;
       const managed=teams.managedWorkspaceMeta(task.id);
       task.provisioning=teams.provisioning(task.id);
       if(task.state==="pending"&&["queued","provisioning","retrying"].includes(task.provisioning?.state)&&!busy.has(task.id))task.provisioning={...task.provisioning,state:"failed",code:"PROVISIONING_INTERRUPTED",message:"Previous provisioning is no longer active. Ask the same worker to retry; interrupted files are retained for local recovery."};
@@ -241,25 +244,26 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
     }
     finally { releaseExecution?.();if(acquired){busy.delete(task.id);starting.delete(task.id);operations.delete(task.id);} }
   }
-  async function claimTask(who,{teamId,taskId,workspaceRef},ctx){
+  async function claimTask(who,{teamId,taskId,workspaceRef,expectedLaunchId=null},ctx){
       const main=await authorizedTeam(who,teamId);
       const current=teams.active(who);
       taskId=taskId??(current?.team===teamId?current.id:teams.available(who,teamId)[0]?.id);
       if(!taskId)throw new Error("No eligible tasks available");
       const item=teams.inspectTask(who,teamId,taskId);
+      expectedLaunchId=expectedLaunchId??teams.claimLaunchId(who,teamId,taskId);
       if(current?.id===taskId && current.state==="claimed" && (item.mode==="readonly"||!workspaceRef||workspaceRef===current.workspace)) return teams.detail(who,teamId,taskId);
       if(claiming.has(who.session))throw new Error("This session already has a claim in progress");
       claiming.add(who.session);
       try{
-      if(item.mode==="readonly"){teams.claim(who,teamId,taskId,main.projectRef);return teams.detail(who,teamId,taskId);}
+      if(item.mode==="readonly"){teams.claim(who,teamId,taskId,main.projectRef,{expectedLaunchId});return teams.detail(who,teamId,taskId);}
       return await exclusive(taskId,async()=>{
-        teams.taskForClaim(who,teamId,taskId);
+        teams.taskForClaim(who,teamId,taskId,expectedLaunchId);
         if(!workspaceRef&&managedWorkspaces&&await managedWorkspaces.enabled(main)){
           teams.provisioningStatus(who,teamId,taskId,"queued");
           try{
             const record=await managedWorkspaces.provision(main,item,progress=>teams.provisioningStatus(who,teamId,taskId,progress.phase==="retrying"?"retrying":"provisioning",progress),ctx?.mcpReq?.signal??ctx?.signal);
             await project(record.workspaceRef);
-            const claimed=teams.claim(who,teamId,taskId,record.workspaceRef,{baseSha:record.baseline.digest,workspaceKind:"files"});
+            const claimed=teams.claim(who,teamId,taskId,record.workspaceRef,{baseSha:record.baseline.digest,workspaceKind:"files",expectedLaunchId});
             teams.provisioningStatus(who,teamId,taskId,"ready",{mode:record.mode});
             return {...claimed,...teams.detail(who,teamId,taskId),workspaceRoot:record.root,isolation:record.mode,skippedPaths:record.baseline.skipped,submissionInstructions:"Edit in the assigned workspace. No Git commit required; report evidence and call team.submit."};
           }catch(error){
@@ -274,12 +278,12 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
           await git(main,"merge-base","--is-ancestor",baseSha,"HEAD");
           return {baseSha,branch};
         };
-        if(workspaceRef){teams.claim(who,teamId,taskId,workspaceRef,await validate(workspaceRef));return teams.detail(who,teamId,taskId);}
+        if(workspaceRef){teams.claim(who,teamId,taskId,workspaceRef,{...await validate(workspaceRef),expectedLaunchId});return teams.detail(who,teamId,taskId);}
         for(const candidate of (await access()).projectRefs){
           if(candidate===main.projectRef)continue;
           let info;
           try{info=await validate(candidate);}catch{continue;}
-          try{teams.claim(who,teamId,taskId,candidate,info);return teams.detail(who,teamId,taskId);}
+          try{teams.claim(who,teamId,taskId,candidate,{...info,expectedLaunchId});return teams.detail(who,teamId,taskId);}
           catch(error){if(!String(error.message).includes("Workspace already reserved"))throw error;}
         }
         throw new Error("No eligible workspace. Enable automatic workspaces once with rootbound teams enable PROJECT, or connect a manual Git workspace.");
@@ -288,27 +292,35 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
   }
   function register(server) {
     function tool(name,description,schema,fn,readOnly=false,meta=null) {
-      server.registerTool(name,{description,inputSchema:schema,annotations:{readOnlyHint:readOnly,destructiveHint:!readOnly,idempotentHint:false,openWorldHint:false},...(meta?{_meta:meta}:{})},
+      server.registerTool(name,{...(name==="team.status"?{title:"Rootbound Teams"}:{}),description,inputSchema:schema,annotations:{readOnlyHint:readOnly,destructiveHint:!readOnly,idempotentHint:false,openWorldHint:false},...(meta?{_meta:meta}:{})},
         (args,ctx)=>typedToolResponse(()=>measured(name==="team.dashboard"?"dashboard":name==="team.claim"||name==="team.join"&&args.claimTaskId?"provision":name==="team.inspect"&&(args.gitEvidence||args.file)||["team.scan","team.integrate","team.submit","team.review"].includes(name)?"execution":"control",async()=>fn(await identity(ctx),args,ctx)),{operation:name,compactText:name==="team.dashboard"}));
     }
     const obj=fields=>z.object(fields).strict();
     tool("team.create","Create a persistent model-free team for an already authorized project, optionally with up to 16 independent tasks in one transaction. The widget generates invitations; agents claim their exact task and automatic workspaces are created on demand.",obj({name:label,projectRef,memberName:label,tasks:z.array(taskSpec).max(16).default([])}),async(who,args)=>{
       await project(args.projectRef);const created=teams.create(who,args);return dashboard(who,created.team.id);
     },false,widgetMeta);
-    tool("team.join","Join an existing team. Supply claimTaskId to join and claim the exact task in one call, returning the full brief and criteria. If provisioning fails, membership remains joined.",obj({...teamField,name:label.optional(),leave:z.boolean().default(false),claimTaskId:ref.optional()}),async(who,{teamId,name,leave,claimTaskId},ctx)=>{
+    tool("team.join","Join an existing team. Supply claimTaskId to join and claim the exact task in one call. Native invitations also require their launchId; do not omit it. Returns the full brief and criteria. If provisioning fails, membership remains joined.",obj({...teamField,name:label.optional(),leave:z.boolean().default(false),claimTaskId:ref.optional(),launchId:ref.optional()}),async(who,{teamId,name,leave,claimTaskId,launchId},ctx)=>{
+      if(launchId){
+        if(leave||!claimTaskId)throw new Error("Native invitation requires its exact claimTaskId");
+        await dashboardAccess(who,teamId);
+        teams.joinLaunch(who,teamId,claimTaskId,launchId);
+        const existing=teams.inspectTask(who,teamId,claimTaskId);
+        if(existing.state==="submitted"||existing.state==="accepted")return {joined:true,task:teams.detail(who,teamId,claimTaskId)};
+        return {joined:true,task:await claimTask(who,{teamId,taskId:claimTaskId,expectedLaunchId:launchId},ctx)};
+      }
       await dashboardAccess(who,teamId);if(leave){if(claimTaskId)throw new Error("Cannot claim while leaving");return teams.leave(who,teamId);}if(!name)throw new Error("Joining requires a member name");
       const joined=teams.join(who,teamId,name);
       if(!claimTaskId)return joined;
       return {joined:true,task:await claimTask(who,{teamId,taskId:claimTaskId},ctx)};
     });
-    server.registerResource("Rootbound Teams",uri,{title:"Rootbound Teams",mimeType:"text/html;profile=mcp-app"},async()=>({contents:[{uri,mimeType:"text/html;profile=mcp-app",text:readFileSync(new URL("./teams-widget.html",import.meta.url),"utf8").replace("/* ROOTBOUND_TEAMS_SCRIPT */",()=>readFileSync(new URL("./teams-widget.js",import.meta.url),"utf8")),_meta:{"openai/ui":{availableDisplayModes:["inline","fullscreen","pip"]}}}]}));
+    server.registerResource("Rootbound Teams",uri,{title:"Rootbound Teams",mimeType:"text/html;profile=mcp-app"},async()=>({contents:[{uri,mimeType:"text/html;profile=mcp-app",text:readFileSync(new URL("./teams-widget.html",import.meta.url),"utf8").replace("/* ROOTBOUND_TEAMS_SCRIPT */",()=>readFileSync(new URL("./teams-widget.js",import.meta.url),"utf8")),_meta:{"openai/ui":{availableDisplayModes:["inline","fullscreen"],preferredDisplayMode:"inline"}}}]}));
     tool("team.status","Discover teams or inspect a joined team's task board and members. Last seen is not model activity.",obj({teamId:ref.optional()}),async(who,{teamId})=>{
       if(!teamId) {
         const current=await access();
         return {teams:teams.list(who).filter(t=>current.projectRefs.includes(t.projectRef))};
       }
       return dashboard(who,teamId);
-    },true,widgetMeta);
+    },true,globalWidgetMeta);
     tool("team.tasks","Leader creates or assigns tasks; owner/leader releases a claimed task without deleting files.",z.discriminatedUnion("action",[
       obj({...teamField,action:z.literal("add"),title:label,brief:body,mode:z.enum(["readonly","write"]),deps:z.array(ref).max(32).default([]),criteria:z.array(z.string().min(1).max(240)).max(24).default([])}),
       obj({...teamField,action:z.literal("release"),taskId:ref,note:body}),
@@ -375,6 +387,19 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
       await dashboardAccess(who,teamId);teams.assertLeader(who,teamId);
       return {performance:teamPerformance?.snapshot()??null,pool:poolSnapshot(),scheduler:commandCapacity()};
     },true,interactiveMeta);
+    tool("team.launch","App-only native conversation launch ledger. Prepare one exact pending task after user approval, record the host receipt, or cancel an unclaimed invitation. This tool does not send a message or start a model.",z.discriminatedUnion("action",[
+      obj({...teamField,action:z.literal("prepare"),taskId:ref,mode:z.enum(["send","draft"]),confirmed:z.literal(true)}),
+      obj({...teamField,action:z.literal("receipt"),taskId:ref,launchId:ref,outcome:z.enum(["sent","draft","uncertain"])}),
+      obj({...teamField,action:z.literal("invitation"),taskId:ref,launchId:ref}),
+      obj({...teamField,action:z.literal("cancel"),taskId:ref,launchId:ref,confirmed:z.literal(true)})
+    ]),async(who,args)=>{
+      await dashboardAccess(who,args.teamId);teams.assertLeader(who,args.teamId);
+      if(args.action==="invitation")return teams.launchInvitation(who,args.teamId,args.taskId,args.launchId);
+      if(args.action==="receipt")return teams.launchReceipt(who,args.teamId,args.taskId,args.launchId,args.outcome);
+      if(busy.has(args.taskId))throw new Error("Task operation in progress");
+      if(args.action==="cancel")return teams.cancelLaunch(who,args.teamId,args.taskId,args.launchId);
+      return teams.prepareLaunch(who,args.teamId,args.taskId,args.mode);
+    },false,appMeta);
     tool("team.dashboard","Refresh the Teams widget from coordination state only. Does not launch model or authority processes.",obj({...teamField,after:z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),taskId:ref.optional(),known:knownVersions.optional()}),async(who,{teamId,after,taskId,known})=>dashboardDelta(await dashboard(who,teamId,{after:after??null,taskId:taskId??null}),known),true,appMeta);
     tool("team.inspect","Read task brief, criteria, evidence, blockers and submission. Optionally inspect actual Git changes in the authorized worker workspace. No merge or write.",obj({...teamField,taskId:ref,gitEvidence:z.boolean().default(false),file:z.string().min(1).max(4096).optional()}),async(who,{teamId,taskId,gitEvidence,file})=>{
       await dashboardAccess(who,teamId);

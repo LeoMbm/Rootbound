@@ -13,7 +13,7 @@ rootbound stop
 ROOTBOUND_TEAMS=1 ROOTBOUND_COMMAND_CONCURRENCY=4 ROOTBOUND_COMMAND_QUEUE=16 rootbound start /path/to/authorized-project
 ```
 
-Refresh the ChatGPT MCP connection to discover fifteen additional `team.*` tools (fourteen model-visible tools and one app-only dashboard refresh tool). Default non-Teams behavior (39 tools, one buffered command) is unchanged. Teams uses a saved connection with enforced project access and requires both `openai/session` and `openai/subject` metadata. If the host/tunnel omits them, Teams refuses to identify the caller; do not synthesize session IDs. Teams state is stored in the private Rootbound state directory (`teams.sqlite3`); raw host identifiers are not persisted.
+Refresh the ChatGPT MCP connection to discover sixteen additional `team.*` tools (fourteen model-visible tools and two app-only tools for dashboard refresh and native launch). Default non-Teams behavior (39 tools, one buffered command) is unchanged. Teams uses a saved connection with enforced project access and requires both `openai/session` and `openai/subject` metadata. If the host/tunnel omits them, Teams refuses to identify the caller; do not synthesize session IDs. Teams state is stored in the private Rootbound state directory (`teams.sqlite3`); raw host identifiers are not persisted.
 
 In the leader chat: ask Rootbound to create a team and create tasks with scoped briefs and acceptance criteria. In separate conversations: list teams, join the selected team, and claim one available task. Research tasks use the original project read-only. Write tasks automatically use distinct managed file workspaces when locally enabled; without that consent, use explicitly connected Git worktrees. The leader can assign pending tasks to named workers. Omitting the task ID claims the next eligible task; omitting the workspace reference selects an eligible clean, already authorized workspace for write work. A worker cannot claim a second active task. Dependencies become available when accepted; the leader does not claim work. Use `team.memory` / `team.messages` to publish notes and poll the shared event log. These are stored messages, not model notifications. See [Teams Control Center](teams-control-center.md) for dashboard views, evidence-based progress, handoff, resource scans and reusable workflows.
 
@@ -67,3 +67,7 @@ The scheduler admits 1–4 buffered commands and an optional bounded FIFO queue;
 ## Performance V2
 
 See [Teams performance](teams-performance.md) for runtime limits, profiling, differential dashboard updates and the multi-client HTTP benchmark.
+
+## Native Agent Launcher
+
+See [Native Agent Launcher](teams-native-launcher.md) for capability negotiation, model selection, recovery and the mandatory live Desktop acceptance lab.
