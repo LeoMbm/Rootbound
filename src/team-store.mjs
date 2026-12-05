@@ -1,5 +1,6 @@
 import { DatabaseSync } from "node:sqlite";
 import { randomUUID } from "node:crypto";
+import { NATIVE_CHAT_PROVIDER, LAUNCH_MODES, isReservedLaunch, buildLaunchInvitation, nextLaunchReceipt } from "./team-launch-provider.mjs";
 import { teamTemplate } from "./team-templates.mjs";
 
 const fail = message => { throw new Error(message); };
@@ -57,6 +58,13 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
       task TEXT PRIMARY KEY REFERENCES tasks(id), state TEXT NOT NULL, detail TEXT NOT NULL,
       updated INTEGER NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS team_launches (
+      task TEXT PRIMARY KEY REFERENCES tasks(id), launch_id TEXT NOT NULL UNIQUE,
+      provider TEXT NOT NULL, mode TEXT NOT NULL, state TEXT NOT NULL,
+      worker_name TEXT NOT NULL, worker_session TEXT, created INTEGER NOT NULL,
+      updated INTEGER NOT NULL, attempt INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS team_launch_worker ON team_launches(worker_session,state);
     CREATE TABLE IF NOT EXISTS team_cleanup_locks (
       workspace TEXT PRIMARY KEY
     );
@@ -112,6 +120,27 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
   }
   function event(identity, ref, kind, body) {
     run("INSERT INTO team_events(team,actor,kind,body,created) VALUES(?,?,?,?,?)", ref, identity.session, kind, JSON.stringify(body), now());
+  }
+  function launchFor(taskId){return query("SELECT * FROM team_launches WHERE task=?",taskId)??null;}
+  function publicLaunch(l){
+    return l?{id:l.launch_id,provider:l.provider,mode:l.mode,state:l.state,workerName:l.worker_name,created:l.created,updated:l.updated,attempt:l.attempt}:null;
+  }
+  function joinMember(identity,ref,name){
+    const t=team(identity,ref);
+    const existing=query("SELECT * FROM members WHERE team=? AND session=? AND left_at IS NULL",ref,identity.session);
+    if(!existing){
+      if(query("SELECT count(*) AS n FROM members WHERE team=? AND left_at IS NULL",ref).n>=32)fail("Team member limit reached");
+      if(query("SELECT 1 FROM members WHERE team=? AND name=? AND left_at IS NULL",ref,bounded(name,80)))fail("Member name already in use");
+      run("INSERT INTO members(team,session,name,seen) VALUES(?,?,?,?) ON CONFLICT(team,session) DO UPDATE SET name=excluded.name,seen=excluded.seen,left_at=NULL",ref,identity.session,bounded(name,80),now());
+      event(identity,ref,"joined",{});
+    }
+    return {t,existing};
+  }
+  function launchAllowsClaim(identity,item){
+    const l=launchFor(item.id);
+    if(l&&isReservedLaunch(l.state)&&l.worker_session!==identity.session)return false;
+    const pending=query("SELECT l.task FROM team_launches l JOIN tasks t ON t.id=l.task JOIN teams tm ON tm.id=t.team WHERE tm.scope=? AND l.worker_session=? AND l.state='joined' AND t.state='pending' AND l.task<>?",identity.scope,identity.session,item.id);
+    return !pending;
   }
   function dependencyAccepted(ref,taskId){const item=task(ref,taskId);return item.state==="accepted"&&!item.invalidated_at;}
   function publicTask(t) {
@@ -247,7 +276,7 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
     taskForClaim(identity,ref,taskId) {
       const t=member(identity,ref,false,false),item=task(ref,taskId);
       if(t.leader===identity.session)fail("Leader cannot claim tasks");
-      if(item.state!=="pending"||(item.assignee&&item.assignee!==identity.session))fail("Task is not available to this worker");
+      if(item.state!=="pending"||(item.assignee&&item.assignee!==identity.session)||!launchAllowsClaim(identity,item))fail("Task is not available to this worker");
       if(JSON.parse(item.deps).some(dep=>!dependencyAccepted(ref,dep)))fail("Task dependencies are not accepted");
       if(this.active(identity))fail("Finish the current task before claiming another");
       return publicTask(item);
@@ -283,16 +312,79 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
       });
     },
     join(identity, ref, name) {
-      return tx(() => {
-        team(identity, ref);
-        const existing = query("SELECT 1 FROM members WHERE team=? AND session=? AND left_at IS NULL", ref, identity.session);
-        if (!existing && query("SELECT count(*) AS n FROM members WHERE team=? AND left_at IS NULL", ref).n >= 32) fail("Team member limit reached");
-        if (!existing) {
-          if (query("SELECT 1 FROM members WHERE team=? AND name=? AND left_at IS NULL",ref,bounded(name,80))) fail("Member name already in use");
-          run("INSERT INTO members(team,session,name,seen) VALUES(?,?,?,?) ON CONFLICT(team,session) DO UPDATE SET name=excluded.name,seen=excluded.seen,left_at=NULL", ref, identity.session, bounded(name,80), now());
-          event(identity,ref,"joined",{});
+      return tx(()=>{joinMember(identity,ref,name);return snapshot(identity,ref);});
+    },
+    launchStatus(identity,ref,taskId){
+      member(identity,ref,false,false);task(ref,taskId);
+      return publicLaunch(launchFor(taskId));
+    },
+    prepareLaunch(identity,ref,taskId,mode){
+      return tx(()=>{
+        member(identity,ref,true,false);
+        const item=task(ref,taskId),previous=launchFor(taskId);
+        if(!LAUNCH_MODES.includes(mode))fail("Unsupported native launch mode");
+        if(item.state!=="pending"||item.assignee)fail("Only unassigned pending tasks can be launched");
+        if(JSON.parse(item.deps).some(dep=>!dependencyAccepted(ref,dep)))fail("Task dependencies are not accepted");
+        if(previous&&isReservedLaunch(previous.state))fail("An invitation is already reserved; reconcile or cancel it first");
+        const count=query("SELECT count(*) AS n FROM members WHERE team=? AND left_at IS NULL",ref).n;
+        const outstanding=query("SELECT count(*) AS n FROM team_launches l JOIN tasks t ON t.id=l.task WHERE t.team=? AND l.state IN ('dispatching','sent','draft','uncertain')",ref).n;
+        if(count+outstanding>=32)fail("Team member limit reached");
+        const launchId=id(),attempt=(previous?.attempt??0)+1;
+        const workerName=item.title.slice(0,48)+" · "+launchId.slice(0,8);
+        const at=now();
+        run("INSERT INTO team_launches(task,launch_id,provider,mode,state,worker_name,worker_session,created,updated,attempt) VALUES(?,?,?,?,?,?,NULL,?,?,?) ON CONFLICT(task) DO UPDATE SET launch_id=excluded.launch_id,provider=excluded.provider,mode=excluded.mode,state=excluded.state,worker_name=excluded.worker_name,worker_session=NULL,created=excluded.created,updated=excluded.updated,attempt=excluded.attempt",taskId,launchId,NATIVE_CHAT_PROVIDER,mode,"dispatching",workerName,at,at,attempt);
+        event(identity,ref,"launch_requested",{taskId,attempt,mode});
+        return {launch:publicLaunch(launchFor(taskId)),prompt:buildLaunchInvitation({teamId:ref,taskId,launchId,workerName})};
+      });
+    },
+    launchReceipt(identity,ref,taskId,launchId,outcome){
+      return tx(()=>{
+        member(identity,ref,true,false);task(ref,taskId);
+        const l=launchFor(taskId);
+        if(!l||l.launch_id!==launchId)fail("Launch attempt no longer current");
+        if(outcome!=="uncertain"&&outcome!==(l.mode==="send"?"sent":"draft"))fail("Receipt does not match launch mode");
+        const state=nextLaunchReceipt(l.state,outcome);
+        if(state!==l.state){
+          run("UPDATE team_launches SET state=?,updated=? WHERE task=?",state,now(),taskId);
+          event(identity,ref,"launch_"+state,{taskId,attempt:l.attempt});
         }
-        return snapshot(identity, ref);
+        return publicLaunch(launchFor(taskId));
+      });
+    },
+    cancelLaunch(identity,ref,taskId,launchId){
+      return tx(()=>{
+        member(identity,ref,true,false);const item=task(ref,taskId),l=launchFor(taskId);
+        if(!l||l.launch_id!==launchId)fail("Launch attempt no longer current");
+        if(l.state==="cancelled")return publicLaunch(l);
+        if(item.state!=="pending"||l.worker_session||!isReservedLaunch(l.state))fail("Cannot cancel a launch after a worker has joined; recover in the worker conversation");
+        run("UPDATE team_launches SET state='cancelled',updated=? WHERE task=?",now(),taskId);
+        event(identity,ref,"launch_cancelled",{taskId,attempt:l.attempt});
+        return publicLaunch(launchFor(taskId));
+      });
+    },
+    joinLaunch(identity,ref,taskId,launchId){
+      return tx(()=>{
+        const t=team(identity,ref),item=task(ref,taskId),l=launchFor(taskId);
+        if(t.leader===identity.session)fail("A native worker must use a separate conversation");
+        if(!l||l.launch_id!==launchId||l.state==="cancelled")fail("Launch invitation expired or is no longer current");
+        if(l.worker_session&&l.worker_session!==identity.session)fail("Launch invitation already belongs to another conversation");
+        if(l.state==="claimed"){
+          if(item.owner!==identity.session||!["claimed","submitted","accepted"].includes(item.state))fail("Launch already completed; request a new invitation");
+          member(identity,ref,false,false);return {joined:true,launch:publicLaunch(l)};
+        }
+        if(item.state!=="pending"||(item.assignee&&item.assignee!==identity.session)||JSON.parse(item.deps).some(dep=>!dependencyAccepted(ref,dep)))fail("Launched task is no longer available");
+        if(this.active(identity))fail("Conversation already has a different task");
+        const other=query("SELECT l.task FROM team_launches l JOIN tasks t ON t.id=l.task JOIN teams tm ON tm.id=t.team WHERE tm.scope=? AND l.worker_session=? AND l.state='joined' AND l.task<>?",identity.scope,identity.session,taskId);
+        if(other)fail("Conversation already has a pending launch");
+        const existing=query("SELECT name FROM members WHERE team=? AND session=? AND left_at IS NULL",ref,identity.session);
+        if(existing&&existing.name!==l.worker_name)fail("Use a fresh worker conversation for this launch");
+        joinMember(identity,ref,l.worker_name);
+        if(l.state!=="joined"){
+          run("UPDATE team_launches SET state='joined',worker_session=?,updated=? WHERE task=?",identity.session,now(),taskId);
+          run("UPDATE tasks SET assignee=? WHERE id=?",identity.session,taskId);
+          event(identity,ref,"launch_joined",{taskId,attempt:l.attempt});
+        }
+        return {joined:true,launch:publicLaunch(launchFor(taskId))};
       });
     },
     status(identity, ref) { return snapshot(identity, ref); },
@@ -304,6 +396,7 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
         const t=member(identity,ref);
         if(t.leader===identity.session)fail("Leader cannot leave its team");
         if(this.active(identity)?.team===ref)fail("Release or finish the active task first");
+        run("UPDATE team_launches SET state='cancelled',updated=? WHERE worker_session=? AND state='joined' AND task IN (SELECT id FROM tasks WHERE team=? AND state='pending')",now(),identity.session,ref);
         run("UPDATE tasks SET assignee=NULL WHERE team=? AND assignee=? AND state='pending'",ref,identity.session);
         run("UPDATE members SET left_at=? WHERE team=? AND session=?",now(),ref,identity.session);
         event(identity,ref,"left",{});
@@ -330,6 +423,7 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
         const t=member(identity,ref,true);
         const item=task(ref,taskId);
         if(item.state!=="pending")fail("Only pending tasks can be assigned");
+        if(isReservedLaunch(launchFor(taskId)?.state))fail("Resolve the reserved launch before assigning this task");
         const target=name===null?null:query("SELECT session FROM members WHERE team=? AND name=? AND left_at IS NULL",ref,bounded(name,80));
         if(name!==null&&(!target||target.session===t.leader))fail("Choose an existing worker");
         run("UPDATE tasks SET assignee=? WHERE id=?",target?.session??null,taskId);
@@ -340,7 +434,7 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
     available(identity,ref) {
       member(identity,ref);
       return all("SELECT * FROM tasks WHERE team=? AND state='pending' AND (assignee IS NULL OR assignee=?) ORDER BY created,id",ref,identity.session)
-        .filter(item=>JSON.parse(item.deps).every(dep=>dependencyAccepted(ref,dep))).map(publicTask);
+        .filter(item=>launchAllowsClaim(identity,item)&&JSON.parse(item.deps).every(dep=>dependencyAccepted(ref,dep))).map(publicTask);
     },
     touch(identity,ref) { member(identity,ref); },
     inspectTask(identity, ref, taskId) { member(identity,ref); return publicTask(task(ref,taskId)); },
@@ -426,13 +520,15 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
         const item = task(ref,taskId);
         if (t.leader === identity.session) fail("The leader coordinates and reviews; use a worker conversation to claim tasks");
         if (item.state === "claimed" && item.owner === identity.session && item.workspace === workspace) return publicTask(item);
-        if (item.state !== "pending" || (item.assignee && item.assignee!==identity.session)) fail("Task is not available to this worker");
+        if (item.state !== "pending" || (item.assignee && item.assignee!==identity.session)||!launchAllowsClaim(identity,item)) fail("Task is not available to this worker");
         if (JSON.parse(item.deps).some(dep => !dependencyAccepted(ref,dep))) fail("Task dependencies are not accepted");
         if (this.active(identity)) fail("Finish the current task before claiming another");
         if (item.mode === "readonly" ? workspace !== t.project_ref : workspace === t.project_ref) fail("Task requires its designated workspace mode");
         if (query("SELECT 1 FROM team_cleanup_locks WHERE workspace=?",workspace)) fail("Workspace already reserved for cleanup");
         if (item.mode === "write" && query("SELECT 1 FROM tasks WHERE workspace=? AND mode='write' AND state IN ('claimed','submitted')",workspace)) fail("Workspace already reserved");
         run("UPDATE tasks SET state='claimed',owner=?,workspace=?,base_sha=?,branch=?,workspace_kind=? WHERE id=?",identity.session,workspace,baseSha,branch,workspaceKind,taskId);
+        const launched=launchFor(taskId);
+        if(launched?.state==="joined"&&launched.worker_session===identity.session){run("UPDATE team_launches SET state='claimed',updated=? WHERE task=?",now(),taskId);event(identity,ref,"launch_claimed",{taskId,attempt:launched.attempt});}
         event(identity,ref,"claimed",{taskId});
         return publicTask(task(ref,taskId));
       });
@@ -469,6 +565,7 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
         const t = member(identity,ref);
         const item = task(ref,taskId);
         if (item.state !== "claimed" || (item.owner !== identity.session && t.leader !== identity.session)) fail("Release requires the task owner or leader and a claimed task");
+        run("UPDATE team_launches SET state='cancelled',updated=? WHERE task=? AND state='claimed'",now(),taskId);
         run("UPDATE tasks SET state='pending',owner=NULL,workspace=NULL,base_sha=NULL,branch=NULL,result=NULL,commit_sha=NULL,review=NULL,workspace_kind=NULL,submission_digest=NULL WHERE id=?",taskId);
         run("UPDATE team_criteria SET state='pending',evidence=NULL,review=NULL WHERE task=?",taskId);
         run("DELETE FROM team_blockers WHERE task=?",taskId);
