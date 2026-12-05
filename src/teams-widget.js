@@ -11,9 +11,9 @@
   let data=null,events=[],cursor=0,selected=null,detail=null,gitInfo=null,filePreview=null,scanInfo=null,performanceInfo=null,tab="overview",form=null,activityFilter="all",newEvents=0;
   let ready=false,legacy=false,closed=false,paused=false,busy=false,writing=false,refreshQueued=false,intersecting=true,timer=null,failures=0,errorText="",mode="inline",modes=[],sequence=0;
   const pending=new Map(),active=new Set(["starting","running","stopping"]);
-  let nativeMessage=false,launching=false,launchSelection=new Set(),cancelSelection=null,launchNote="",launchRecovery=null;
+  let nativeMessage=false,launching=false,launchSelection=new Set(),cancelSelection=null,launchNote="",launchRecovery=null,pauseLaunch=false,stopQueueConfirm=false,labBusy=false;
   const reservationStates=new Set(["dispatching","sent","draft","uncertain","joined"]);
-  const views=[["overview","Overview"],["tasks","Tasks"],["invites","Launch agents"],["activity","Activity"],["review","Review"],["dependencies","Dependencies"],["resources","Resources"]];
+  const views=[["overview","Overview"],["tasks","Tasks"],["invites","Launch agents"],["lab","Launcher Lab"],["activity","Activity"],["review","Review"],["dependencies","Dependencies"],["resources","Resources"]];
   function request(method,params,timeout=30000){
     return new Promise((resolve,reject)=>{
       if(closed)return reject(new Error("Widget closed"));
@@ -66,7 +66,7 @@
     }
     if(!payload?.team){data=payload;events=[];cursor=0;selected=null;detail=null;render(true);return;}
     const changed=data?.team?.id!==payload.team.id;
-    if(changed||reset){launchSelection.clear();cancelSelection=null;launchNote="";launchRecovery=null;events=[];cursor=0;selected=null;detail=null;gitInfo=null;filePreview=null;scanInfo=null;performanceInfo=null;form=null;newEvents=0;}
+    if(changed||reset){launchSelection.clear();cancelSelection=null;launchNote="";launchRecovery=null;pauseLaunch=false;stopQueueConfirm=false;events=[];cursor=0;selected=null;detail=null;gitInfo=null;filePreview=null;scanInfo=null;performanceInfo=null;form=null;newEvents=0;}
     data={...payload,tasks:payload.tasks||[],members:payload.members||[]};
     const known=new Set(events.map(e=>e.seq));
     for(const e of payload.events||[])if(!known.has(e.seq)){events.push(e);known.add(e.seq);if(!changed&&!reset&&tab!=="activity"&&["joined","blocked","submitted","transferred","changes_requested","provisioning_failed","provisioning_ready","launch_joined","launch_claimed","launch_uncertain"].includes(e.kind))newEvents++;}
@@ -118,6 +118,7 @@
     const alerts=panel("Needs attention",...(visibleAttention.length?visibleAttention.map(taskRow):[empty("No blockers or submitted tasks.")]));
     if(data.team.role==="leader"&&data.tasks.some(t=>t.mode==="write"&&t.state==="pending")&&data.setup?.automatic===false)alerts.append(item(el("p","Automatic workspaces are not enabled for this project.","amber"),muted("Run rootbound teams enable PROJECT once locally, then restart Rootbound.")));
     if(data.team.role==="leader"&&data.tasks.some(t=>t.state==="pending"))alerts.append(btn("Invite workers",()=>{tab="invites";render(true);},"primary"));
+    if(data.team.role==="leader")alerts.append(btn("Check launcher compatibility",()=>{tab="lab";render(true);}));
     if(attention.length>visibleAttention.length)alerts.append(muted((attention.length-visibleAttention.length)+" more · expand to see all"));
     const members=panel("Members");
     const pendingSetup=data.tasks.filter(t=>provisioning(t)&&["queued","provisioning","retrying"].includes(t.provisioning.state));
@@ -292,42 +293,119 @@
   function manualInvite(task){
     return "Use Rootbound Teams. Join team "+data.team.id+" as "+(task.assignee||task.title.slice(0,60)+" "+task.id.slice(0,6))+". Use team.join with claimTaskId "+task.id+" to claim that exact task together. Read the brief and criteria returned by the claim. Execute only the assigned task, report evidence and submit. Never modify the original project or integrate changes.";
   }
-  async function launchBatch(taskIds,launchMode){
+  function setQueue(queue){if(data?.setup)data.setup={...data.setup,launchQueue:queue};}
+  function updateLaunch(taskId,launch){
+    const task=data?.tasks.find(t=>t.id===taskId);if(task)task.launch=launch;
+  }
+  async function launchBatch(taskIds,launchMode,resume=null){
     if(launching||writing||closed||!ready||!nativeMessage||data?.team?.role!=="leader")return;
-    if(!taskIds.length||taskIds.length>4||(launchMode==="draft"&&taskIds.length!==1))return;
-    const teamId=data.team.id;launching=true;writing=true;clearTimeout(timer);
-    launchNote="Preparing "+taskIds.length+" invitation"+(taskIds.length===1?"":"s")+"…";render(true);
-    let acknowledged=0;
+    if(!resume&&(!taskIds.length||taskIds.length>4||(launchMode==="draft"&&taskIds.length!==1)))return;
+    const teamId=data.team.id;launching=true;writing=true;pauseLaunch=false;clearTimeout(timer);
+    let queue=resume,acknowledged=0;
+    launchNote="Preparing launch queue…";render(true);
     try{
-      for(const taskId of taskIds){
+      if(!queue)queue=await call("team.launch",{teamId,action:"batch_start",taskIds,mode:launchMode,confirmed:true});
+      if(closed||data?.team?.id!==teamId)return;
+      setQueue(queue);render(true);
+      while(queue.state==="ready"&&!pauseLaunch&&!closed&&data?.team?.id===teamId){
+        const position=queue.nextIndex;
+        const next=await call("team.launch",{teamId,action:"batch_next",batchId:queue.id,index:position,confirmed:true});
         if(closed||data?.team?.id!==teamId)break;
-        // Only reserve a task immediately before dispatch. If the widget is
-        // destroyed, untouched tasks remain available and no resend occurs.
-        const prepared=await call("team.launch",{teamId,action:"prepare",taskId,mode:launchMode,confirmed:true});
+        queue=next.batch;setQueue(queue);
+        const taskId=next.taskId,prepared=next.prepared;
+        if(!prepared){launchNote="A task became unavailable and was skipped.";render(true);continue;}
         const launchId=prepared.launch.id;
-        let outcome="uncertain";
+        updateLaunch(taskId,prepared.launch);
+        launchNote="Sending "+(position+1)+" of "+queue.items.length+"…";render(true);
+        let outcome="uncertain",diagnostic=null;
         try{
-          if(closed||data?.team?.id!==teamId)throw new Error("Launcher context changed");
-          const result=await request("ui/message",{role:"user",content:[{type:"text",text:prepared.prompt}],_meta:{"openai/message":{target:"new",send:launchMode==="send"}}},30000);
-          if(!result||typeof result!=="object"||result.isError||result.error)throw new Error("Host did not acknowledge the request");
-          outcome=launchMode==="send"?"sent":"draft";
-        }catch{
-          // A timeout or rejection does not establish that no chat was opened.
-          // Never fall back to the active chat or resend automatically.
+          if(closed||data?.team?.id!==teamId){diagnostic="interrupted";throw new Error("Launcher context changed");}
+          const result=await request("ui/message",{role:"user",content:[{type:"text",text:prepared.prompt}],_meta:{"openai/message":{target:"new",send:queue.mode==="send"}}},30000);
+          if(!result||typeof result!=="object"||result.isError||result.error){diagnostic="invalid_response";throw new Error("Host did not acknowledge the request");}
+          outcome=queue.mode==="send"?"sent":"draft";
+        }catch(error){
+          diagnostic=diagnostic||(/timed out/i.test(error.message)?"timeout":/closed/i.test(error.message)?"interrupted":"rejected");
         }
-        try{await call("team.launch",{teamId,action:"receipt",taskId,launchId,outcome});}
+        let receipt;
+        try{receipt=await call("team.launch",{teamId,action:"receipt",taskId,launchId,outcome,...(diagnostic?{diagnostic}:{})});}
         catch{launchNote="Receipt not recorded. The reservation remains; refresh and reconcile before retrying.";break;}
-        if(outcome==="uncertain"){launchNote="Delivery uncertain. Remaining tasks were not launched. Refresh and reconcile before retrying.";break;}
+        if(closed||data?.team?.id!==teamId)break;
+        updateLaunch(taskId,receipt);queue={...queue,items:queue.items.map((entry,i)=>i===position?{...entry,state:receipt.state}:entry),
+          state:["dispatching","uncertain"].includes(receipt.state)?"reconcile":queue.nextIndex>=queue.items.length?"complete":"ready"};
+        setQueue(queue);
+        if(outcome==="uncertain"&&queue.state==="reconcile"){
+          launchNote="Delivery uncertain. Remaining tasks were not launched. Refresh and reconcile before retrying.";render(true);break;
+        }
         acknowledged++;launchSelection.delete(taskId);
-        launchNote=acknowledged+"/"+taskIds.length+" host requests acknowledged. Waiting for actual worker claims.";
-        if(launchMode==="draft")break;
-        // Sequential host requests, not a promise of parallel model execution.
+        launchNote=acknowledged+"/"+queue.items.length+" host requests acknowledged. Waiting for actual worker claims.";render(true);
+        if(queue.mode==="draft")break;
       }
+      if(pauseLaunch&&queue?.state==="ready")launchNote="Queue paused. Remaining tasks are saved; resume when ready.";
     }catch(error){launchNote="Launch stopped: "+error.message+". Refresh before retrying.";}
     finally{
       launching=false;writing=false;
       if(!closed&&data?.team?.id===teamId){await refresh(true);render(true);schedule();}
     }
+  }
+  async function stopQueue(queue){
+    if(launching||writing)return;
+    const teamId=data.team.id;writing=true;
+    try{const result=await call("team.launch",{teamId,action:"batch_stop",batchId:queue.id,confirmed:true});
+      if(data?.team?.id===teamId){setQueue(result);stopQueueConfirm=false;launchNote="Remaining launches discarded. Existing invitations and workers were not stopped.";}
+    }catch(error){notice(error.message);}
+    finally{writing=false;if(data?.team?.id===teamId){await refresh(true);render(true);}}
+  }
+  function queueView(queue){
+    const n=panel("Launch queue",muted(queue.nextIndex+" of "+queue.items.length+" dispatch attempts prepared · "+queue.state));
+    for(const entry of queue.items){
+      const title=data.tasks.find(t=>t.id===entry.taskId)?.title||"Task";
+      n.append(row(group(el("strong",title),muted(entry.skipped||"")),el("span",entry.state==="queued"?"Not sent":entry.state==="skipped"?"Skipped":entry.state==="superseded"?"Invitation replaced":launchLabel(entry.state),"status "+(entry.state==="claimed"?"green":entry.state==="uncertain"?"amber":"muted"))));
+    }
+    if(launching){
+      const pause=btn(pauseLaunch?"Pausing after this request…":"Pause after current request",()=>{pauseLaunch=true;render(true);});pause.disabled=pauseLaunch;n.append(pause);
+    }else if(["ready","reconcile"].includes(queue.state)){
+      if(queue.state==="ready"){
+        const resume=btn("Resume remaining agents",()=>launchBatch([],queue.mode,queue),"primary");resume.disabled=writing||!ready||!nativeMessage;n.append(resume);
+      }else n.append(el("p","Resolve the uncertain invitation below before resuming. No automatic resend.","amber"));
+      if(stopQueueConfirm)n.append(muted("Discard only the unsent portion of this queue?"),row(btn("Confirm discard",()=>stopQueue(queue)),btn("Keep queue",()=>{stopQueueConfirm=false;render(true);})));
+      else n.append(btn("Discard remaining queue",()=>{stopQueueConfirm=true;render(true);}));
+    }
+    return n;
+  }
+  async function createLab(size){
+    if(labBusy||writing||launching||data?.team?.role!=="leader")return;
+    const teamId=data.team.id;labBusy=true;writing=true;render(true);
+    try{
+      const result=await call("team.launch",{teamId,action:"lab_create",size,confirmed:true});
+      if(!closed&&data?.team?.id===teamId){tab="lab";ingest(result,true);}
+    }catch(error){notice(error.message);}
+    finally{labBusy=false;writing=false;render(true);schedule();}
+  }
+  function labView(){
+    const n=panel("Native Launcher Lab",muted("Verify the real host, not only the local transport. No code changes, commands or workspace copies in a diagnostic team."));
+    const leader=data.team.role==="leader",lab=data.setup?.lab,tasks=lab?data.tasks:[];
+    const joined=tasks.filter(t=>t.launch?.joinedAt!=null||["joined","claimed"].includes(t.launch?.state));
+    const claimed=tasks.filter(t=>t.launch?.claimedAt!=null||t.launch?.state==="claimed");
+    const submitted=tasks.filter(t=>["submitted","accepted"].includes(t.state));
+    for(const [name,value] of [
+      ["MCP widget transport",ready?"Connected":legacy?"Legacy bridge":"Not established"],
+      ["Session identity and project access",data.team?"Verified by team snapshot":"Unverified"],
+      ["Native message capability",ready&&nativeMessage?"Advertised by host":"Not advertised"],
+      ["Separate worker handshakes",lab?joined.length+"/"+lab.expected:"Not tested"],
+      ["Exact native task claims",lab?claimed.length+"/"+lab.expected:"Not tested"],
+      ["Diagnostic submissions",lab?submitted.length+"/"+lab.expected:"Not tested"],
+    ])n.append(row(group(el("strong",name)),muted(value)));
+    if(lab){
+      const elapsed=claimed.map(t=>t.launch?.claimedAt!=null?t.launch.claimedAt-t.launch.created:null).filter(v=>v!=null);
+      if(elapsed.length)n.append(muted("Observed launch-to-claim: "+elapsed.map(ms=>(ms/1000).toFixed(1)+" s").join(" · ")));
+      n.append(muted("Distinct claims establish separate workers; they do not prove simultaneous model generation. Inspect ChatGPT activity separately."));
+      n.append(btn("Open diagnostic launcher",()=>{tab="invites";render(true);},"primary"));
+    }
+    if(leader){
+      const one=btn("Create 1-agent lab",()=>createLab(1)),four=btn("Create 4-agent lab",()=>createLab(4));
+      one.disabled=four.disabled=writing||launching||labBusy;n.append(row(one,four),muted("Creates a separate read-only team on this authorized project. Launch requires a second explicit click."));
+    }
+    return n;
   }
   async function recoverInvite(task){
     if(writing||launching)return;
@@ -353,10 +431,13 @@
     n.append(muted("Model selection belongs to ChatGPT. Direct launch uses the host's available default; an editable draft lets you choose any model and reasoning level available to your account before sending."));
     const capable=ready&&nativeMessage;
     if(!capable)n.append(el("p","This client has not advertised native messaging. Manual invitations remain available; no automatic sending will be attempted.","amber"));
-    if(launchNote)n.append(el("p",launchNote,"notice"));
+    if(launchNote){const note=el("p",launchNote,"notice");note.setAttribute("role","status");n.append(note);}
+    const queue=data.setup?.launchQueue;
+    if(queue)n.append(queueView(queue));
+    const queueOpen=queue&&["ready","reconcile"].includes(queue.state);
     const eligible=data.tasks.filter(launchEligible);
     for(const id of [...launchSelection])if(!eligible.some(t=>t.id===id))launchSelection.delete(id);
-    if(capable&&eligible.length){
+    if(capable&&eligible.length&&!queueOpen){
       const chosen=[...launchSelection],count=chosen.length;
       const all=btn("Select up to 4 available",()=>{launchSelection=new Set(eligible.slice(0,4).map(t=>t.id));render(true);});
       const launch=btn("Launch selected ("+count+")",()=>launchBatch([...launchSelection],"send"),"primary");
@@ -367,7 +448,7 @@
     for(const task of show){
       const l=task.launch,available=launchEligible(task);
       const card=item(row(group(el("h3",task.title),muted(task.mode==="write"?"Isolated workspace when locally enabled":"Read-only · no extra workspace")),status(task)));
-      if(l)card.append(muted(launchLabel(l.state)+" · attempt "+l.attempt+" · "+time(l.updated)));
+      if(l){card.append(muted(launchLabel(l.state)+" · attempt "+l.attempt+" · "+time(l.updated)));if(l.diagnostic)card.append(el("p",({timeout:"Host request timed out; delivery is unknown.",rejected:"Host rejected the request. This client may not support new-chat sending.",invalid_response:"Host returned an unexpected response.",interrupted:"Widget was interrupted before acknowledgement."})[l.diagnostic]||"Delivery unknown","amber"));}
       if(task.state==="pending"&&reservationStates.has(l?.state)){
         if(l.state==="joined"){
           card.append(muted("Worker "+l.workerName+" has joined. Retry the claim in that same conversation if provisioning failed. If the conversation is lost, explicitly invalidate its unclaimed reservation."));
@@ -384,7 +465,7 @@
             const cancel=btn("Invalidate invitation",()=>{cancelSelection=l.id;render(true);});cancel.disabled=launching||writing;card.append(cancel);
           }
       }else if(task.state==="pending"){
-        if(capable&&available){
+        if(capable&&available&&!queueOpen){
           const label=el("label","Select for batch"),check=el("input");check.type="checkbox";check.checked=launchSelection.has(task.id);check.disabled=launching||writing||(!check.checked&&launchSelection.size>=4);
           check.addEventListener("change",()=>{if(check.checked&&launchSelection.size<4)launchSelection.add(task.id);else launchSelection.delete(task.id);render(true);});label.prepend(check);
           const send=btn("Launch agent",()=>launchBatch([task.id],"send"),"primary");
@@ -393,7 +474,7 @@
           card.append(label,row(send,draft));
         }else if(task.waitingFor?.length)card.append(muted("Dependencies must be accepted before launch."));
         else if(task.assignee)card.append(muted("Already assigned to "+task.assignee+". Use that worker conversation."));
-        if(!task.waitingFor?.length&&!task.assignee)card.append(copyPrompt(manualInvite(task),"Invite prompt for "+task.title));
+        if(!task.waitingFor?.length&&!task.assignee){const fallback=el("details");fallback.append(el("summary","Manual invitation"),copyPrompt(manualInvite(task),"Invite prompt for "+task.title));if(!capable)fallback.open=true;card.append(fallback);}
       }
       n.append(card);
     }
@@ -472,7 +553,7 @@
     const metrics=$("metrics");metrics.replaceChildren();
     for(const [v,l] of [[data.members.length,"Members"],[data.tasks.filter(t=>t.state==="claimed").length,"Claimed"],[data.tasks.filter(attentionNeeded).length,"Need attention"],[data.tasks.filter(t=>t.state==="accepted").length+"/"+data.tasks.length,"Accepted"]])metrics.append(box("metric",el("b",v),muted(l)));
     const nav=$("tabs");nav.replaceChildren();for(const [key,label] of views.filter(([key])=>key!=="invites"||data.team.role==="leader")){const b=btn(key==="activity"&&newEvents?label+" · "+newEvents:label,()=>{tab=key;form=null;if(key==="activity")newEvents=0;if(key==="review"&&data.tasks.find(t=>t.id===selected)?.state!=="submitted"){selected=null;detail=null;gitInfo=null;}render(true);});b.setAttribute("aria-selected",String(tab===key));nav.append(b);}
-    body.append(mode==="pip"||tab==="overview"?overview():tab==="activity"?timeline():tab==="invites"?invites():tab==="dependencies"?dependencies():tab==="resources"?resources():tasksView(tab==="review"));
+    body.append(mode==="pip"||tab==="overview"?overview():tab==="activity"?timeline():tab==="invites"?invites():tab==="lab"?labView():tab==="dependencies"?dependencies():tab==="resources"?resources():tasksView(tab==="review"));
   }
   $("refresh").addEventListener("click",()=>refresh(true));$("pause").addEventListener("click",()=>{paused=!paused;connection();if(paused)clearTimeout(timer);else refresh(true);});
   $("expand").addEventListener("click",()=>display(mode==="fullscreen"?"inline":"fullscreen"));$("pip").addEventListener("click",()=>display(mode==="pip"?"inline":"pip"));

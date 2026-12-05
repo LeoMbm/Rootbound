@@ -15,7 +15,7 @@ async function fixture({capable=true,failAt=0,count=4}={}){
   const teamId=created.team.id;
   const snapshot=(args={})=>{
     const value=store.dashboard(leader,teamId,args);
-    return dashboardDelta({...value,tasks:value.tasks.map(t=>({...t,launch:store.launchStatus(leader,teamId,t.id)}))},args.known);
+    return dashboardDelta({...value,setup:{launchQueue:store.launchBatch(leader,teamId),lab:store.labInfo(leader,teamId)},tasks:value.tasks.map(t=>({...t,launch:store.launchStatus(leader,teamId,t.id)}))},args.known);
   };
   const page=await browser.newPage({viewport:{width:1000,height:950}});page.on("pageerror",error=>errors.push(error.message));
   await page.exposeFunction("launcherCall",async(name,args)=>{
@@ -25,8 +25,11 @@ async function fixture({capable=true,failAt=0,count=4}={}){
       assert.equal(name,"team.launch");
       const {taskId,launchId}=args;
       const methods={
+        batch_start:()=>store.startLaunchBatch(leader,teamId,args.taskIds,args.mode),
+        batch_next:()=>store.nextLaunchBatch(leader,teamId,args.batchId,args.index),
+        batch_stop:()=>store.stopLaunchBatch(leader,teamId,args.batchId),
         prepare:()=>{assert.equal(args.confirmed,true);return store.prepareLaunch(leader,teamId,taskId,args.mode);},
-        receipt:()=>store.launchReceipt(leader,teamId,taskId,launchId,args.outcome),
+        receipt:()=>store.launchReceipt(leader,teamId,taskId,launchId,args.outcome,args.diagnostic??null),
         invitation:()=>store.launchInvitation(leader,teamId,taskId,launchId),
         cancel:()=>{assert.equal(args.confirmed,true);return store.cancelLaunch(leader,teamId,taskId,launchId);},
       };
@@ -62,6 +65,7 @@ try{
     await f.ui.getByRole("button",{name:"Launch selected (4)",exact:true}).click();
     await f.ui.getByText("4/4 host requests acknowledged. Waiting for actual worker claims.",{exact:true}).waitFor();
     assert.equal(f.messages.length,4);
+    assert.equal(f.store.launchBatch(leader,f.teamId).state,"complete");
     for(const [i,t] of f.tasks.entries()){
       const launch=f.store.launchStatus(leader,f.teamId,t.id);
       assert.equal(launch.state,"sent");
@@ -103,6 +107,10 @@ try{
     await card.getByRole("button",{name:"Confirm invalidation",exact:true}).click();
     await failed.ui.getByText("Invitation invalidated. An old prompt cannot claim this task.",{exact:true}).waitFor();
     assert.equal(failed.store.launchStatus(leader,failed.teamId,task.id).state,"cancelled");
+    await failed.ui.getByRole("button",{name:"Resume remaining agents",exact:true}).click();
+    await failed.ui.getByText("2/4 host requests acknowledged. Waiting for actual worker claims.",{exact:true}).waitFor();
+    assert.equal(failed.messages.length,4);
+    assert.equal(failed.store.launchBatch(leader,failed.teamId).state,"complete");
     assert.deepEqual(failed.errors,[]);
   }finally{await failed.close();}
   const legacy=await fixture({capable:false,count:1});
