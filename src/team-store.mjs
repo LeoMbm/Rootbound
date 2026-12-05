@@ -65,6 +65,14 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
       updated INTEGER NOT NULL, attempt INTEGER NOT NULL
     );
     CREATE INDEX IF NOT EXISTS team_launch_worker ON team_launches(worker_session,state);
+    CREATE TABLE IF NOT EXISTS team_launch_batches (
+      team TEXT PRIMARY KEY REFERENCES teams(id), batch_id TEXT NOT NULL UNIQUE,
+      mode TEXT NOT NULL, items TEXT NOT NULL, next_index INTEGER NOT NULL,
+      stopped INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS team_lab_runs (
+      team TEXT PRIMARY KEY REFERENCES teams(id), expected INTEGER NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS team_cleanup_locks (
       workspace TEXT PRIMARY KEY
     );
@@ -100,6 +108,10 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
         'integrationStatus',json_extract(record,'$.integration.status'))
       FROM team_managed_workspaces w WHERE NOT EXISTS(SELECT 1 FROM team_managed_workspace_meta m WHERE m.task=w.task)`);
     db.exec("CREATE INDEX IF NOT EXISTS team_commands_task ON team_commands(task)");
+    const launchColumns=all("PRAGMA table_info(team_launches)");
+    for(const name of ["joined_at","claimed_at","diagnostic"]){
+      if(!launchColumns.some(c=>c.name===name))db.exec("ALTER TABLE team_launches ADD COLUMN "+name+(name==="diagnostic"?" TEXT":" INTEGER"));
+    }
     const columns=all("PRAGMA table_info(tasks)");
     if(!columns.some(c=>c.name==="workspace_kind"))db.exec("ALTER TABLE tasks ADD COLUMN workspace_kind TEXT");
     if(!columns.some(c=>c.name==="submission_digest"))db.exec("ALTER TABLE tasks ADD COLUMN submission_digest TEXT");
@@ -123,7 +135,36 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
   }
   function launchFor(taskId){return query("SELECT * FROM team_launches WHERE task=?",taskId)??null;}
   function publicLaunch(l){
-    return l?{id:l.launch_id,provider:l.provider,mode:l.mode,state:l.state,workerName:l.worker_name,created:l.created,updated:l.updated,attempt:l.attempt}:null;
+    return l?{id:l.launch_id,provider:l.provider,mode:l.mode,state:l.state,workerName:l.worker_name,created:l.created,updated:l.updated,attempt:l.attempt,joinedAt:l.joined_at??null,claimedAt:l.claimed_at??null,diagnostic:l.diagnostic??null}:null;
+  }
+  function batchFor(ref){
+    const row=query("SELECT * FROM team_launch_batches WHERE team=?",ref);
+    if(!row)return null;
+    const items=JSON.parse(row.items).map(entry=>{
+      const l=entry.launchId?launchFor(entry.taskId):null;
+      return {...entry,state:entry.skipped?"skipped":entry.launchId?(l?.launch_id===entry.launchId?l.state:"superseded"):"queued"};
+    });
+    const last=items[row.next_index-1];
+    const blocked=last&&["dispatching","uncertain"].includes(last.state);
+    return {id:row.batch_id,mode:row.mode,items,nextIndex:row.next_index,created:row.created,
+      state:row.stopped?"stopped":blocked?"reconcile":row.next_index>=items.length?"complete":"ready"};
+  }
+  function prepareLaunchInternal(identity,ref,taskId,mode){
+    member(identity,ref,true,false);
+    const item=task(ref,taskId),previous=launchFor(taskId);
+    if(!LAUNCH_MODES.includes(mode))fail("Unsupported native launch mode");
+    if(item.state!=="pending"||item.invalidated_at||item.assignee)fail("Only unassigned pending tasks can be launched");
+    if(JSON.parse(item.deps).some(dep=>!dependencyAccepted(ref,dep)))fail("Task dependencies are not accepted");
+    if(previous&&isReservedLaunch(previous.state))fail("An invitation is already reserved; reconcile or cancel it first");
+    const count=query("SELECT count(*) AS n FROM members WHERE team=? AND left_at IS NULL",ref).n;
+    const outstanding=query("SELECT count(*) AS n FROM team_launches l JOIN tasks t ON t.id=l.task WHERE t.team=? AND l.state IN ('dispatching','sent','draft','uncertain')",ref).n;
+    if(count+outstanding>=32)fail("Team member limit reached");
+    const launchId=id(),attempt=(previous?.attempt??0)+1;
+    const workerName=item.title.slice(0,48)+" · "+launchId.slice(0,8);
+    const at=now();
+    run("INSERT INTO team_launches(task,launch_id,provider,mode,state,worker_name,worker_session,created,updated,attempt) VALUES(?,?,?,?,?,?,NULL,?,?,?) ON CONFLICT(task) DO UPDATE SET launch_id=excluded.launch_id,provider=excluded.provider,mode=excluded.mode,state=excluded.state,worker_name=excluded.worker_name,worker_session=NULL,created=excluded.created,updated=excluded.updated,attempt=excluded.attempt,joined_at=NULL,claimed_at=NULL,diagnostic=NULL",taskId,launchId,NATIVE_CHAT_PROVIDER,mode,"dispatching",workerName,at,at,attempt);
+    event(identity,ref,"launch_requested",{taskId,attempt,mode});
+    return {launch:publicLaunch(launchFor(taskId)),prompt:buildLaunchInvitation({teamId:ref,taskId,launchId,workerName})};
   }
   function joinMember(identity,ref,name){
     const t=team(identity,ref);
@@ -305,7 +346,7 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
     detailAccess(identity,ref){member(identity,ref,false,false);},
     lookup(identity, ref) { const t = team(identity, ref); return { projectRef: t.project_ref }; },
     list(identity) { return all("SELECT t.id,t.name,t.project_ref AS projectRef,CASE WHEN m.session IS NULL THEN NULL WHEN t.leader=m.session THEN 'leader' ELSE 'worker' END AS role FROM teams t LEFT JOIN members m ON m.team=t.id AND m.session=? AND m.left_at IS NULL WHERE t.scope=? ORDER BY t.created DESC LIMIT 100", identity.session,identity.scope); },
-    create(identity, { name, projectRef, memberName, tasks = [] }) {
+    create(identity, { name, projectRef, memberName, tasks = [], labSize = null }) {
       return tx(() => {
         const existing=query("SELECT * FROM teams WHERE scope=? AND name=?",identity.scope,bounded(name,120));
         if(existing){if(existing.leader!==identity.session||existing.project_ref!==projectRef)fail("Team name already exists");return snapshot(identity,existing.id);}
@@ -315,6 +356,7 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
         event(identity, ref, "created", {});
         if(!Array.isArray(tasks)||tasks.length>16)fail("At most 16 initial tasks");
         for(const spec of tasks)insertTask(identity,ref,spec);
+        if(labSize!==null){if(![1,4].includes(labSize)||tasks.length!==labSize||tasks.some(t=>t.mode!=="readonly"))fail("Invalid diagnostic team");run("INSERT INTO team_lab_runs VALUES(?,?)",ref,labSize);}
         return snapshot(identity, ref);
       });
     },
@@ -337,21 +379,68 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
     prepareLaunch(identity,ref,taskId,mode){
       return tx(()=>{
         member(identity,ref,true,false);
-        const item=task(ref,taskId),previous=launchFor(taskId);
-        if(!LAUNCH_MODES.includes(mode))fail("Unsupported native launch mode");
-        if(item.state!=="pending"||item.invalidated_at||item.assignee)fail("Only unassigned pending tasks can be launched");
-        if(JSON.parse(item.deps).some(dep=>!dependencyAccepted(ref,dep)))fail("Task dependencies are not accepted");
-        if(previous&&isReservedLaunch(previous.state))fail("An invitation is already reserved; reconcile or cancel it first");
-        const count=query("SELECT count(*) AS n FROM members WHERE team=? AND left_at IS NULL",ref).n;
-        const outstanding=query("SELECT count(*) AS n FROM team_launches l JOIN tasks t ON t.id=l.task WHERE t.team=? AND l.state IN ('dispatching','sent','draft','uncertain')",ref).n;
-        if(count+outstanding>=32)fail("Team member limit reached");
-        const launchId=id(),attempt=(previous?.attempt??0)+1;
-        const workerName=item.title.slice(0,48)+" · "+launchId.slice(0,8);
-        const at=now();
-        run("INSERT INTO team_launches(task,launch_id,provider,mode,state,worker_name,worker_session,created,updated,attempt) VALUES(?,?,?,?,?,?,NULL,?,?,?) ON CONFLICT(task) DO UPDATE SET launch_id=excluded.launch_id,provider=excluded.provider,mode=excluded.mode,state=excluded.state,worker_name=excluded.worker_name,worker_session=NULL,created=excluded.created,updated=excluded.updated,attempt=excluded.attempt",taskId,launchId,NATIVE_CHAT_PROVIDER,mode,"dispatching",workerName,at,at,attempt);
-        event(identity,ref,"launch_requested",{taskId,attempt,mode});
-        return {launch:publicLaunch(launchFor(taskId)),prompt:buildLaunchInvitation({teamId:ref,taskId,launchId,workerName})};
+        const batch=batchFor(ref);
+        if(batch&&["ready","reconcile"].includes(batch.state))fail("Resume or stop the existing launch queue first");
+        return prepareLaunchInternal(identity,ref,taskId,mode);
       });
+    },
+    launchBatch(identity,ref){
+      member(identity,ref,true,false);return batchFor(ref);
+    },
+    startLaunchBatch(identity,ref,taskIds,mode){
+      return tx(()=>{
+        member(identity,ref,true,false);
+        if(!LAUNCH_MODES.includes(mode)||!Array.isArray(taskIds)||!taskIds.length||taskIds.length>4||
+           new Set(taskIds).size!==taskIds.length||(mode==="draft"&&taskIds.length!==1))fail("Invalid launch queue");
+        const old=batchFor(ref);
+        if(old&&["ready","reconcile"].includes(old.state))fail("Resume or stop the existing launch queue first");
+        for(const taskId of taskIds){
+          const item=task(ref,taskId);
+          if(item.state!=="pending"||item.invalidated_at||item.assignee||isReservedLaunch(launchFor(taskId)?.state)||
+            JSON.parse(item.deps).some(dep=>!dependencyAccepted(ref,dep)))fail("Selected task is no longer available");
+        }
+        run("INSERT INTO team_launch_batches(team,batch_id,mode,items,next_index,stopped,created) VALUES(?,?,?,?,0,0,?) ON CONFLICT(team) DO UPDATE SET batch_id=excluded.batch_id,mode=excluded.mode,items=excluded.items,next_index=0,stopped=0,created=excluded.created",
+          ref,id(),mode,JSON.stringify(taskIds.map(taskId=>({taskId}))),now());
+        event(identity,ref,"launch_queue_created",{count:taskIds.length,mode});
+        return batchFor(ref);
+      });
+    },
+    nextLaunchBatch(identity,ref,batchId,index,isBusy=()=>false){
+      return tx(()=>{
+        member(identity,ref,true,false);
+        const batch=batchFor(ref);
+        if(!batch||batch.id!==batchId||batch.nextIndex!==index)fail("Launch queue changed; refresh before continuing");
+        if(batch.state!=="ready")fail("Launch queue requires reconciliation or is finished");
+        const entry=batch.items[index],item=task(ref,entry.taskId);
+        if(isBusy(entry.taskId))fail("Task operation in progress; resume after it finishes");
+        const unavailable=item.state!=="pending"||item.invalidated_at||item.assignee||isReservedLaunch(launchFor(item.id)?.state)||
+          JSON.parse(item.deps).some(dep=>!dependencyAccepted(ref,dep));
+        const items=batch.items.map(({state,...row})=>row);
+        let prepared=null;
+        if(unavailable){
+          items[index].skipped="Task is no longer available";
+          event(identity,ref,"launch_queue_skipped",{taskId:item.id});
+        }else{
+          prepared=prepareLaunchInternal(identity,ref,item.id,batch.mode);
+          items[index].launchId=prepared.launch.id;
+        }
+        run("UPDATE team_launch_batches SET items=?,next_index=? WHERE team=?",JSON.stringify(items),index+1,ref);
+        return {taskId:item.id,prepared,batch:batchFor(ref)};
+      });
+    },
+    stopLaunchBatch(identity,ref,batchId){
+      return tx(()=>{
+        member(identity,ref,true,false);
+        const batch=batchFor(ref);
+        if(!batch||batch.id!==batchId)fail("Launch queue changed");
+        run("UPDATE team_launch_batches SET stopped=1 WHERE team=?",ref);
+        event(identity,ref,"launch_queue_stopped",{});
+        return batchFor(ref);
+      });
+    },
+    labInfo(identity,ref){
+      member(identity,ref,false,false);
+      return query("SELECT expected FROM team_lab_runs WHERE team=?",ref)??null;
     },
     launchInvitation(identity,ref,taskId,launchId){
       member(identity,ref,true,false);task(ref,taskId);
@@ -359,15 +448,16 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
       if(!l||l.launch_id!==launchId||!isReservedLaunch(l.state))fail("No current reserved invitation");
       return {launch:publicLaunch(l),prompt:buildLaunchInvitation({teamId:ref,taskId,launchId,workerName:l.worker_name})};
     },
-    launchReceipt(identity,ref,taskId,launchId,outcome){
+    launchReceipt(identity,ref,taskId,launchId,outcome,diagnostic=null){
       return tx(()=>{
         member(identity,ref,true,false);task(ref,taskId);
         const l=launchFor(taskId);
         if(!l||l.launch_id!==launchId)fail("Launch attempt no longer current");
         if(outcome!=="uncertain"&&outcome!==(l.mode==="send"?"sent":"draft"))fail("Receipt does not match launch mode");
+        if(diagnostic!==null&&!["timeout","rejected","invalid_response","interrupted"].includes(diagnostic))fail("Invalid launch diagnostic");
         const state=nextLaunchReceipt(l.state,outcome);
         if(state!==l.state){
-          run("UPDATE team_launches SET state=?,updated=? WHERE task=?",state,now(),taskId);
+          run("UPDATE team_launches SET state=?,updated=?,diagnostic=? WHERE task=?",state,now(),state==="uncertain"?diagnostic:null,taskId);
           event(identity,ref,"launch_"+state,{taskId,attempt:l.attempt});
         }
         return publicLaunch(launchFor(taskId));
@@ -406,7 +496,7 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
         if(existing&&existing.name!==l.worker_name)fail("Use a fresh worker conversation for this launch");
         joinMember(identity,ref,l.worker_name);
         if(l.state!=="joined"){
-          run("UPDATE team_launches SET state='joined',worker_session=?,updated=? WHERE task=?",identity.session,now(),taskId);
+          run("UPDATE team_launches SET state='joined',worker_session=?,updated=?,joined_at=?,diagnostic=NULL WHERE task=?",identity.session,now(),now(),taskId);
           run("UPDATE tasks SET assignee=? WHERE id=?",identity.session,taskId);
           event(identity,ref,"launch_joined",{taskId,attempt:l.attempt});
         }
@@ -556,7 +646,7 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
         if (item.mode === "write" && query("SELECT 1 FROM tasks WHERE workspace=? AND mode='write' AND state IN ('claimed','submitted')",workspace)) fail("Workspace already reserved");
         run("UPDATE tasks SET state='claimed',owner=?,workspace=?,base_sha=?,branch=?,workspace_kind=? WHERE id=?",identity.session,workspace,baseSha,branch,workspaceKind,taskId);
         const launched=launchFor(taskId);
-        if(launched?.state==="joined"&&launched.worker_session===identity.session){run("UPDATE team_launches SET state='claimed',updated=? WHERE task=?",now(),taskId);event(identity,ref,"launch_claimed",{taskId,attempt:launched.attempt});}
+        if(launched?.state==="joined"&&launched.worker_session===identity.session){run("UPDATE team_launches SET state='claimed',updated=?,claimed_at=? WHERE task=?",now(),now(),taskId);event(identity,ref,"launch_claimed",{taskId,attempt:launched.attempt});}
         event(identity,ref,"claimed",{taskId});
         return publicTask(task(ref,taskId));
       });

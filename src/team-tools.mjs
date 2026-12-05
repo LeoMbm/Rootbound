@@ -1,4 +1,5 @@
 import path from "node:path";
+import {randomUUID} from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { realpath } from "node:fs/promises";
 import { createRequire } from "node:module";
@@ -106,7 +107,9 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
     }
     if(data.detail?.workspace&&!current.projectRefs.includes(data.detail.workspace)&&teams.managedWorkspaceMeta(data.detail.id)?.status!=="cleaned")data.detail=null;
     const policy=teams.workspacePolicy(current.connectionId,data.team.projectRef);
-    return {...data,setup:{automatic:policy?.enabled===true,allowCopy:policy?.allowCopy===true,autoClean:policy?.autoClean===true,exclude:policy?.limits?.exclude??[],allowUiExclusions:policy?.allowUiExclusions===true},capacity:{configured:maxConcurrent,buffered:commandCapacity(),provisioning:managedWorkspaces?.provisioningCapacity?.()??null,activeTeamCommands:teams.unsettledCommandIds().filter(id=>activeStatuses.has(store.getCommand(id)?.status)).length}};
+    const launchQueue=data.team.role==="leader"?teams.launchBatch(who,teamId):null;
+    const lab=teams.labInfo(who,teamId);
+    return {...data,setup:{launchQueue,lab,automatic:policy?.enabled===true,allowCopy:policy?.allowCopy===true,autoClean:policy?.autoClean===true,exclude:policy?.limits?.exclude??[],allowUiExclusions:policy?.allowUiExclusions===true},capacity:{configured:maxConcurrent,buffered:commandCapacity(),provisioning:managedWorkspaces?.provisioningCapacity?.()??null,activeTeamCommands:teams.unsettledCommandIds().filter(id=>activeStatuses.has(store.getCommand(id)?.status)).length}};
   }
   async function gitRaw(workspace,...args) {
     const result=await authorityExecutor.exec({command:[await resolveGitExecutable(),"--no-optional-locks",...args],cwd:workspace.root,access:"readOnly",timeoutMs:15000});
@@ -389,13 +392,26 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
     },true,interactiveMeta);
     tool("team.launch","App-only native conversation launch ledger. Prepare one exact pending task after user approval, record the host receipt, or cancel an unclaimed invitation. This tool does not send a message or start a model.",z.discriminatedUnion("action",[
       obj({...teamField,action:z.literal("prepare"),taskId:ref,mode:z.enum(["send","draft"]),confirmed:z.literal(true)}),
-      obj({...teamField,action:z.literal("receipt"),taskId:ref,launchId:ref,outcome:z.enum(["sent","draft","uncertain"])}),
+      obj({...teamField,action:z.literal("receipt"),taskId:ref,launchId:ref,outcome:z.enum(["sent","draft","uncertain"]),diagnostic:z.enum(["timeout","rejected","invalid_response","interrupted"]).optional()}),
+      obj({...teamField,action:z.literal("batch_start"),taskIds:z.array(ref).min(1).max(4),mode:z.enum(["send","draft"]),confirmed:z.literal(true)}),
+      obj({...teamField,action:z.literal("batch_next"),batchId:ref,index:z.number().int().min(0).max(3),confirmed:z.literal(true)}),
+      obj({...teamField,action:z.literal("batch_stop"),batchId:ref,confirmed:z.literal(true)}),
+      obj({...teamField,action:z.literal("lab_create"),size:z.union([z.literal(1),z.literal(4)]),confirmed:z.literal(true)}),
       obj({...teamField,action:z.literal("invitation"),taskId:ref,launchId:ref}),
       obj({...teamField,action:z.literal("cancel"),taskId:ref,launchId:ref,confirmed:z.literal(true)})
     ]),async(who,args)=>{
       await dashboardAccess(who,args.teamId);teams.assertLeader(who,args.teamId);
       if(args.action==="invitation")return teams.launchInvitation(who,args.teamId,args.taskId,args.launchId);
-      if(args.action==="receipt")return teams.launchReceipt(who,args.teamId,args.taskId,args.launchId,args.outcome);
+      if(args.action==="receipt")return teams.launchReceipt(who,args.teamId,args.taskId,args.launchId,args.outcome,args.diagnostic??null);
+      if(args.action==="batch_start")return teams.startLaunchBatch(who,args.teamId,args.taskIds,args.mode);
+      if(args.action==="batch_next")return teams.nextLaunchBatch(who,args.teamId,args.batchId,args.index,id=>busy.has(id));
+      if(args.action==="batch_stop")return teams.stopLaunchBatch(who,args.teamId,args.batchId);
+      if(args.action==="lab_create"){
+        const main=await authorizedTeam(who,args.teamId);
+        const created=teams.create(who,{name:"Launcher Lab · "+randomUUID().slice(0,8),projectRef:main.projectRef,memberName:"Lab coordinator",labSize:args.size,
+          tasks:Array.from({length:args.size},(_,i)=>({title:"Diagnostic agent "+(i+1),mode:"readonly",brief:"Native launcher acceptance check. Do not read or modify project files, run commands, or search the web. Confirm the exact task claim, report the criterion using the actual task ID, then submit. Stop after submission.",criteria:["Exact task claimed in this conversation; no filesystem operations performed"]}))});
+        return dashboard(who,created.team.id);
+      }
       if(busy.has(args.taskId))throw new Error("Task operation in progress");
       if(args.action==="cancel")return teams.cancelLaunch(who,args.teamId,args.taskId,args.launchId);
       return teams.prepareLaunch(who,args.teamId,args.taskId,args.mode);
