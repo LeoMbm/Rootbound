@@ -16,7 +16,64 @@
   let nativeMessage=false,launching=false,launchSelection=new Set(),cancelSelection=null,launchNote="",launchRecovery=null,pauseLaunch=false,stopQueueConfirm=false,labBusy=false;
   let libraryData=null,libraryForm=null,libraryBusy=false,libraryError="",libraryProfile=null;
   const reservationStates=new Set(["dispatching","sent","draft","uncertain","joined"]);
-  const views=[["overview","Overview"],["inbox","Inbox"],["tasks","Tasks"],["invites","Launch agents"],["lab","Launcher Lab"],["library","Agent Library"],["activity","Activity"],["review","Review"],["dependencies","Dependencies"],["resources","Resources"]];
+  // Primary navigation represents user goals, not the underlying MCP tools.
+  const primaryViews=[["overview","Agents","agents"],["inbox","Inbox","inbox"],["review","Review","review"],["library","Library","library"]];
+  const secondaryViews=[["members","Members","agents"],["activity","Activity","activity"],["dependencies","Dependencies","graph"],["resources","Resources","settings"],["lab","Launcher Lab","lab"]];
+  let agentLayout="list",agentFilter="all",agentQuery="",agentUi=null,renderedView=null,renderedTeam=null,navRole=null,viewSignature=null,deferredRender=false;
+  const iconPaths={
+    agents:"M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2 M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8 M22 21v-2a4 4 0 0 0-3-3.87 M16 3.13a4 4 0 0 1 0 7.75",
+    inbox:"M4 4h16l2 11v5H2v-5L4 4 M2 15h6l2 3h4l2-3h6",
+    review:"M9 12l2 2 4-4 M5 3h14v18H5z M8 17h8",
+    library:"M4 4h5v16H4z M10 4h5v16h-5z M16 5l4-1 4 15-4 1z",
+    activity:"M2 12h5l3-7 4 14 3-7h5",
+    graph:"M12 5v5M5 19v-5h14v5M12 10v4 M9 2h6v5H9z M2 19h6v3H2z M16 19h6v3h-6z",
+    settings:"M12 2v3M12 19v3M2 12h3M19 12h3M5 5l2 2M17 17l2 2M5 19l2-2M17 7l2-2 M12 7a5 5 0 1 0 0 10 5 5 0 0 0 0-10",
+    lab:"M9 3h6 M10 3v7l-6 10h16l-6-10V3 M7 15h10",
+    search:"M10 3a7 7 0 1 0 0 14 7 7 0 0 0 0-14 M15 15l6 6",
+    list:"M4 5h16M4 12h16M4 19h16",
+    board:"M3 4h5v16H3z M10 4h5v10h-5z M17 4h4v13h-4z",
+    back:"M19 12H5m7-7-7 7 7 7",
+    bot:"M12 3v3 M5 7h14v13H5z M8 12h1m6 0h1 M9 16h6 M2 12v4m20-4v4",
+  };
+  function glyph(name){
+    const ns="http://www.w3.org/2000/svg",svg=document.createElementNS(ns,"svg"),p=document.createElementNS(ns,"path");
+    for(const [k,v] of Object.entries({viewBox:"0 0 24 24",fill:"none",stroke:"currentColor","stroke-width":"1.7","stroke-linecap":"round","stroke-linejoin":"round","aria-hidden":"true",class:"nav-icon"}))svg.setAttribute(k,v);
+    p.setAttribute("d",iconPaths[name]||iconPaths.bot);svg.append(p);return svg;
+  }
+  function textOf(node,value){value=String(value??"");if(node.textContent!==value)node.textContent=value;}
+  function show(node,visible){if(node.hidden===visible)node.hidden=!visible;}
+  function go(view){
+    tab=view;form=null;libraryForm=null;selected=null;detail=null;gitInfo=null;filePreview=null;
+    if(view==="activity")newEvents=0;
+    render(true);
+    if(view==="library"&&!libraryData&&!libraryBusy)void loadLibrary();
+  }
+  function updateNavigation(view){
+    const leader=data.team.role==="leader",role=data.team.role;
+    if(navRole!==role||!$("tabs").childNodes.length){
+      navRole=role;$("tabs").replaceChildren();$("secondary").replaceChildren();
+      for(const [views,container] of [[primaryViews,$("tabs")],[secondaryViews,$("secondary")]]){
+        for(const [key,label,icon] of views){
+          if(!leader&&["library","lab"].includes(key))continue;
+          const b=btn("",()=>go(key));b.dataset.view=key;b.setAttribute("aria-label",label);b.append(glyph(icon),el("span",label,"nav-label"),el("span","","nav-count"));container.append(b);
+        }
+      }
+    }
+    const current=view==="invites"?"overview":view;
+    const counts={inbox:inboxEntries().length,review:data.tasks.filter(t=>t.state==="submitted").length,activity:newEvents};
+    for(const b of [...$("tabs").children,...$("secondary").children]){
+      const key=b.dataset.view,isCurrent=key===current;
+      if(isCurrent)b.setAttribute("aria-current","page");else b.removeAttribute("aria-current");
+      b.setAttribute("aria-selected",String(isCurrent));
+      textOf(b.lastChild,counts[key]||"");
+    }
+    if(secondaryViews.some(([k])=>k===view))$("more").open=true;
+  }
+  function updateMetrics(){
+    const values=[[data.tasks.length,"Tasks"],[data.tasks.filter(t=>t.state==="claimed").length,"Assigned"],[inboxEntries().length,"Need attention"],[data.tasks.filter(t=>t.state==="accepted").length+"/"+data.tasks.length,"Accepted"]];
+    const n=$("metrics");if(n.children.length!==values.length){n.replaceChildren(...values.map(([,label])=>box("metric"+(label==="Need attention"?" attention":""),el("b",""),muted(label))));}
+    values.forEach(([value],i)=>textOf(n.children[i].firstChild,value));
+  }
   function request(method,params,timeout=30000){
     return new Promise((resolve,reject)=>{
       if(closed)return reject(new Error("Widget closed"));
@@ -34,7 +91,8 @@
   }
   function notice(text=""){errorText=text;$("notice").hidden=!text;$("notice").className="notice";$("notice").textContent=text;}
   function connection(){
-    $("connection").textContent=data?.team?(errorText?"Refresh needs attention":paused?"Updates paused":busy?"Refreshing…":"Snapshot · "+time(data.at))+" · "+data.team.role:"Choose a team";
+    textOf($("connection"),data?.team?(errorText?"Connection needs attention":paused?"Updates paused":busy?"Updating…":"Updated "+time(data.at))+" · "+(data.team.role==="leader"?"Coordinator":"Worker"):"Choose a team");
+    $("connection").dataset.state=errorText?"warning":data?.team&&!paused?"connected":"idle";
     $("refresh").disabled=busy||!data?.team||!(ready||legacy);
     $("teams").disabled=writing||launching||busy||!(ready||legacy);
     $("pause").disabled=!data?.team||!(ready||legacy);$("pause").textContent=paused?"Resume":"Pause";
@@ -68,17 +126,17 @@
       payload={...data,...sections,tasks:taskOrder?taskOrder.map(id=>tasks.get(id)).filter(Boolean):[...tasks.values()],versions:payload.versions,events:payload.events,nextCursor:payload.nextCursor,hasMore:payload.hasMore,at:payload.at};
       if(!changes&&!payload.events?.length){data=payload;connection();return;}
     }
-    if(!payload?.team){data=payload;events=[];cursor=0;selected=null;detail=null;libraryData=null;libraryForm=null;libraryProfile=null;libraryError="";launchSelection.clear();launchRecovery=null;launchNote="";cancelSelection=null;stopQueueConfirm=false;render(true);return;}
+    if(!payload?.team){agentQuery="";agentFilter="all";agentUi=null;renderedView=null;renderedTeam=null;data=payload;events=[];cursor=0;selected=null;detail=null;libraryData=null;libraryForm=null;libraryProfile=null;libraryError="";launchSelection.clear();launchRecovery=null;launchNote="";cancelSelection=null;stopQueueConfirm=false;render(true);return;}
     const changed=data?.team?.id!==payload.team.id;
-    if(changed||reset){launchSelection.clear();cancelSelection=null;launchNote="";launchRecovery=null;pauseLaunch=false;stopQueueConfirm=false;libraryData=null;libraryForm=null;libraryProfile=null;libraryError="";events=[];cursor=0;selected=null;detail=null;gitInfo=null;filePreview=null;scanInfo=null;performanceInfo=null;form=null;newEvents=0;}
+    if(changed||reset){agentQuery="";agentFilter="all";agentUi=null;renderedView=null;renderedTeam=null;launchSelection.clear();cancelSelection=null;launchNote="";launchRecovery=null;pauseLaunch=false;stopQueueConfirm=false;libraryData=null;libraryForm=null;libraryProfile=null;libraryError="";events=[];cursor=0;selected=null;detail=null;gitInfo=null;filePreview=null;scanInfo=null;performanceInfo=null;form=null;newEvents=0;}
     data={...payload,tasks:payload.tasks||[],members:payload.members||[]};
     const known=new Set(events.map(e=>e.seq));
     for(const e of payload.events||[])if(!known.has(e.seq)){events.push(e);known.add(e.seq);if(!changed&&!reset&&tab!=="activity"&&["joined","blocked","submitted","transferred","changes_requested","provisioning_failed","provisioning_ready","launch_joined","launch_claimed","launch_uncertain"].includes(e.kind))newEvents++;}
     events.sort((a,b)=>a.seq-b.seq);events=events.slice(-250);cursor=Math.max(cursor,payload.nextCursor||0);
     if(payload.detail?.id===selected)detail=payload.detail;
     else if(payload.detail===null)detail=null;
-    if(selected&&!data.tasks.some(t=>t.id===selected)){selected=null;detail=null;}
-    if(selected&&data.tasks.find(t=>t.id===selected)?.workspaceAuthorized===false){detail=null;gitInfo=null;}
+    if(selected&&!data.tasks.some(t=>t.id===selected&&(tab!=="review"||t.state==="submitted"))){selected=null;detail=null;gitInfo=null;filePreview=null;form=null;}
+    if(selected&&data.tasks.find(t=>t.id===selected)?.workspaceAuthorized===false){detail=null;gitInfo=null;filePreview=null;form=null;}
     render(changed||reset);
   }
   async function refresh(force=false){
@@ -93,7 +151,7 @@
         ingest(result);more=result.hasMore;
       }
       failures=0;notice();
-    }catch(e){failures++;notice("Refresh failed: "+e.message+". Last successful snapshot retained.");if(/session|metadata|authoriz|join the team/i.test(e.message)){paused=true;detail=null;gitInfo=null;scanInfo=null;performanceInfo=null;if(/authoriz|join the team/i.test(e.message)){data=null;events=[];cursor=0;$("body").replaceChildren(empty("Team access unavailable. Reopen from ChatGPT."));$("metrics").hidden=true;$("tabs").hidden=true;}}}
+    }catch(e){failures++;notice("Refresh failed: "+e.message+". Last successful snapshot retained.");if(/session|metadata|authoriz|join the team/i.test(e.message)){paused=true;detail=null;gitInfo=null;scanInfo=null;performanceInfo=null;if(/authoriz|join the team/i.test(e.message)){data=null;events=[];cursor=0;selected=null;detail=null;form=null;libraryData=null;libraryForm=null;filePreview=null;agentUi=null;renderedView=null;renderedTeam=null;$("body").replaceChildren(empty("Team access unavailable. Reopen from ChatGPT."));$("metrics").hidden=true;$("navigation").hidden=true;$("shell").dataset.noTeam="true";}}}
     finally{busy=false;connection();if(refreshQueued){refreshQueued=false;queueMicrotask(()=>refresh(true));}else schedule();}
   }
   const provisioning=t=>t.state==="pending"?t.provisioning:null;
@@ -106,7 +164,16 @@
     for(const [count,cls] of [[p.verified,"verified"],[p.reported,"reported"]]){const n=el("span",null,cls);n.style.width=count/p.total*100+"%";bar.append(n);}
     return box("",bar,muted(p.verified+"/"+p.total+" verified · "+p.reported+" awaiting verification"));
   }
-  function choose(id){selected=id;detail=null;gitInfo=null;filePreview=null;form=null;if(tab!=="review")tab="tasks";render(true);refresh(true);}
+  function choose(id){
+    if(mode==="pip")return;
+    if(selected!==id){selected=id;detail=null;gitInfo=null;filePreview=null;form=null;}
+    if(tab!=="review")tab="overview";render(true);void refresh(true);
+    if(matchMedia("(max-width:1039px)").matches)queueMicrotask(()=>agentUi?.rail.querySelector("button")?.focus({preventScroll:true}));
+  }
+  function closeInspector(){
+    const previous=selected;selected=null;detail=null;gitInfo=null;filePreview=null;form=null;render(true);void refresh(true);
+    queueMicrotask(()=>agentUi?.nodes.get(previous)?.button.focus({preventScroll:true}));
+  }
   function taskRow(t){
     const n=item(row(group(btn(t.title,()=>choose(t.id),"link"),muted((t.owner||t.assignee||provisioning(t)?.worker||"Unassigned")+" · "+(t.mode==="readonly"?"Read-only":"Write workspace"))),status(t)),progress(t));
     if(t.blocker)n.append(el("p",t.blocker,"amber"));
@@ -137,48 +204,160 @@
     const entries=inboxEntries(),n=panel(compact?"Needs attention":"Agent Inbox",muted(entries.length+" unresolved items · derived from current task state"));
     for(const e of (compact?entries.slice(0,4):entries)){
       const action=btn(e.kind==="review"?"Review submission":e.kind==="launch"?"Resolve launch":"Inspect task",()=>{
-        if(e.kind==="launch"){tab="invites";render(true);}else{tab=e.kind==="review"?"review":"tasks";choose(e.t.id);}
+        if(e.kind==="launch"){go("invites");}else{tab=e.kind==="review"?"review":"overview";choose(e.t.id);}
       });
-      n.append(item(row(group(el("h3",e.title),muted(e.t.title+" · "+(e.t.owner||e.t.launch?.workerName||"Unassigned"))),el("span",e.priority===0?"Action needed":"To review","status amber")),el("p",e.description),action));
+      const line=item(row(group(el("h3",e.title),muted(e.t.title+" · "+(e.t.owner||e.t.launch?.workerName||"Unassigned"))),el("span",e.priority===0?"Action needed":"To review","status amber")),el("p",e.description),action);line.classList.add("inbox-item");n.append(line);
     }
     if(!entries.length)n.append(empty("You're caught up. No blockers, failed workspaces or submissions to review."));
     if(compact&&entries.length>4)n.append(btn("Open inbox",()=>{tab="inbox";render(true);}));
     return n;
   }
-  function agentMonitor(){
-    const assigned=data.tasks.filter(t=>t.owner||t.launch||t.operation||t.provisioning);
-    const n=panel("Agent monitor",muted("Observed tool and task activity, not live model-thinking status."));
-    for(const t of assigned){
-      const worker=t.owner||t.launch?.workerName||t.provisioning?.worker||"Unassigned";
-      const line=item(row(group(btn(t.title,()=>choose(t.id),"link"),muted(worker+(t.agentProfile?" · "+t.agentProfile.name:""))),status(t)),progress(t));
-      const last=t.lastActivity;
-      if(last){const seconds=Math.max(0,Math.floor(((data.at??Date.now())-last.at)/1000));const ago=seconds<60?seconds+" s ago":Math.floor(seconds/60)+" min ago";line.append(muted(activityLabel(last)+" · "+ago+" · "+time(last.at)));}
-      if(t.operation)line.append(muted((t.operation.phase==="queued"?"Queued: ":"Tool request: ")+(t.operation.label||t.operation.tool)));
-      if(t.launch?.claimedAt!=null)line.append(muted("Claim confirmed "+time(t.launch.claimedAt)+" · "+((t.launch.claimedAt-t.launch.created)/1000).toFixed(1)+" s from launch preparation"));
-      else if(t.launch)line.append(muted(launchLabel(t.launch.state)));
-      n.append(line);
-    }
-    if(!assigned.length)n.append(empty("No workers observed yet."));
-    return n;
+  function laneFor(t){
+    if(attentionNeeded(t))return "attention";
+    if(t.state==="accepted")return "done";
+    if(t.state==="claimed"||t.operation||["queued","provisioning","retrying"].includes(provisioning(t)?.state)||["sent","joined"].includes(t.launch?.state))return "working";
+    return "ready";
   }
-  function overview(){
-    const attention=data.tasks.filter(attentionNeeded);
-    const visibleAttention=mode==="pip"?attention.slice(0,3):attention;
-    const alerts=inboxView(true);
-    if(data.team.role==="leader"&&data.tasks.some(t=>t.mode==="write"&&t.state==="pending")&&data.setup?.automatic===false)alerts.append(item(el("p","Automatic workspaces are not enabled for this project.","amber"),muted("Run rootbound teams enable PROJECT once locally, then restart Rootbound.")));
-    if(data.team.role==="leader"&&data.tasks.some(t=>t.state==="pending"))alerts.append(btn("Invite workers",()=>{tab="invites";render(true);},"primary"));
-    if(data.team.role==="leader")alerts.append(btn("Check launcher compatibility",()=>{tab="lab";render(true);}));
-    if(attention.length>visibleAttention.length)alerts.append(muted((attention.length-visibleAttention.length)+" more · expand to see all"));
-    const members=panel("Members");
-    const pendingSetup=data.tasks.filter(t=>provisioning(t)&&["queued","provisioning","retrying"].includes(t.provisioning.state));
-    if(pendingSetup.length)alerts.append(panel("Preparing workspaces",...pendingSetup.map(taskRow)));
-    const displayed=mode==="pip"?data.members.filter(m=>data.tasks.some(t=>(t.owner===m.name&&["claimed","submitted"].includes(t.state)||provisioning(t)?.worker===m.name&&["queued","provisioning","retrying","failed"].includes(t.provisioning.state)))).slice(0,4):data.members;
-    for(const m of displayed){
-      const tasks=data.tasks.filter(t=>t.owner===m.name&&["claimed","submitted"].includes(t.state));
-      members.append(item(row(group(el("h3",m.name+(m.self?" (you)":"")),muted((m.leader?"Leader":"Worker")+" · last observed "+time(m.seen))),el("span",tasks.length?"Assigned":m.leader?"Coordinator":"No active task","status muted")),...tasks.map(taskRow)));
+  const laneNames={ready:"Ready / waiting",working:"Assigned / starting",attention:"Needs attention",done:"Accepted"};
+  function compactState(t){
+    const p=provisioning(t);
+    if(t.workspaceAuthorized===false)return ["Access revoked","amber"];
+    if(p?.state==="failed")return ["Workspace setup failed","amber"];
+    if(t.blocker)return ["Blocked","amber"];
+    if(t.state==="invalidated")return ["Rolled back","amber"];
+    if(t.state==="submitted")return ["Ready for review","amber"];
+    if(t.state==="accepted")return ["Accepted","green"];
+    if(t.operation)return [t.operation.phase==="queued"?"Tool queued":"Tool executing","blue"];
+    if(t.state==="claimed")return ["Assigned","blue"];
+    if(["queued","provisioning","retrying"].includes(p?.state))return ["Preparing workspace","blue"];
+    if(t.waitingFor?.length)return ["Waiting for dependency","muted"];
+    if(t.launch?.state==="sent")return ["Waiting for agent","blue"];
+    if(t.launch?.state==="joined")return ["Agent joined","blue"];
+    if(t.launch?.state==="draft")return ["Draft ready","muted"];
+    if(["dispatching","uncertain"].includes(t.launch?.state))return ["Check launch","amber"];
+    return taskStatus(t);
+  }
+  function makeAgentNode(t){
+    const root=box("agent-row"),avatar=box("avatar",glyph("bot"));
+    root.dataset.taskId=t.id;
+    const title=btn(t.title,()=>choose(t.id),"link agent-title"),state=el("span","","status"),meta=el("p","","agent-meta"),last=el("p","","agent-meta"),alert=el("p","","agent-alert");
+    const verified=el("span",null,"verified"),reported=el("span",null,"reported"),bar=box("bar",verified,reported),criterion=muted("");
+    bar.setAttribute("role","img");
+    root.append(avatar,box("agent-main",box("agent-top",title,state),meta,last,box("agent-bottom",bar,criterion),alert));
+    return {root,button:title,state,meta,last,alert,verified,reported,bar,criterion};
+  }
+  function updateAgentNode(n,t){
+    const [label,color]=compactState(t),isSelected=selected===t.id,progress=t.progress;
+    n.root.dataset.selected=String(isSelected);n.button.setAttribute("aria-pressed",String(isSelected));
+    textOf(n.button,t.title);n.button.disabled=mode==="pip";
+    textOf(n.state,label);n.state.className="status "+color;
+    const worker=t.owner||t.assignee||t.launch?.workerName||provisioning(t)?.worker||"Unassigned";
+    textOf(n.meta,[t.agentProfile?.name,worker,t.mode==="readonly"?"Read-only":"Isolated workspace"].filter(Boolean).join(" · "));
+    const last=t.lastActivity;
+    const observed=t.operation?(t.operation.label||t.operation.tool):last?activityLabel(last)+" · "+time(last.at):"";
+    textOf(n.last,observed);show(n.last,!!observed);
+    const warning=t.blocker||(provisioning(t)?.state==="failed"?provisioning(t).message:"")||"";
+    textOf(n.alert,warning);show(n.alert,!!warning);
+    const total=progress?.total||0,v=Math.min(total,progress?.verified||0),reported=Math.min(total-v,progress?.reported||0);
+    n.verified.style.width=(total?100*v/total:0)+"%";n.reported.style.width=(total?100*reported/total:0)+"%";
+    n.bar.setAttribute("aria-label",v+" verified, "+reported+" reported, "+total+" total");show(n.bar,!!total);
+    textOf(n.criterion,total?v+"/"+total+" verified"+(reported?" · "+reported+" reported":""):"No criteria");
+  }
+  // Move only changed positions; preserve existing nodes, focus and handlers.
+  function reconcileChildren(parent,nodes){
+    const keep=new Set(nodes);
+    for(const child of [...parent.children])if(!keep.has(child))child.remove();
+    nodes.forEach((node,i)=>{if(parent.children[i]!==node)parent.insertBefore(node,parent.children[i]||null);});
+  }
+  function visibleAgents(review){
+    const q=agentQuery.trim().toLocaleLowerCase();
+    return data.tasks.filter(t=>(!review||t.state==="submitted")&&(review||agentFilter==="all"||laneFor(t)===agentFilter)&&
+      (!q||review||[t.title,t.owner,t.assignee,t.launch?.workerName,t.agentProfile?.name].filter(Boolean).join(" ").toLocaleLowerCase().includes(q)));
+  }
+  function makeAgentScreen(review){
+    const header=box("page-head"),copy=group(el("h2",review?"Review":"Agents"),muted(review?"Check submitted work and acceptance criteria before integrating.":"Follow tasks, launch workers and inspect their observed activity."));
+    header.append(copy);
+    let launch=null;
+    if(!review&&data.team.role==="leader"){launch=btn("Launch agents",()=>go("invites"),"primary");header.append(launch);}
+    const mainpane=box("agent-mainpane",header),toolsBar=box("agent-tools");
+    const search=el("input");search.type="search";search.placeholder="Search tasks or agents";search.value=agentQuery;search.setAttribute("aria-label","Search tasks or agents");
+    search.addEventListener("input",()=>{agentQuery=search.value;paintAgentRows();});
+    const filter=el("select");filter.setAttribute("aria-label","Filter agent status");
+    for(const [value,name] of [["all","All states"],...Object.entries(laneNames)]){const o=el("option",name);o.value=value;filter.append(o);}
+    filter.value=agentFilter;filter.addEventListener("change",()=>{agentFilter=filter.value;paintAgentRows();});
+    const list=btn("List",()=>{agentLayout="list";paintAgentRows();}),board=btn("Board",()=>{agentLayout="board";paintAgentRows();});
+    list.setAttribute("aria-label","List view");board.setAttribute("aria-label","Board view");list.prepend(glyph("list"));board.prepend(glyph("board"));
+    const segment=box("segment",list,board);segment.setAttribute("aria-label","Agent layout");
+    toolsBar.append(box("search-wrap",glyph("search"),search),filter,segment);
+    if(!review)mainpane.append(toolsBar);
+    const setup=el("p","Automatic workspaces are not enabled. Use local Teams settings before launching write tasks.","notice");mainpane.append(setup);
+    const count=el("p","","muted");count.style.marginBottom="6px";mainpane.append(count);
+    const rows=box("agent-list"),lanes=box("board"),laneMap=new Map();
+    for(const [key,label] of Object.entries(laneNames)){
+      const heading=el("h3",label),number=muted("0"),items=box("lane-rows"),emptyLane=empty("No tasks");lanes.append(box("board-lane",box("lane-title",heading,number),items));laneMap.set(key,{number,items,emptyLane});
     }
-    if(mode==="pip")members.append(muted(data.members.length+" total members · expand for full roster"));
-    return box("stack",box(mode==="pip"?"stack":"columns",alerts,agentMonitor()),members);
+    const nothing=empty(review?"Nothing to review.":"No matching tasks.");
+    mainpane.append(rows,lanes,nothing);
+    if(!review&&data.team.role==="leader"){
+      const advanced=el("details");advanced.append(el("summary","Task tools"),btn("Add workflow template",()=>openForm({kind:"template",options:["research","delivery","audit"]})));mainpane.append(advanced);
+      const templateHost=box("");advanced.append(templateHost);
+      agentUi={review,mainpane,launch,search,filter,list,board,count,setup,rows,lanes,laneMap,nothing,nodes:new Map(),templateHost,templateKey:null};
+    }else agentUi={review,mainpane,launch,search,filter,list,board,count,setup,rows,lanes,laneMap,nothing,nodes:new Map()};
+    const rail=box("inspector-rail"),layout=box("agent-layout",mainpane,rail);
+    rail.setAttribute("aria-label","Task inspector");
+    agentUi.rail=rail;agentUi.layout=layout;agentUi.inspectorKey=null;
+    return layout;
+  }
+  function paintAgentRows(){
+    const ui=agentUi;if(!ui)return;
+    const tasks=visibleAgents(ui.review),allIds=new Set(data.tasks.map(t=>t.id));
+    for(const [id,n] of ui.nodes)if(!allIds.has(id)){n.root.remove();ui.nodes.delete(id);}
+    for(const t of tasks){let n=ui.nodes.get(t.id);if(!n){n=makeAgentNode(t);ui.nodes.set(t.id,n);}updateAgentNode(n,t);}
+    const boardMode=!ui.review&&agentLayout==="board"&&mode!=="pip";
+    ui.list.setAttribute("aria-pressed",String(!boardMode));ui.board.setAttribute("aria-pressed",String(boardMode));
+    if(ui.search.value!==agentQuery)ui.search.value=agentQuery;if(ui.filter.value!==agentFilter)ui.filter.value=agentFilter;
+    textOf(ui.count,tasks.length+" "+(ui.review?"submission": "task")+(tasks.length===1?"":"s"));
+    show(ui.setup,!ui.review&&data.team.role==="leader"&&data.tasks.some(t=>t.mode==="write"&&t.state==="pending")&&data.setup?.automatic===false);
+    if(ui.launch){const eligible=data.tasks.filter(launchEligible).length;const queue=data.setup?.launchQueue;const pending=data.tasks.some(t=>t.state==="pending");
+      ui.launch.disabled=writing||launching||(!pending&&!["ready","reconcile"].includes(queue?.state));ui.launch.title=eligible?Math.min(4,eligible)+" tasks available":"Manage pending invitations";
+    }
+    show(ui.rows,!!tasks.length&&!boardMode);show(ui.lanes,!!tasks.length&&boardMode);show(ui.nothing,!tasks.length);
+    if(boardMode){
+      reconcileChildren(ui.rows,[]);
+      for(const [key,lane] of ui.laneMap){const matching=tasks.filter(t=>laneFor(t)===key);textOf(lane.number,matching.length);reconcileChildren(lane.items,matching.length?matching.map(t=>ui.nodes.get(t.id).root):[lane.emptyLane]);}
+    }else{
+      for(const lane of ui.laneMap.values())reconcileChildren(lane.items,[]);
+      reconcileChildren(ui.rows,tasks.map(t=>ui.nodes.get(t.id).root));
+    }
+  }
+  function paintInspector(force=false){
+    const ui=agentUi;if(!ui)return;
+    const t=data.tasks.find(t=>t.id===selected),shown=!!t&&mode!=="pip";
+    ui.layout.dataset.inspecting=String(shown);show(ui.rail,shown);
+    if(!shown){if(ui.rail.children.length)ui.rail.replaceChildren();ui.inspectorKey=null;return;}
+    // Open evidence forms remain mounted across polling, except revoked access.
+    if(!force&&form?.taskId===selected&&t.workspaceAuthorized!==false)return;
+    const key=JSON.stringify([selected,t,detail,gitInfo,filePreview,form,data.team.role,data.members,data.setup?.allowUiExclusions]);
+    if(!force&&ui.inspectorKey===key)return;
+    ui.inspectorKey=key;
+    const back=btn("Back to agents",closeInspector,"ghost");back.prepend(glyph("back"));back.setAttribute("aria-label",ui.review?"Back to review":"Back to agents");
+    const head=box("inspector-header",el("span","Task inspector","eyebrow"),back);
+    ui.rail.replaceChildren(head,inspector());
+  }
+  function paintAgentScreen(force=false){
+    paintAgentRows();paintInspector(force);
+    if(agentUi.templateHost){
+      const key=form?.kind==="template"?form:null;
+      if(agentUi.templateKey!==key){agentUi.templateKey=key;agentUi.templateHost.replaceChildren(...(key?[formView()]:[]));}
+    }
+  }
+  function membersView(){
+    const n=panel("Members",muted("Team membership and last observed contact. This is not a model activity indicator."));
+    for(const m of data.members){
+      const count=data.tasks.filter(t=>t.owner===m.name&&["claimed","submitted"].includes(t.state)).length;
+      n.append(item(row(group(el("h3",m.name+(m.self?" (you)":"")),muted((m.leader?"Coordinator":"Worker")+" · "+time(m.seen))),muted(count?count+" assigned":m.leader?"Coordinator":"No active task"))));
+    }
+    return n;
   }
   function timeline(){
     const n=panel("Activity",muted("Latest 250 observed events · not model-thinking telemetry"));
@@ -211,7 +390,7 @@
     if(config.summary)f.append(el("p",config.summary));
     if(config.options){const l=el("label",config.kind==="message"?"Address to (visible to team)":config.kind==="template"?"Workflow template":"Choose a worker");select=el("select");for(const value of config.options){const o=el("option",value||(config.kind==="message"?"Everyone":"Unassigned"));o.value=value;select.append(o);}l.append(select);f.append(l);}
     const label=el("label",config.kind==="blocker"?"Blocker reason":config.kind==="message"?"Team message":config.kind==="template"?"Scope and context for the workflow":config.kind==="exclude_future"?"Relative file or folder to exclude":"Evidence or decision note"),note=el("textarea");
-    note.required=!["assign","integrate","rollback"].includes(config.kind);note.maxLength=config.kind==="blocker"?1000:config.kind==="template"?6000:8000;if(config.kind==="exclude_future")note.value=config.relative||"";label.append(note);if(!["assign","integrate","rollback"].includes(config.kind))f.append(label);
+    note.required=!["assign","integrate","rollback"].includes(config.kind);note.maxLength=config.kind==="blocker"?1000:config.kind==="template"?6000:8000;note.value=config.draftNote??(config.kind==="exclude_future"?config.relative||"":"");note.addEventListener("input",()=>{config.draftNote=note.value;});if(select){if(config.draftChoice!==undefined)select.value=config.draftChoice;select.addEventListener("change",()=>{config.draftChoice=select.value;});}label.append(note);if(!["assign","integrate","rollback"].includes(config.kind))f.append(label);
     const submit=el("button",config.kind==="review"&&config.accept?"Confirm acceptance":"Confirm","primary");submit.type="button";
     f.append(row(submit,btn("Cancel",()=>{form=null;render(true);})));
     const submitAction=async e=>{
@@ -242,13 +421,14 @@
   }
   function inspector(){
     const t=data.tasks.find(x=>x.id===selected);if(!t)return panel("Task inspector",empty("Select a task to inspect its brief and evidence."));
-    const n=panel(t.title,row(status(t),muted(t.mode)));
+    const [stateLabel,stateColor]=compactState(t);
+    const n=panel(t.title,row(el("span",stateLabel,"status "+stateColor),muted(t.mode==="readonly"?"Read-only":"Isolated workspace")));
     if(t.workspaceAuthorized===false){n.append(empty("Workspace access revoked."));return n;}
     if(!detail||detail.id!==t.id){n.append(empty("Loading task details…"));return n;}
     const d=detail,leader=data.team.role==="leader",owner=data.members.find(m=>m.self)?.name===t.owner;
     const p=provisioning(t);
     if(p){
-      const diagnostic=item(el("h3","Workspace provisioning"),muted([p.worker,p.phase,p.attempt?"Attempt "+p.attempt+"/"+(p.maxAttempts||3):null,time(p.updated)].filter(Boolean).join(" · ")));
+      const diagnostic=item(el("h3","Workspace setup"),muted([p.worker,p.phase,p.attempt?"Attempt "+p.attempt+"/"+(p.maxAttempts||3):null,time(p.updated)].filter(Boolean).join(" · ")));
       if(p.message)diagnostic.append(el("p",p.message,"amber"));
       for(const file of p.paths||[])diagnostic.append(el("p",file,"mono"));
       if(p.state==="failed"){
@@ -264,11 +444,12 @@
       }
       n.append(diagnostic);
     }
-    n.append(item(el("h3","Brief"),el("p",d.brief,"scrolltext")));
+    n.append(item(el("h3","Task brief"),el("p",d.brief,"scrolltext")));
+    if(d.agentProfile)n.append(item(el("h3","Agent profile"),muted(d.agentProfile.name+" · v"+d.agentProfile.version),el("p",d.agentProfile.instructions,"scrolltext")));
     const criteria=item(el("h3","Acceptance criteria"));
     if(!d.criteria?.length)criteria.append(empty("No explicit criteria."));
     for(const c of d.criteria||[]){
-      const line=item(row(group(el("h3",c.title),muted(c.state)),el("span",c.state==="verified"?"✓":c.state==="reported"?"●":"○","status")));
+      const line=item(row(group(el("h3",c.title),muted(({pending:"Not reported",reported:"Reported · awaiting review",verified:"Verified"})[c.state]||c.state)),el("span",c.state==="verified"?"✓":c.state==="reported"?"●":"○","status")));
       if(c.evidence)line.append(el("p",c.evidence,"scrolltext muted"));if(c.review)line.append(muted("Review: "+c.review));
       const actions=box("actions"),add=(label,kind)=>actions.append(btn(label,()=>openForm({kind,taskId:t.id,criterionId:c.id})));
       if(owner&&t.state==="claimed"&&c.state!=="verified")add("Report evidence","report");
@@ -323,12 +504,6 @@
       }else if(t.mode==="write")n.append(muted("Acceptance requires the submitted commit already merged. No automatic merge."));
     }
     if(controls.childNodes.length)n.append(controls);if(form?.taskId===t.id)n.append(formView());return n;
-  }
-  function tasksView(review=false){
-    const tasks=review?data.tasks.filter(t=>t.state==="submitted"):data.tasks;
-    const list=panel(review?"Review queue":"Task board",...(tasks.length?tasks.map(taskRow):[empty(review?"Nothing to review.":"No tasks yet.")]));
-    if(!review&&data.team.role==="leader"){list.append(btn("Invite workers",()=>{tab="invites";render(true);}));list.append(btn("Add workflow template",()=>openForm({kind:"template",options:["research","delivery","audit"]})));if(form?.kind==="template")list.append(formView());}
-    return box("columns",list,inspector());
   }
   function launchLabel(state){
     return ({dispatching:"Request prepared · delivery unconfirmed",sent:"Host acknowledged · waiting for worker",draft:"Draft requested · choose model and send",uncertain:"Delivery uncertain · reconcile before retry",joined:"Worker joined · claim not yet confirmed",claimed:"Worker claimed task",cancelled:"Invitation invalidated"})[state]||state;
@@ -406,7 +581,7 @@
     finally{writing=false;if(data?.team?.id===teamId){await refresh(true);render(true);}}
   }
   function queueView(queue){
-    const n=panel("Launch queue",muted(queue.nextIndex+" of "+queue.items.length+" dispatch attempts prepared · "+queue.state));
+    const n=panel("Launch queue",muted(queue.nextIndex+" of "+queue.items.length+" invitations prepared · "+({ready:"Ready to resume",reconcile:"Check invitation",complete:"Requests processed",stopped:"Stopped"})[queue.state]));
     for(const entry of queue.items){
       const title=data.tasks.find(t=>t.id===entry.taskId)?.title||"Task";
       n.append(row(group(el("strong",title),muted(entry.skipped||"")),el("span",entry.state==="queued"?(queue.state==="stopped"?"Discarded":"Not sent"):entry.state==="skipped"?"Skipped":entry.state==="superseded"?"Invitation replaced":launchLabel(entry.state),"status "+(entry.state==="claimed"?"green":entry.state==="uncertain"?"amber":"muted"))));
@@ -476,9 +651,9 @@
     finally{writing=false;await refresh(true);render(true);}
   }
   function invites(){
-    const n=panel("Native Agent Launcher",muted("Launch independent ChatGPT conversations from this team. A host acknowledgement is not proof of a running agent."));
+    const n=panel("Launch agents",muted("Create separate ChatGPT conversations for selected tasks. Agents appear as assigned only after they join and claim a task."));
     if(data.team.role!=="leader"){n.append(empty("Only the coordinator can launch agents. Return to the original leader conversation."));return n;}
-    n.append(muted("Model selection belongs to ChatGPT. Direct launch uses the host's available default; an editable draft lets you choose any model and reasoning level available to your account before sending."));
+    const guidance=el("details");guidance.append(el("summary","Model selection and launch behavior"),muted("Direct launch uses the client’s available default model. Choose model in draft lets you select any available model and reasoning level before sending. Acknowledgement does not prove that the agent is running."));n.append(guidance);
     const capable=ready&&nativeMessage;
     if(!capable)n.append(el("p","This client has not advertised native messaging. Manual invitations remain available; no automatic sending will be attempted.","amber"));
     if(launchNote){const note=el("p",launchNote,"notice");note.setAttribute("role","status");n.append(note);}
@@ -531,7 +706,7 @@
       n.append(card);
     }
     if(!show.length)n.append(empty("No tasks to launch."));
-    n.append(btn("Back to tasks",()=>{tab="tasks";render(true);}));return n;
+    n.append(btn("Back to agents",()=>go("overview")));return n;
   }
   async function loadLibrary(){
     if(libraryBusy||!data?.team||data.team.role!=="leader")return;
@@ -573,7 +748,7 @@
     n.append(btn("Cancel",()=>{libraryForm=null;render(true);}));return n;
   }
   function libraryView(){
-    const n=panel("Agent Library",muted("Reusable instructions and team structures. Model and reasoning level remain selected in ChatGPT."));
+    const n=panel("Agent Library",muted("Reusable roles and teams. Choose models and reasoning levels in ChatGPT."));
     if(data.team.role!=="leader"){n.append(empty("Only the coordinator manages the library."));return n;}
     if(libraryError)n.append(el("p",libraryError,"amber"));
     if(!libraryData){n.append(btn(libraryBusy?"Loading…":"Load agent library",loadLibrary));return n;}
@@ -659,20 +834,39 @@
   }
   function render(force=false){
     connection();if(!data)return;
-    // Keep an open form or keyboard focus intact during automatic updates.
-    if(!force&&(form||libraryForm||$("body").contains(document.activeElement)&&(tab!=="invites"||["TEXTAREA","INPUT"].includes(document.activeElement?.tagName))))return;
-    $("heading").textContent=data.team?.name||"Rootbound Teams";
-    $("metrics").hidden=!data.team;$("tabs").hidden=!data.team;
-    const body=$("body");body.replaceChildren();
+    textOf($("heading"),data.team?.name||"Rootbound Teams");
+    show($("metrics"),!!data.team);show($("navigation"),!!data.team);
+    $("shell").dataset.noTeam=String(!data.team);
+    const body=$("body");
     if(!data.team){
-      for(const t of data.teams||[]){const open=btn("Open",async()=>{try{ingest(await call("team.dashboard",{teamId:t.id}),true);schedule();}catch(e){notice(e.message);}});if(t.role===null)open.disabled=true;body.append(item(row(group(el("h3",t.name),muted(t.role===null?"Open the original team conversation to manage this team":t.projectRef)),open)));}
-      if(!(data.teams||[]).length)body.append(empty("No teams. Ask ChatGPT to create one."));return;
+      agentUi=null;renderedView=null;renderedTeam=null;body.replaceChildren();
+      const n=panel("Your teams",muted("Open an existing team in its authorized conversation."));
+      for(const t of data.teams||[]){const open=btn("Open",async()=>{try{ingest(await call("team.dashboard",{teamId:t.id}),true);schedule();}catch(e){notice(e.message);}});if(t.role===null)open.disabled=true;n.append(item(row(group(el("h3",t.name),muted(t.role===null?"Open the original team conversation to manage this team":t.projectRef)),open)));}
+      if(!(data.teams||[]).length)n.append(empty("No teams. Ask ChatGPT to create one."));body.append(n);return;
     }
-    const metrics=$("metrics");metrics.replaceChildren();
-    for(const [v,l] of [[data.members.length,"Members"],[data.tasks.filter(t=>t.state==="claimed").length,"Claimed"],[data.tasks.filter(attentionNeeded).length,"Need attention"],[data.tasks.filter(t=>t.state==="accepted").length+"/"+data.tasks.length,"Accepted"]])metrics.append(box("metric",el("b",v),muted(l)));
-    const nav=$("tabs");nav.replaceChildren();for(const [key,label] of views.filter(([key])=>!["invites","lab","library"].includes(key)||data.team.role==="leader")){const b=btn(key==="inbox"&&inboxEntries().length?label+" · "+inboxEntries().length:key==="activity"&&newEvents?label+" · "+newEvents:label,()=>{tab=key;form=null;libraryForm=null;if(key==="activity")newEvents=0;if(key==="review"&&data.tasks.find(t=>t.id===selected)?.state!=="submitted"){selected=null;detail=null;gitInfo=null;}render(true);if(key==="library"&&!libraryData&&!libraryBusy)void loadLibrary();});b.setAttribute("aria-selected",String(tab===key));nav.append(b);}
-    body.append(mode==="pip"||tab==="overview"?overview():tab==="activity"?timeline():tab==="inbox"?inboxView():tab==="library"?libraryView():tab==="invites"?invites():tab==="lab"?labView():tab==="dependencies"?dependencies():tab==="resources"?resources():tasksView(tab==="review"));
+    if(tab==="tasks")tab="overview";
+    const view=mode==="pip"?"overview":tab,teamId=data.team.id,isAgent=view==="overview"||view==="review";
+    updateMetrics();updateNavigation(view);
+    const changed=renderedView!==view||renderedTeam!==teamId;
+    if(isAgent){
+      if(changed||!agentUi){body.replaceChildren(makeAgentScreen(view==="review"));}
+      renderedView=view;renderedTeam=teamId;viewSignature=null;
+      paintAgentScreen(force);return;
+    }
+    // Preserve form editors and focused fields during refresh; update nav counters
+    // above even when deferring the content. Explicit actions always render.
+    const focused=body.contains(document.activeElement)&&["INPUT","TEXTAREA","SELECT"].includes(document.activeElement?.tagName);
+    if(!force&&!changed&&(form||libraryForm||focused)){deferredRender=true;return;}
+    const signature=JSON.stringify([view,data.tasks,data.members,data.setup,data.capacity,data.detail,view==="activity"?events:null,view==="library"?libraryData:null]);
+    if(!force&&!changed&&signature===viewSignature)return;
+    deferredRender=false;agentUi=null;renderedView=view;renderedTeam=teamId;viewSignature=signature;
+    const oldFocus=body.contains(document.activeElement)?document.activeElement:null;
+    const focusText=oldFocus?.tagName==="BUTTON"?oldFocus.textContent:null;
+    const content=view==="activity"?timeline():view==="inbox"?inboxView():view==="library"?libraryView():view==="invites"?invites():view==="lab"?labView():view==="members"?membersView():view==="dependencies"?dependencies():resources();
+    body.replaceChildren(content);
+    if(focusText&&!changed){const same=[...body.querySelectorAll("button")].find(b=>b.textContent===focusText&&!b.disabled);same?.focus({preventScroll:true});}
   }
+  $("body").addEventListener("focusout",()=>{if(deferredRender&&!form&&!libraryForm)queueMicrotask(()=>render(false));});
   $("teams").addEventListener("click",async()=>{
     if(writing||launching||busy)return;
     const previous=data;writing=true;clearTimeout(timer);connection();
