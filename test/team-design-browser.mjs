@@ -128,6 +128,7 @@ try{
   for(const [width,height] of [[820,900],[390,844],[320,760]]){
     await page.setViewportSize({width,height});
     await noOverflow();
+    if(width<=600){const searchBox=await ui.getByLabel("Search tasks or agents",{exact:true}).boundingBox();const filterBox=await ui.getByLabel("Filter agent status",{exact:true}).boundingBox();assert.ok(searchBox.width>=width-30,"Compact search spans the available width");assert.ok(filterBox.width>=124,"Status filter remains readable");assert.ok(filterBox.y>=searchBox.y+searchBox.height,"Compact filter is on its own row");}
     for(const name of ["Agents","Inbox","Review","Library"])await assertVisibleControl(name);
     await control("Board view").click();await noOverflow();
     if(width===390)await capture("08-board-dark-compact");

@@ -66,7 +66,7 @@
       if(isCurrent)b.setAttribute("aria-current","page");else b.removeAttribute("aria-current");
       textOf(b.lastChild,counts[key]||"");
     }
-    if(secondaryViews.some(([k])=>k===view))$("more").open=true;
+    if(renderedView!==view&&secondaryViews.some(([k])=>k===view))$("more").open=true;
   }
   function updateMetrics(){
     const values=[[data.tasks.length,"Tasks"],[data.tasks.filter(t=>t.state==="claimed").length,"Assigned"],[inboxEntries().length,"Need attention"],[data.tasks.filter(t=>t.state==="accepted").length+"/"+data.tasks.length,"Accepted"]];
@@ -443,7 +443,7 @@
     const criteria=item(el("h3","Acceptance criteria"));
     if(!d.criteria?.length)criteria.append(empty("No explicit criteria."));
     for(const c of d.criteria||[]){
-      const line=item(row(group(el("h3",c.title),muted(({pending:"Not reported",reported:"Reported · awaiting review",verified:"Verified"})[c.state]||c.state)),el("span",c.state==="verified"?"✓":c.state==="reported"?"●":"○","status")));
+      const line=item(row(group(el("h3",c.title),muted(({pending:"Not reported",reported:"Reported · awaiting review",verified:"Verified"})[c.state]||c.state)),el("span",c.state==="verified"?"✓":c.state==="reported"?"●":"○","criterion-mark"+(c.state==="verified"?" verified-mark":""))));
       if(c.evidence)line.append(el("p",c.evidence,"scrolltext muted"));if(c.review)line.append(muted("Review: "+c.review));
       const actions=box("actions"),add=(label,kind)=>actions.append(btn(label,()=>openForm({kind,taskId:t.id,criterionId:c.id})));
       if(owner&&t.state==="claimed"&&c.state!=="verified")add("Report evidence","report");
@@ -665,8 +665,7 @@
       const launch=btn("Launch selected ("+count+")",()=>launchBatch([...launchSelection],"send"),"primary");
       launch.disabled=launching||writing||!count||count>4;all.disabled=launching||writing;
       const quick=btn("Launch available ("+Math.min(4,eligible.length)+")",()=>launchBatch(eligible.slice(0,4).map(t=>t.id),"send"),"primary");quick.disabled=launching||writing;
-      if(!count)n.append(quick);
-      n.append(row(all,launch),muted("Up to four new conversations per click. First validate a single agent on this client; if the host rejects or times out, the batch stops."));
+      n.append(box("row launch-actions",count?launch:quick,all),muted("Up to four new conversations per click. First validate a single agent on this client; if the host rejects or times out, the batch stops."));
     }
     const availableTasks=data.tasks.filter(t=>t.state==="pending"),history=data.tasks.filter(t=>t.state!=="pending"&&t.launch);
     const launchCards=box("launch-cards");

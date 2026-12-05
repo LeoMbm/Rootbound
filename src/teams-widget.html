@@ -207,6 +207,16 @@ body[data-mode=pip] .agent-row{cursor:default}
 .profile-card>.row>.grow{flex:1}
 .profile-card .avatar{display:grid}
 @media(max-width:410px){.profile-card .avatar{width:24px;height:24px}.profile-card .avatar svg{width:13px;height:13px}}
+@media(max-width:600px){
+  .agent-tools .search-wrap{flex:1 0 100%;min-width:0}
+  .agent-tools select{flex:1 1 124px;min-width:124px}
+  .agent-tools .segment{margin-left:auto}
+  .page-head .grow{min-width:150px}
+}
+.criterion-mark{font-size:13px;font-weight:650;color:var(--muted)}
+.criterion-mark.verified-mark{color:var(--green)}
+.launch-actions{margin:12px 0 7px}
+.launch-actions + .muted{margin-bottom:14px}
 </style>
 </head>
 <body>
