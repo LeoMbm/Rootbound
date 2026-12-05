@@ -1,0 +1,3 @@
+# Rootbound Design Lab
+
+Open `index.html` directly in a modern browser. A/B/C switch at the top. Three different desktop-oriented designs share the same simulated CaseClosed tasks. Agent IDE offers multi-workspace tabs and split editors. Team Studio puts the mission, team and results first. Command focuses on compact task groups and a status board. Test decisions, review, file comments, launch/draft, profiles, team notes, search, keyboard quick actions and panel resizing. All data is simulated in memory; no MCP, ChatGPT, filesystem or integration calls. Reload/reset restores the initial fixture. No change to production Rootbound.
