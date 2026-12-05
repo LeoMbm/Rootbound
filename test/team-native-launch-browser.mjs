@@ -9,7 +9,7 @@ const script=await readFile(new URL("../src/teams-widget.js",import.meta.url),"u
 const html=(await readFile(new URL("../src/teams-widget.html",import.meta.url),"utf8")).replace("/* ROOTBOUND_TEAMS_SCRIPT */",()=>script);
 const leader={scope:"scope",session:"leader"};
 let browser;
-async function fixture({capable=true,failAt=0,count=4}={}){
+async function fixture({capable=true,failAt=0,holdAt=0,count=4}={}){
   const store=openTeamStore(":memory:"),messages=[],errors=[];
   const created=store.create(leader,{name:"Native lab",projectRef:"main",memberName:"Lead",tasks:Array.from({length:count},(_,i)=>({title:"Task "+(i+1),brief:"Read fixture",mode:"readonly",criteria:[]}))});
   const teamId=created.team.id;
@@ -42,24 +42,26 @@ async function fixture({capable=true,failAt=0,count=4}={}){
   });
   await page.exposeFunction("launcherMessage",async params=>{
     messages.push(params);
+    if(holdAt&&messages.length===holdAt)return {hold:true};
     return failAt&&messages.length===failAt?{error:{code:-32602,message:"Target unsupported"}}:{result:{}};
   });
   await page.setContent('<iframe id="app" sandbox="allow-scripts" style="width:100%;height:900px;border:0"></iframe>');
   await page.evaluate(({html,initial,capable})=>{
+    let currentInitial=initial;
     const frame=document.getElementById("app"),send=(source,msg)=>source.postMessage({jsonrpc:"2.0",...msg},"*");
     window.addEventListener("message",async e=>{
       if(e.source!==frame.contentWindow||e.data?.jsonrpc!=="2.0")return;
       const m=e.data;
       if(m.method==="ui/initialize")send(e.source,{id:m.id,result:{hostCapabilities:capable?{experimental:{"openai/message":{}},message:{text:{}}}:{message:{text:{}}},hostContext:{theme:"light",displayMode:"inline",availableDisplayModes:["inline"]}}});
-      else if(m.method==="ui/notifications/initialized")send(e.source,{method:"ui/notifications/tool-result",params:{structuredContent:initial}});
+      else if(m.method==="ui/notifications/initialized")send(e.source,{method:"ui/notifications/tool-result",params:{structuredContent:currentInitial}});
       else if(m.method==="tools/call")send(e.source,{id:m.id,result:await window.launcherCall(m.params.name,m.params.arguments)});
-      else if(m.method==="ui/message")send(e.source,{id:m.id,...await window.launcherMessage(m.params)});
-    });frame.srcdoc=html;
+      else if(m.method==="ui/message"){const result=await window.launcherMessage(m.params);if(!result.hold)send(e.source,{id:m.id,...result});}
+    });window.reloadLauncher=snapshot=>{currentInitial=snapshot;frame.srcdoc=html+"\n";};frame.srcdoc=html;
   },{html,initial:snapshot(),capable});
   const ui=page.frameLocator("#app");
   await ui.getByRole("heading",{name:"Native lab",exact:true}).waitFor();
   await ui.getByRole("button",{name:"Launch agents",exact:true}).click();
-  return {store,teamId,tasks:created.tasks,messages,errors,ui,page,async close(){await page.close();store.close();}};
+  return {store,teamId,tasks:created.tasks,messages,errors,ui,page,async reload(){await page.evaluate(state=>window.reloadLauncher(state),snapshot());await ui.getByRole("heading",{name:"Native lab",exact:true}).waitFor();await ui.getByRole("button",{name:"Launch agents",exact:true}).click();},async close(){await page.close();store.close();}};
 }
 try{
   browser=await chromium.launch({headless:true});
@@ -124,6 +126,28 @@ try{
     assert.ok((await legacy.ui.getByLabel("Invite prompt for "+legacy.tasks[0].title).inputValue()).includes(legacy.teamId));
     assert.equal(legacy.messages.length,0);assert.deepEqual(legacy.errors,[]);
   }finally{await legacy.close();}
+  const interrupted=await fixture({holdAt:1});
+  try{
+    await interrupted.ui.getByRole("button",{name:"Launch available (4)",exact:true}).click();
+    await interrupted.ui.getByText("Sending 1 of 4…",{exact:true}).waitFor();
+    await interrupted.page.waitForFunction(()=>!!document.getElementById("app"));
+    // The host never acknowledges the first request. Reopening must not resend.
+    await interrupted.reload();
+    await interrupted.ui.getByText("Resolve the uncertain invitation below before resuming. No automatic resend.",{exact:true}).waitFor();
+    const batch=interrupted.store.launchBatch(leader,interrupted.teamId);
+    assert.equal(batch.nextIndex,1);assert.equal(batch.state,"reconcile");
+    assert.equal(interrupted.store.launchStatus(leader,interrupted.teamId,interrupted.tasks[1].id),null);
+    const card=interrupted.ui.locator(".item").filter({has:interrupted.ui.getByRole("heading",{name:interrupted.tasks[0].title,exact:true})});
+    await card.getByRole("button",{name:"Invalidate invitation",exact:true}).click();
+    await card.getByRole("button",{name:"Confirm invalidation",exact:true}).click();
+    await interrupted.ui.getByRole("button",{name:"Resume remaining agents",exact:true}).click();
+    await interrupted.ui.getByText("3/4 host requests acknowledged. Waiting for actual worker claims.",{exact:true}).waitFor();
+    assert.equal(interrupted.store.launchBatch(leader,interrupted.teamId).state,"complete");
+    // All invitations emitted were unique, even across widget teardown.
+    const prompts=interrupted.messages.map(m=>m.content[0].text);
+    assert.equal(new Set(prompts).size,prompts.length);
+    assert.deepEqual(interrupted.errors,[]);
+  }finally{await interrupted.close();}
   const library=await fixture({count:1});
   try{
     await library.ui.getByRole("button",{name:"Agent Library",exact:true}).click();

@@ -95,8 +95,8 @@
     finally{busy=false;connection();if(refreshQueued){refreshQueued=false;queueMicrotask(()=>refresh(true));}else schedule();}
   }
   const provisioning=t=>t.state==="pending"?t.provisioning:null;
-  const attentionNeeded=t=>!!(t.launch?.state==="uncertain"||t.blocker||t.state==="submitted"||t.state==="invalidated"||t.workspaceAuthorized===false||provisioning(t)?.state==="failed");
-  const taskStatus=t=>provisioning(t)?.state==="failed"?["Provisioning failed","amber"]:provisioning(t)?.state==="retrying"?["Retrying snapshot","amber"]:provisioning(t)?.state==="provisioning"?["Preparing workspace","blue"]:provisioning(t)?.state==="queued"?["Workspace queued","muted"]:t.state==="invalidated"?["Rolled back","amber"]:t.workspaceAuthorized===false?["Access revoked","amber"]:t.blocker?["Blocked","amber"]:t.state==="submitted"?["Needs review","amber"]:t.state==="accepted"?["Accepted","green"]:t.waitingFor?.length?["Waiting on dependency","muted"]:t.state==="claimed"?["Claimed","blue"]:["Available","muted"];
+  const attentionNeeded=t=>!!(t.state==="pending"&&["uncertain","dispatching"].includes(t.launch?.state)||t.blocker||t.state==="submitted"||t.state==="invalidated"||t.workspaceAuthorized===false||provisioning(t)?.state==="failed");
+  const taskStatus=t=>provisioning(t)?.state==="failed"?["Provisioning failed","amber"]:provisioning(t)?.state==="retrying"?["Retrying snapshot","amber"]:provisioning(t)?.state==="provisioning"?["Preparing workspace","blue"]:provisioning(t)?.state==="queued"?["Workspace queued","muted"]:t.state==="invalidated"?["Rolled back","amber"]:t.workspaceAuthorized===false?["Access revoked","amber"]:t.blocker?["Blocked","amber"]:t.state==="submitted"?["Needs review","amber"]:t.state==="accepted"?["Accepted","green"]:t.waitingFor?.length?["Waiting on dependency","muted"]:t.state==="claimed"?["Claimed","blue"]:t.launch?.state==="uncertain"?["Delivery uncertain","amber"]:t.launch?.state==="dispatching"?["Delivery unconfirmed","amber"]:t.launch?.state==="draft"?["Draft prepared","muted"]:t.launch?.state==="sent"?["Waiting for worker","blue"]:t.launch?.state==="joined"?["Worker joined","blue"]:data?.setup?.launchQueue?.state!=="stopped"&&data?.setup?.launchQueue?.items.some(i=>i.taskId===t.id&&i.state==="queued")?["Queued to launch","muted"]:["Available","muted"];
   const status=t=>{const [label,color]=taskStatus(t);return el("span",label,"status "+color);};
   function progress(t){
     const p=t.progress;if(!p?.total)return muted("No explicit criteria");
@@ -150,7 +150,7 @@
       const worker=t.owner||t.launch?.workerName||t.provisioning?.worker||"Unassigned";
       const line=item(row(group(btn(t.title,()=>choose(t.id),"link"),muted(worker+(t.agentProfile?" · "+t.agentProfile.name:""))),status(t)),progress(t));
       const last=t.lastActivity;
-      if(last)line.append(muted(activityLabel(last)+" · "+time(last.at)));
+      if(last){const seconds=Math.max(0,Math.floor(((data.at??Date.now())-last.at)/1000));const ago=seconds<60?seconds+" s ago":Math.floor(seconds/60)+" min ago";line.append(muted(activityLabel(last)+" · "+ago+" · "+time(last.at)));}
       if(t.operation)line.append(muted((t.operation.phase==="queued"?"Queued: ":"Tool request: ")+(t.operation.label||t.operation.tool)));
       if(t.launch?.claimedAt!=null)line.append(muted("Claim confirmed "+time(t.launch.claimedAt)+" · "+((t.launch.claimedAt-t.launch.created)/1000).toFixed(1)+" s from launch preparation"));
       else if(t.launch)line.append(muted(launchLabel(t.launch.state)));
@@ -490,6 +490,8 @@
       const all=btn("Select up to 4 available",()=>{launchSelection=new Set(eligible.slice(0,4).map(t=>t.id));render(true);});
       const launch=btn("Launch selected ("+count+")",()=>launchBatch([...launchSelection],"send"),"primary");
       launch.disabled=launching||writing||!count||count>4;all.disabled=launching||writing;
+      const quick=btn("Launch available ("+Math.min(4,eligible.length)+")",()=>launchBatch(eligible.slice(0,4).map(t=>t.id),"send"),"primary");quick.disabled=launching||writing;
+      if(!count)n.append(quick);
       n.append(row(all,launch),muted("Up to four new conversations per click. First validate a single agent on this client; if the host rejects or times out, the batch stops."));
     }
     const show=data.tasks.filter(t=>t.state==="pending"||t.launch);
@@ -556,13 +558,14 @@
       const name=textInput(f.name,80),modeSelect=el("select"),instructions=el("textarea"),skills=textInput(f.skills?.join(", ")||"",1200);
       for(const value of ["readonly","write"]){const opt=el("option",value==="readonly"?"Read-only":"Isolated write");opt.value=value;modeSelect.append(opt);}
       modeSelect.value=f.mode||"readonly";instructions.value=f.instructions||"";instructions.maxLength=4000;
+      name.addEventListener("input",()=>{f.name=name.value;});modeSelect.addEventListener("change",()=>{f.mode=modeSelect.value;});instructions.addEventListener("input",()=>{f.instructions=instructions.value;});skills.addEventListener("input",()=>{f.skillText=skills.value;f.skills=skills.value.split(",").map(s=>s.trim()).filter(Boolean);});if(f.skillText!==undefined)skills.value=f.skillText;
       n.append(el("h3",f.id?"Edit profile":"New custom profile"),field("Name",name),field("Task permission mode",modeSelect),field("Instructions",instructions),field("Skill labels (comma-separated)",skills),
         muted("Skill labels are guidance, not installed tools or permission grants. Existing assigned tasks keep their snapshot."),
         btn("Save profile",()=>libraryAction({action:"save_profile",...(f.id?{profileId:f.id,expectedVersion:f.version}:{}),name:name.value,mode:modeSelect.value,instructions:instructions.value,skills:skills.value.split(",").map(s=>s.trim()).filter(Boolean)}),"primary"));
     }else if(f.kind==="save"){
-      const name=textInput(data.team.name,120);n.append(el("h3","Save this team"),muted("Stores all current task titles, briefs, criteria, profile snapshots and dependencies for reuse within this connection. No results or workspace files are copied."),field("Saved team name",name),btn("Save team template",()=>libraryAction({action:"save_team",name:name.value}),"primary"));
+      const name=textInput(f.name??data.team.name,120);name.addEventListener("input",()=>{f.name=name.value;});n.append(el("h3","Save this team"),muted("Stores all current task titles, briefs, criteria, profile snapshots and dependencies for reuse within this connection. No results or workspace files are copied."),field("Saved team name",name),btn("Save team template",()=>libraryAction({action:"save_team",name:name.value}),"primary"));
     }else if(f.kind==="instantiate"){
-      const name=textInput(f.template.name+" — new run",120);
+      const name=textInput(f.name??f.template.name+" — new run",120);name.addEventListener("input",()=>{f.name=name.value;});
       n.append(el("h3","Create from "+f.template.name),muted("Creates a new team on the current authorized project, with fresh task IDs and no old results. Recheck project-specific instructions before launch."),field("New team name",name),btn("Create team",()=>libraryAction({action:"instantiate",templateId:f.template.id,name:name.value}),"primary"));
     }
     n.append(btn("Cancel",()=>{libraryForm=null;render(true);}));return n;

@@ -339,7 +339,7 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
       if(args.action==="assign") return teams.assign(who,args.teamId,args.taskId,args.memberName);
       return exclusive(args.taskId,()=>teams.release(who,args.teamId,args.taskId,args.note));
     },false,interactiveMeta);
-    tool("team.claim","Atomically claim a task; automatically provision a locally authorized isolated workspace for write work if enabled. No Git commit is required for file-snapshot tasks. Read-only tasks use the original project. The claim result includes the full brief and criteria; report evidence in a batch or include it in submission.",obj({...teamField,taskId:ref.optional(),workspaceRef:projectRef.optional()}),claimTask);
+    tool("team.claim","Atomically claim a task; automatically provision a locally authorized isolated workspace for write work if enabled. No Git commit is required for file-snapshot tasks. Read-only tasks use the original project. The claim result includes the full brief, criteria and any frozen agentProfile; profile guidance does not widen permissions. Report evidence in a batch or include it in submission.",obj({...teamField,taskId:ref.optional(),workspaceRef:projectRef.optional()}),claimTask);
     tool("team.submit","Submit evidence and test results, optionally reporting all remaining criteria atomically with the submission. Managed file tasks are fingerprinted automatically; traditional Git tasks require a clean committed worktree.",obj({...teamField,taskId:ref,result:body,evidence:z.array(evidenceSpec).max(24).default([])}),async(who,{teamId,taskId,result,evidence})=>{
       const main=await authorizedTeam(who,teamId);
       return exclusive(taskId,async()=>{
