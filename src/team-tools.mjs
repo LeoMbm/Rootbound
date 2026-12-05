@@ -28,6 +28,7 @@ const batchKey=z.string().min(1).max(120);
 const searchSpec=z.object({query:z.string().min(1).max(512),glob:z.string().min(1).max(4096).optional(),maxResults:z.number().int().min(1).max(20).default(10)}).strict();
 const workflow=Object.freeze({
   revision:"teams-workflow-3",
+  sessionReuse:"A submitted read-only task frees the conversation for a new claim without accepting the report. Submitted write tasks remain reserved until review. Reuse the same conversation or choose a distinct member name; never take over another session.",
   contextRouting:providerRouting,
   preferred:"Use team.join with claimTaskId; claim includes brief and criteria. Use team.control search_batch for independent searches, codex.read_many for known files, publish_batch for separate collective observations and team.submit with evidence.",
   compatibility:"If the connector exposes older join/submit schemas, use team.control actions join_claim and submit_bundle (same authorization and transaction). Never re-claim or inspect merely to retrieve a brief already returned.",
@@ -186,7 +187,7 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
     if (commandControls.has(name)) {
       const owner=teams.commandOwner(args.commandId);
       if(owner && owner.session!==who.session) return typedToolResponse(()=>{throw new Error("Command belongs to another team session");},{operation:name});
-      if(!owner && task) return typedToolResponse(()=>{throw new Error("Command does not belong to the active task");},{operation:name});
+      if(!owner && (task||teams.isWorker(who))) return typedToolResponse(()=>{throw new Error("Command does not belong to the active task");},{operation:name});
       if(owner) {
         try {
           if(!task || task.id!==owner.task) throw new Error("Command is no longer associated with an active task");
@@ -321,9 +322,9 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
     tool("team.create","Create a persistent model-free team for an already authorized project, optionally with up to 16 independent tasks in one transaction. The widget generates invitations; agents claim their exact task and automatic workspaces are created on demand.",obj({name:label,projectRef,memberName:label,tasks:z.array(taskSpec).max(16).default([])}),async(who,args)=>{
       await project(args.projectRef);const created=teams.create(who,args);return {...await dashboard(who,created.team.id),workflow};
     },false,widgetMeta);
-    tool("team.join","Join an existing team. Supply claimTaskId to join and claim the exact task in one call, returning the full brief and criteria. If provisioning fails, membership remains joined.",obj({...teamField,name:label.optional(),leave:z.boolean().default(false),claimTaskId:ref.optional()}),async(who,{teamId,name,leave,claimTaskId},ctx)=>{
+    tool("team.join","Join an existing team. Supply claimTaskId to join and claim the exact task in one call, returning the full brief and criteria. Known claim conflicts are checked before joining. If provisioning fails after a valid join, membership remains joined.",obj({...teamField,name:label.optional(),leave:z.boolean().default(false),claimTaskId:ref.optional()}),async(who,{teamId,name,leave,claimTaskId},ctx)=>{
       await dashboardAccess(who,teamId);if(leave){if(claimTaskId)throw new Error("Cannot claim while leaving");return teams.leave(who,teamId);}if(!name)throw new Error("Joining requires a member name");
-      const joined=teams.join(who,teamId,name);
+      const joined=teams.join(who,teamId,name,claimTaskId??null);
       if(!claimTaskId)return {...joined,workflow};
       return {joined:true,task:await claimTask(who,{teamId,taskId:claimTaskId},ctx),workflow};
     });
@@ -353,14 +354,17 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
     const submitTask=async(who,{teamId,taskId,result,evidence})=>{
       const main=await authorizedTeam(who,teamId);
       return exclusive(taskId,async()=>{
-        const current=teams.active(who);
-        if(!current||current.id!==taskId||current.team!==teamId) throw new Error("Task is not claimed by this session");
-        if(current.state==="submitted"&&current.result===result.trim()){
+        // Submission retries must target the exact owned report, even after
+        // a read-only worker has moved to another task. Never change evidence.
+        const submitted=teams.submittedByOwner(who,teamId,taskId);
+        if(submitted){
+          if(submitted.result!==result.trim())throw new Error("Task is already submitted");
           const detail=teams.detail(who,teamId,taskId);
           if(evidence.some(e=>!detail.criteria.some(c=>c.id===e.criterionId&&c.evidence===e.note.trim())))throw new Error("Submitted evidence cannot be changed without requesting changes");
           return detail;
         }
-        if(current.state!=="claimed")throw new Error("Task is already submitted");
+        const current=teams.active(who);
+        if(!current||current.id!==taskId||current.team!==teamId||current.state!=="claimed") throw new Error("Task is not claimed by this session");
         let commit=null;
         if(current.workspace_kind==="files"){
           if(!managedWorkspaces)throw new Error("Managed workspace service unavailable");
@@ -500,7 +504,7 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
     ]),async(who,args,ctx)=>{
       await dashboardAccess(who,args.teamId);
       if(args.action==="join_claim"){
-        teams.join(who,args.teamId,args.memberName);
+        teams.join(who,args.teamId,args.memberName,args.taskId);
         return {joined:true,task:await claimTask(who,{teamId:args.teamId,taskId:args.taskId},ctx),workflow};
       }
       if(args.action==="submit_bundle")return submitTask(who,args);

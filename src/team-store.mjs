@@ -29,7 +29,6 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
       state TEXT NOT NULL CHECK(state IN ('pending','claimed','submitted','accepted')),
       owner TEXT, workspace TEXT, base_sha TEXT, branch TEXT, result TEXT, commit_sha TEXT, review TEXT, created INTEGER NOT NULL
     );
-    CREATE UNIQUE INDEX IF NOT EXISTS team_one_active ON tasks(owner) WHERE state IN ('claimed','submitted');
     CREATE UNIQUE INDEX IF NOT EXISTS team_one_workspace ON tasks(workspace) WHERE mode='write' AND state IN ('claimed','submitted');
     CREATE TABLE IF NOT EXISTS team_criteria (
       id TEXT PRIMARY KEY, task TEXT NOT NULL REFERENCES tasks(id), title TEXT NOT NULL,
@@ -97,6 +96,11 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
     if(!columns.some(c=>c.name==="workspace_kind"))db.exec("ALTER TABLE tasks ADD COLUMN workspace_kind TEXT");
     if(!columns.some(c=>c.name==="submission_digest"))db.exec("ALTER TABLE tasks ADD COLUMN submission_digest TEXT");
     if(!columns.some(c=>c.name==="invalidated_at"))db.exec("ALTER TABLE tasks ADD COLUMN invalidated_at INTEGER");
+    // A submitted read-only report awaits review, not execution. Keep write
+    // submissions reserved until review/integration. Migrate the old index in
+    // the same transaction, without rewriting historical tasks or evidence.
+    db.exec("CREATE UNIQUE INDEX IF NOT EXISTS team_one_active_v2 ON tasks(owner) WHERE state='claimed' OR (state='submitted' AND mode='write')");
+    db.exec("DROP INDEX IF EXISTS team_one_active");
   });
   function team(identity, ref) {
     return query("SELECT * FROM teams WHERE id=? AND scope=?", ref, identity.scope) ?? fail("Team not found on this connection");
@@ -283,13 +287,26 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
         return snapshot(identity, ref);
       });
     },
-    join(identity, ref, name) {
+    join(identity, ref, name, claimTaskId = null) {
       return tx(() => {
-        team(identity, ref);
+        const t=team(identity, ref);
+        // Reject deterministic claim conflicts before reserving a member name.
+        // Provisioning/authority failures after a valid join remain retryable
+        // by the original member; no session can take over another membership.
+        if(claimTaskId){
+          const item=task(ref,claimTaskId),current=this.active(identity);
+          if(t.leader===identity.session)fail("Leader cannot claim tasks");
+          const sameClaim=item.state==="claimed"&&item.owner===identity.session&&current?.id===item.id;
+          if(!sameClaim){
+            if(current)fail("Finish the current task before claiming another");
+            if(item.state!=="pending"||(item.assignee&&item.assignee!==identity.session))fail("Task is not available to this worker");
+            if(JSON.parse(item.deps).some(dep=>!dependencyAccepted(ref,dep)))fail("Task dependencies are not accepted");
+          }
+        }
         const existing = query("SELECT 1 FROM members WHERE team=? AND session=? AND left_at IS NULL", ref, identity.session);
         if (!existing && query("SELECT count(*) AS n FROM members WHERE team=? AND left_at IS NULL", ref).n >= 32) fail("Team member limit reached");
         if (!existing) {
-          if (query("SELECT 1 FROM members WHERE team=? AND name=? AND left_at IS NULL",ref,bounded(name,80))) fail("Member name already in use");
+          if (query("SELECT 1 FROM members WHERE team=? AND name=? AND left_at IS NULL",ref,bounded(name,80))) fail("Member name already in use by another conversation. Reuse that conversation or choose a distinct member name; ownership is not transferred.");
           run("INSERT INTO members(team,session,name,seen) VALUES(?,?,?,?) ON CONFLICT(team,session) DO UPDATE SET name=excluded.name,seen=excluded.seen,left_at=NULL", ref, identity.session, bounded(name,80), now());
           event(identity,ref,"joined",{});
         }
@@ -432,8 +449,13 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
       return {scope:"latest 1000 recorded project operations in this team; excludes client/model latency",truncated:rows.length>1000,agents:[...groups.values()]};
     },
     active(identity) {
-      const row = query("SELECT tasks.* FROM tasks JOIN teams ON teams.id=tasks.team WHERE teams.scope=? AND owner=? AND state IN ('claimed','submitted')", identity.scope,identity.session);
+      const row = query("SELECT tasks.* FROM tasks JOIN teams ON teams.id=tasks.team WHERE teams.scope=? AND owner=? AND (state='claimed' OR (state='submitted' AND mode='write'))", identity.scope,identity.session);
       return row ?? null;
+    },
+    submittedByOwner(identity,ref,taskId) {
+      member(identity,ref,false,false);
+      const item=task(ref,taskId);
+      return item.state==="submitted"&&item.owner===identity.session?item:null;
     },
     claim(identity, ref, taskId, workspace, { baseSha = null, branch = null, workspaceKind = null } = {}) {
       return tx(() => {
@@ -516,6 +538,11 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
         const item = task(ref,taskId);
         if (item.state !== "submitted" || item.owner === identity.session) fail("Review requires another member's submitted task");
         if(accept&&query("SELECT 1 FROM team_criteria WHERE task=? AND state<>'verified'",taskId))fail("Verify every criterion before acceptance");
+        if(!accept&&item.mode==="readonly"){
+          if(!query("SELECT 1 FROM members WHERE team=? AND session=? AND left_at IS NULL",ref,item.owner))fail("The previous worker left this team. Ask that worker to rejoin before requesting changes.");
+          const current=this.active({scope:identity.scope,session:item.owner});
+          if(current&&current.id!==item.id)fail("The worker has another active task. Keep this submission pending review until the worker is available.");
+        }
         run("UPDATE tasks SET state=?,review=? WHERE id=?",accept?"accepted":"claimed",bounded(note),taskId);
         if(!accept)run("UPDATE team_criteria SET state='reported',review=NULL WHERE task=? AND state='verified'",taskId);
         event(identity,ref,accept?"accepted":"changes_requested",{taskId});
