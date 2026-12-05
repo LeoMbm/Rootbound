@@ -3,7 +3,7 @@ import {createHash,randomUUID} from "node:crypto";
 import {lstat,mkdir,mkdtemp,readFile,realpath,rm} from "node:fs/promises";
 import {performance} from "node:perf_hooks";
 import {spawnSync} from "node:child_process";
-import {readManyAuthorized} from "./construction-tools.mjs";
+import {readBalancedAuthorized} from "./construction-tools.mjs";
 import {readLocalMcpGrants,isLocalMcpToolAllowed} from "./local-mcp-access.mjs";
 import {RootboundToolError} from "./tool-errors.mjs";
 
@@ -17,7 +17,7 @@ function supportedNode(version){const v=version.replace(/^v/,"").split(".").map(
 export function captureReadiness(env=process.env,platform=process.platform,version=process.version){
   const configured=typeof env[SERVER_ENV]==="string"&&path.isAbsolute(env[SERVER_ENV])&&/^[a-f0-9]{64}$/i.test(env[HASH_ENV]??"");
   return {configured,status:platform!=="darwin"?"platform_not_validated":!supportedNode(version)?"node_version_unsupported":configured?"configured_not_verified":"disabled",
-    method:"one-shot isolated stdio; no shared project database",nativeLimitBytes:NATIVE_LIMIT,maxResponseBytes:RESPONSE_LIMIT,maxInputBytes:MAX_INPUT_BYTES};
+    method:"one-shot isolated stdio; no shared project database",captureRevision:"balanced-v2",nativeLimitBytes:NATIVE_LIMIT,maxResponseBytes:RESPONSE_LIMIT,maxInputBytes:MAX_INPUT_BYTES};
 }
 // The provider is not given the real project path. Only this disposable directory,
 // one reviewed Node binary and one pinned bundled server script are readable (plus
@@ -76,7 +76,7 @@ export function captureStartupFailure(stderr){
   if(/sandbox-exec:/i.test(stderr))return "macOS rejected the provider sandbox. The unsandboxed provider will not be used.";
   return "The pinned Context Mode process could not initialize inside its sandbox. Check the local synthetic smoke test; native reads remain available.";
 }
-export async function searchIsolatedContext({installation,sources,queries,signal}){
+export async function searchIsolatedContext({installation,sources,queries,queryPlan=null,signal}){
   assertQueries(queries);
   const {Client}=await import("@modelcontextprotocol/client");
   const {StdioClientTransport}=await import("@modelcontextprotocol/client/stdio");
@@ -110,14 +110,113 @@ export async function searchIsolatedContext({installation,sources,queries,signal
     for(const source of sources)textResult(await call("ctx_index",{content:source.content,source:source.label}));
     const indexMs=ms(indexing);
     const searching=performance.now();
-    const excerpts=textResult(await call("ctx_search",{queries,scope:"session"}));
+    // Separate local calls give each question its own provider search budget.
+    // Use the provider's source filter when the caller named an unambiguous file.
+    // No extra remote MCP calls, and no new ranking/index engine.
+    let excerpts,queryResults;
+    if(queryPlan){
+      queryResults=[];
+      for(const plan of queryPlan){
+        combined.throwIfAborted();
+        if(plan.status==="source_not_in_page"){
+          queryResults.push({...plan,text:"",status:"source_not_in_page"});continue;
+        }
+        const reply=await call("ctx_search",{queries:[plan.searchQuery],scope:"session",...(plan.source?{source:plan.source}:{})});
+        if(reply?.isError){
+          // Do not expose arbitrary provider error text. Other successful queries
+          // can still be returned; cancellation/connection errors fail closed.
+          queryResults.push({...plan,text:"",status:"provider_error"});continue;
+        }
+        const text=textResult(reply);
+        queryResults.push({...plan,text,status:"returned",providerHasMore:/^More:/m.test(text)});
+      }
+      if(queryResults.every(x=>x.status==="provider_error"))fail("CONTEXT_CAPTURE_PROVIDER_FAILED","All Context Mode searches failed.");
+    }else{
+      // Keep the original synthetic isolation smoke path.
+      excerpts=textResult(await call("ctx_search",{queries,scope:"session"}));
+    }
     const searchMs=ms(searching);
-    return {excerpts,initializeMs,indexMs,searchMs,providerMs:ms(started)};
+    return {excerpts,queryResults,initializeMs,indexMs,searchMs,providerMs:ms(started)};
   }finally{
     // Do not remove the directory while a process might still use it.
     try{if(client)await client.close();else if(transport)await transport.close();}
     finally{await rm(scratch,{recursive:true,force:true});}
   }
+}
+// Exact basename/stem routing only. Ambiguous names keep the provider's global
+// search. Do not equate array position with user intent.
+export function planCaptureQueries(queries,files){
+  return queries.map((query,index)=>{
+    const lower=query.toLowerCase(),matches=[];
+    for(const file of files){
+      const basename=path.basename(file.requestedPath),stem=basename.replace(/\.[^.]+$/,"");
+      const names=[basename,stem].filter((v,i,a)=>v.length>=3&&a.indexOf(v)===i);
+      for(const name of names){
+        const escaped=name.replace(/[.*+?^${}()|[\]\\]/g,"\\$&");
+        const match=new RegExp("(^|[^\\p{L}\\p{N}_])("+escaped+")(?=$|[^\\p{L}\\p{N}_])","iu").exec(lower);
+        if(match){matches.push({file,start:match.index+match[1].length,length:match[2].length});break;}
+      }
+    }
+    if(matches.length!==1)return {queryIndex:index,searchQuery:query,source:null,status:"planned"};
+    const {file,start,length}=matches[0];
+    const searchQuery=(query.slice(0,start)+" "+query.slice(start+length)).trim().replace(/\s+/g," ")||query;
+    return {queryIndex:index,searchQuery,source:file.source,status:file.returnedChars===0?"source_not_in_page":"planned"};
+  });
+}
+function clipText(text,limit){
+  // Budget UTF-8 bytes of the JSON-encoded text, including escaped characters.
+  // Never split a surrogate pair. Prefer a complete line if one fits nearby.
+  if(bytes(text)<=limit)return {text,clipped:false};
+  let lo=0,hi=text.length;
+  while(lo<hi){const mid=Math.ceil((lo+hi)/2);if(bytes(text.slice(0,mid))<=limit)lo=mid;else hi=mid-1;}
+  if(lo>0&&/[\uD800-\uDBFF]/.test(text[lo-1]))lo--;
+  const nl=text.lastIndexOf("\n",lo-1);
+  if(nl>=0&&nl>lo*.65)lo=nl;
+  return {text:text.slice(0,lo),clipped:true};
+}
+function stripProviderControls(text){
+  // ctx_search emits a header and a More instruction. The temporary index will
+  // be discarded, so do not pass its unusable continuation command to the model.
+  return text.replace(/^Query "[^\n]*":\n/,"").replace(/\nMore: ctx_search\([^\n]*\)(?=\n|$)/g,"").trim();
+}
+function compactQueryResults(results,queries,files,rawBytes,page,timings){
+  const cap=Math.min(RESPONSE_LIMIT-400,rawBytes-1);
+  const rows=results.map(row=>({queryIndex:row.queryIndex,source:row.source??null,status:row.status,providerHasMore:row.providerHasMore===true,outputClipped:false,returnedBytes:0,body:stripProviderControls(row.text??"")}));
+  const manifest={status:"ok",delivery:"context_mode",indexed:true,temporaryIndex:true,rawPageBytes:rawBytes,files,hasMore:page.hasMore,nextCursor:page.nextCursor,pagination:page.pagination??"native",excerpts:"",
+    queryCoverage:rows.map(({body,...row})=>row),outputPartial:false,searchMayHaveMore:rows.some(r=>r.providerHasMore),timings,
+    notice:"Selective excerpts only; verify exact evidence with read_many. The temporary index is destroyed. nextCursor continues each unfinished source with context_read; completed sources are not re-indexed. A returned excerpt is not proof that the question was answered.",modelTurnStarted:false};
+  // Keep the complete manifest even if the answer is oversized. Fairly allocate
+  // remaining bytes to each question, redistribute unused quota from short ones.
+  const room=cap-bytes(manifest)-200;
+  if(room<0)fail("CONTEXT_CAPTURE_OUTPUT_LIMIT","Context metadata exceeds the output budget. Use shorter paths or fewer files.");
+  const needs=rows.map(r=>r.body?bytes(r.body)+55:0);
+  let budgets=needs.map(()=>0),left=room,active=needs.map((n,i)=>n?i:-1).filter(i=>i>=0);
+  while(left>0&&active.length){
+    const share=Math.max(1,Math.floor(left/active.length));
+    for(const i of active){const n=Math.min(left,share,needs[i]-budgets[i]);budgets[i]+=n;left-=n;if(!left)break;}
+    active=active.filter(i=>budgets[i]<needs[i]);
+  }
+  const render=()=>{
+    const blocks=[];
+    for(const [i,row] of rows.entries()){
+      const header="Query "+(row.queryIndex+1)+":\n";
+      const clipped=clipText(row.body,Math.max(2,budgets[i]-bytes(header)-12));
+      const body=budgets[i]>bytes(header)+12?clipped.text:"";
+      manifest.queryCoverage[i]={queryIndex:row.queryIndex,source:row.source,status:row.status,providerHasMore:row.providerHasMore,outputClipped:body!==row.body,returnedBytes:Buffer.byteLength(body,"utf8")};
+      if(body)blocks.push(header+body);
+    }
+    manifest.excerpts=blocks.join("\n\n");
+    manifest.outputPartial=manifest.queryCoverage.some(r=>r.outputClipped||r.status!=="returned");
+  };
+  render();
+  // Recheck actual serialized bytes including all escaping and coverage metrics.
+  // The conservative reserve normally suffices. Reduce quotas, never drop the
+  // source manifest, never fall back to a huge raw response.
+  while(bytes(manifest)>cap&&budgets.some(n=>n>0)){
+    budgets=budgets.map(n=>Math.max(0,Math.floor(n*.85)-16));render();
+  }
+  if(bytes(manifest)>cap)fail("CONTEXT_CAPTURE_OUTPUT_LIMIT","Context metadata exceeds the output budget. Use fewer files.");
+  return manifest;
 }
 export async function captureReadPage({page,queries,search,signal}){
   assertQueries(queries);
@@ -129,19 +228,16 @@ export async function captureReadPage({page,queries,search,signal}){
   for(const [i,file] of page.files.entries()){
     if(typeof file.text!=="string")fail("CONTEXT_CAPTURE_INVALID_PAGE","The authorized read did not return text.");
     const label="rb-file-"+(i+1);
-    // Keep source labels independent of paths and do not send paths to the provider.
-    sources.push({label,content:file.text||"(Empty file)"});
+    // Retain every requested file in the manifest, even when its cursor is at EOF.
+    if(file.returnedChars>0)sources.push({label,content:file.text});
     files.push({source:label,requestedPath:file.requestedPath,sha256:file.sha256,offset:file.offset,returnedChars:file.returnedChars,chars:file.chars,truncated:file.truncated});
   }
+  const queryPlan=planCaptureQueries(queries,files);
   signal?.throwIfAborted();
-  const result=await search({sources,queries,signal});
-  if(typeof result?.excerpts!=="string")fail("CONTEXT_CAPTURE_PROVIDER_FAILED","No text response from Context Mode.");
-  const compact={status:"ok",delivery:"context_mode",indexed:true,temporaryIndex:true,rawPageBytes:rawBytes,
-    files,hasMore:page.hasMore,nextCursor:page.nextCursor,excerpts:result.excerpts,
-    searchMayHaveMore:/^More:/m.test(result.excerpts),timings:{initializeMs:result.initializeMs,indexMs:result.indexMs,searchMs:result.searchMs,providerMs:result.providerMs},
-    notice:"Search excerpts are selective, not a complete file read. The temporary index has been discarded; rerun a narrower query or use native read_many for exact evidence. nextCursor refers to the original read page, not the temporary index.",modelTurnStarted:false};
+  const result=await search({sources,queries,queryPlan,signal});
+  if(!Array.isArray(result?.queryResults)||result.queryResults.length!==queries.length||result.queryResults.some((row,i)=>row.queryIndex!==i||typeof row.text!=="string"))fail("CONTEXT_CAPTURE_PROVIDER_FAILED","No complete per-query response envelope from Context Mode.");
+  const compact=compactQueryResults(result.queryResults,queries,files,rawBytes,page,{initializeMs:result.initializeMs,indexMs:result.indexMs,searchMs:result.searchMs,providerMs:result.providerMs});
   const compactBytes=bytes(compact);
-  if(compactBytes>RESPONSE_LIMIT||compactBytes>=rawBytes)fail("CONTEXT_CAPTURE_OUTPUT_LIMIT","Search output is too large or does not reduce the page. Narrow the queries or use native paginated reads. No raw fallback was sent.");
   return {...compact,compactBytesBeforeMetrics:compactBytes,estimatedResponseReductionPct:Math.round((1-compactBytes/rawBytes)*1000)/10};
 }
 export async function runContextCapture({authorityExecutor,cwd,paths,queries,cursor,connectionId,statePaths,signal,env=process.env}){
@@ -152,10 +248,12 @@ export async function runContextCapture({authorityExecutor,cwd,paths,queries,cur
   const installation=await approvedInstallation(cwd,env);
   signal?.throwIfAborted();
   const start=performance.now();
-  const page=await readManyAuthorized({authorityExecutor,cwd,paths,maxCharsPerFile:20000,maxTotalChars:60000,cursor:cursor??null,allowSensitive:false});
+  const page=await readBalancedAuthorized({authorityExecutor,cwd,paths,maxCharsPerFile:20000,maxTotalChars:60000,cursor:cursor??null,signal});
   const readMs=ms(start);
   const result=await captureReadPage({page,queries,signal,search:args=>searchIsolatedContext({installation,...args})});
-  return {...result,readMs,totalMs:ms(start)};
+  const output={...result,readMs,totalMs:ms(start)};
+  if(bytes(output)>RESPONSE_LIMIT)fail("CONTEXT_CAPTURE_OUTPUT_LIMIT","Context metadata exceeds the final response budget.");
+  return output;
 }
 // Local operator smoke test uses synthetic strings only; no project authority or live files.
 export async function smokeContextCapture({cwd=process.cwd(),env=process.env}={}){
