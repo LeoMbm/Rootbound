@@ -2,6 +2,7 @@ import path from "node:path";
 import {createHash,randomUUID} from "node:crypto";
 import {lstat,mkdir,mkdtemp,readFile,realpath,rm} from "node:fs/promises";
 import {performance} from "node:perf_hooks";
+import {spawnSync} from "node:child_process";
 import {readManyAuthorized} from "./construction-tools.mjs";
 import {readLocalMcpGrants,isLocalMcpToolAllowed} from "./local-mcp-access.mjs";
 import {RootboundToolError} from "./tool-errors.mjs";
@@ -24,7 +25,12 @@ export function captureReadiness(env=process.env,platform=process.platform,versi
 export function captureSandboxProfile({scratch,node,server}){
   if(![scratch,node,server].every(p=>path.isAbsolute(p)&&!(/[\x00-\x1f\x7f]/.test(p))))throw new Error("Invalid sandbox path");
   const lit=p=>"(literal "+JSON.stringify(p)+")",sub=p=>"(subpath "+JSON.stringify(p)+")";
-  return ["(version 1)","(deny default)","(deny network*)","(allow sysctl-read)","(allow file-read-metadata)",
+  // Apple's dyld bootstrap rules include Cryptex cache mappings and root-directory
+  // access needed by libignition on macOS 27. Import only this OS-owned profile,
+  // not system.sb or a permissive platform-wide policy. Keep the v1 runtime
+  // semantics rather than switching to v3 syscall-default-deny.
+  return ["(version 1)","(deny default)",'(import "dyld-support.sb")',"(deny network*)","(allow sysctl-read)","(allow file-read-metadata)",
+    "(allow file-map-executable "+[sub("/System/Library"),sub("/usr/lib"),lit(node)].join(" ")+")",
     "(allow process-exec "+lit(node)+")",
     "(allow file-read* "+[sub("/System/Library"),sub("/usr/lib"),sub("/private/var/db/timezone"),lit("/private/etc/localtime"),lit("/dev/null"),lit("/dev/random"),lit("/dev/urandom"),lit(node),lit(server),sub(scratch)].join(" ")+")",
     "(allow file-write* "+sub(scratch)+" "+lit("/dev/null")+")"].join("\n");
@@ -39,12 +45,29 @@ async function approvedInstallation(cwd,env){
   if(sha!==env[HASH_ENV].toLowerCase())fail("CONTEXT_CAPTURE_PIN_CHANGED","Context Mode server checksum differs from the local pin. Review the installation before updating the pin.");
   const sandbox=await lstat("/usr/bin/sandbox-exec").catch(()=>null);
   if(!sandbox?.isFile())fail("CONTEXT_CAPTURE_SANDBOX","macOS sandbox-exec is required. No unsandboxed fallback.");
+  const dyldSupport=await lstat("/System/Library/Sandbox/Profiles/dyld-support.sb").catch(()=>null);
+  if(!dyldSupport?.isFile())fail("CONTEXT_CAPTURE_SANDBOX","The OS-owned dyld-support.sb profile is unavailable. Use native reads; no unsandboxed fallback.");
   return {node,server};
 }
 function assertQueries(queries){if(!Array.isArray(queries)||queries.length<1||queries.length>5||queries.some(q=>typeof q!=="string"||!q.trim()||q.length>512))fail("CONTEXT_CAPTURE_QUERY","Supply one to five non-empty queries, maximum 512 characters each.");}
 function textResult(result){
   if(result?.isError||!Array.isArray(result?.content)||result.content.length===0||result.content.some(x=>x.type!=="text"||typeof x.text!=="string"))fail("CONTEXT_CAPTURE_PROVIDER_FAILED","The sandboxed Context Mode tool did not return a successful text result. Use native reads; no automatic retry.");
   return result.content.map(x=>x.text).join("\n");
+}
+// Run only in the local synthetic smoke test, before starting the provider.
+// This separates a loader/runtime crash from a later MCP startup failure.
+async function probeSandboxNode({node,server}){
+  const scratch=await mkdtemp("/private/tmp/rootbound-ctx-probe-");
+  try{
+    const profile=captureSandboxProfile({scratch,node,server});
+    const result=spawnSync("/usr/bin/env",["-i","HOME="+scratch,"TMPDIR="+scratch,"PATH=/usr/bin:/bin","LANG=C","CONTEXT_MODE_DATA_DIR="+scratch,"DO_NOT_TRACK=1","/usr/bin/sandbox-exec","-p",profile,node,"-e","require('node:sqlite');console.log('ROOTBOUND_NODE_SQLITE_OK')"],{cwd:scratch,encoding:"utf8",timeout:10000,maxBuffer:16384});
+    if(result.status!==0||!result.stdout?.includes("ROOTBOUND_NODE_SQLITE_OK")){
+      const diagnostic=result.signal??result.error?.code??("exit "+String(result.status));
+      const sandboxMessage=captureStartupFailure(String(result.stderr??"").slice(0,2048));
+      fail("CONTEXT_CAPTURE_NODE_PROBE_FAILED","Sandboxed Node/SQLite preflight failed ("+diagnostic+"). "+sandboxMessage);
+    }
+    return {status:"ok",node:process.version,sqlite:true};
+  }finally{await rm(scratch,{recursive:true,force:true});}
 }
 // One provider process and database per request. Never pass the actual project root,
 // identity, credentials or command arguments to the external provider.
@@ -137,6 +160,7 @@ export async function runContextCapture({authorityExecutor,cwd,paths,queries,cur
 // Local operator smoke test uses synthetic strings only; no project authority or live files.
 export async function smokeContextCapture({cwd=process.cwd(),env=process.env}={}){
   const installation=await approvedInstallation(await realpath(cwd),env);
+  const nodeProbe=await probeSandboxNode(installation);
   const sample=(label,marker,code)=>({label,content:"# Synthetic fixture\n"+("unrelated filler words\n".repeat(900))+"\n## "+marker+"\nVerification code "+code+"\n"});
   // Wait for both cleanups even if either concurrent request fails.
   const settled=await Promise.allSettled([
@@ -149,5 +173,5 @@ export async function smokeContextCapture({cwd=process.cwd(),env=process.env}={}
   if(!a.excerpts.includes("Verification code VELA-8392")||!b.excerpts.includes("Verification code NOMA-4721"))fail("CONTEXT_CAPTURE_SMOKE_RETRIEVAL","Synthetic markers were not retrieved.");
   // Search may echo the question itself. Check actual fixture text and source labels.
   if(a.excerpts.includes("Verification code NOMA-4721")||b.excerpts.includes("Verification code VELA-8392")||a.excerpts.includes("fixture-source-beryl")||b.excerpts.includes("fixture-source-aster"))fail("CONTEXT_CAPTURE_SMOKE_ISOLATION","A fixture from another index appeared in the results.");
-  return {status:"ok",retrieval:"2/2",crossIndexMarkerLeaks:0,parallel:true,providerTimings:[{initializeMs:a.initializeMs,indexMs:a.indexMs,searchMs:a.searchMs,providerMs:a.providerMs},{initializeMs:b.initializeMs,indexMs:b.indexMs,searchMs:b.searchMs,providerMs:b.providerMs}],scope:"Synthetic two-index smoke test, not a complete sandbox audit"};
+  return {status:"ok",nodeProbe,retrieval:"2/2",crossIndexMarkerLeaks:0,parallel:true,providerTimings:[{initializeMs:a.initializeMs,indexMs:a.indexMs,searchMs:a.searchMs,providerMs:a.providerMs},{initializeMs:b.initializeMs,indexMs:b.indexMs,searchMs:b.searchMs,providerMs:b.providerMs}],scope:"Synthetic two-index smoke test, not a complete sandbox audit"};
 }

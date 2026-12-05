@@ -11,6 +11,10 @@ assert.equal(captureReadiness(env,"darwin","v24.23.0").status,"configured_not_ve
 assert.equal(captureReadiness(env,"linux","v24.23.0").status,"platform_not_validated");
 const profile=captureSandboxProfile({scratch:"/private/tmp/scratch",node:"/approved/node",server:"/approved/server.mjs"});
 assert.match(profile,/\(deny default\)/);assert.match(profile,/\(deny network\*\)/);
+assert.match(profile,/\(import "dyld-support\.sb"\)/);
+assert.match(profile,/\(allow file-map-executable /);
+assert.doesNotMatch(profile,/\(import "system\.sb"\)/);
+assert.doesNotMatch(profile,/\(allow default\)/);
 assert.doesNotMatch(profile,/\(allow process-fork/);assert.doesNotMatch(profile,/\(allow network/);
 assert.throws(()=>captureSandboxProfile({scratch:"relative",node:"/approved/node",server:"/approved/server.mjs"}),/Invalid/);
 const makePage=text=>({status:"ok",files:[{requestedPath:"docs/file.md",path:"/private/project/docs/file.md",text,sha256:pin,offset:0,returnedChars:text.length,chars:text.length+10,truncated:true}],hasMore:true,nextCursor:"native-cursor",modelTurnStarted:false});
