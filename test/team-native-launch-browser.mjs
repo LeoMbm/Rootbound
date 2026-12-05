@@ -55,7 +55,7 @@ async function fixture({capable=true,failAt=0,holdAt=0,count=4}={}){
       if(m.method==="ui/initialize")send(e.source,{id:m.id,result:{hostCapabilities:capable?{experimental:{"openai/message":{}},message:{text:{}}}:{message:{text:{}}},hostContext:{theme:"light",displayMode:"inline",availableDisplayModes:["inline"]}}});
       else if(m.method==="ui/notifications/initialized")send(e.source,{method:"ui/notifications/tool-result",params:{structuredContent:currentInitial}});
       else if(m.method==="tools/call")send(e.source,{id:m.id,result:await window.launcherCall(m.params.name,m.params.arguments)});
-      else if(m.method==="ui/message"){const result=await window.launcherMessage(m.params);if(!result.hold)send(e.source,{id:m.id,...result});}
+      else if(m.method==="ui/message"){const result=await window.launcherMessage(m.params);window.launcherMessagesSeen=(window.launcherMessagesSeen||0)+1;if(!result.hold)send(e.source,{id:m.id,...result});}
     });window.reloadLauncher=snapshot=>{currentInitial=snapshot;frame.srcdoc=html+"\n";};frame.srcdoc=html;
   },{html,initial:snapshot(),capable});
   const ui=page.frameLocator("#app");
@@ -130,7 +130,7 @@ try{
   try{
     await interrupted.ui.getByRole("button",{name:"Launch available (4)",exact:true}).click();
     await interrupted.ui.getByText("Sending 1 of 4…",{exact:true}).waitFor();
-    await interrupted.page.waitForFunction(()=>!!document.getElementById("app"));
+    await interrupted.page.waitForFunction(()=>window.launcherMessagesSeen===1);
     // The host never acknowledges the first request. Reopening must not resend.
     await interrupted.reload();
     await interrupted.ui.getByText("Resolve the uncertain invitation below before resuming. No automatic resend.",{exact:true}).waitFor();

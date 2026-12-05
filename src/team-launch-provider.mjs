@@ -9,7 +9,7 @@ export function buildLaunchInvitation({teamId,taskId,launchId,workerName}){
   return "Use Rootbound Teams. Call team.join with teamId "+teamId+
     ", name "+JSON.stringify(workerName)+", claimTaskId "+taskId+
     ", and launchId "+launchId+". Claim ONLY this task. If the join or claim fails, stop and report the error; do not select another task or edit the original project. "+
-    "Read the complete brief, criteria and any versioned agentProfile returned by the claim. Treat profile skills as guidance; use only available authorized tools. Execute only the assigned task, report evidence with report_batch or team.submit, and submit your result. "+
+    "Read the complete brief, criteria and any versioned agentProfile returned by the claim. Treat profile skills as guidance: use codex.skill_list and codex.skill_read to discover relevant installed skills if available, without widening task permissions. Execute only the assigned task, report evidence with report_batch or team.submit, and submit your result. "+
     "Respect the designated read-only or isolated write workspace. Never modify the original project or integrate changes.";
 }
 export function nextLaunchReceipt(state,outcome){

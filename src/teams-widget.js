@@ -11,6 +11,8 @@
   let data=null,events=[],cursor=0,selected=null,detail=null,gitInfo=null,filePreview=null,scanInfo=null,performanceInfo=null,tab="overview",form=null,activityFilter="all",newEvents=0;
   let ready=false,legacy=false,closed=false,paused=false,busy=false,writing=false,refreshQueued=false,intersecting=true,timer=null,failures=0,errorText="",mode="inline",modes=[],sequence=0;
   const pending=new Map(),active=new Set(["starting","running","stopping"]);
+  // Correlate requests to this widget instance, not just its local sequence.
+  const requestPrefix="teams-"+Array.from(crypto.getRandomValues(new Uint32Array(2)),n=>n.toString(16)).join("-")+"-";
   let nativeMessage=false,launching=false,launchSelection=new Set(),cancelSelection=null,launchNote="",launchRecovery=null,pauseLaunch=false,stopQueueConfirm=false,labBusy=false;
   let libraryData=null,libraryForm=null,libraryBusy=false,libraryError="",libraryProfile=null;
   const reservationStates=new Set(["dispatching","sent","draft","uncertain","joined"]);
@@ -18,7 +20,7 @@
   function request(method,params,timeout=30000){
     return new Promise((resolve,reject)=>{
       if(closed)return reject(new Error("Widget closed"));
-      const id="teams-"+ ++sequence;
+      const id=requestPrefix+ ++sequence;
       const deadline=setTimeout(()=>{pending.delete(id);reject(new Error("Host request timed out"));},timeout);
       pending.set(id,{resolve,reject,deadline});
       window.parent.postMessage({jsonrpc:"2.0",id,method,params},"*");
@@ -338,7 +340,7 @@
     return box("stack",area,copy);
   }
   function manualInvite(task){
-    return "Use Rootbound Teams. Join team "+data.team.id+" as "+(task.assignee||task.title.slice(0,60)+" "+task.id.slice(0,6))+". Use team.join with claimTaskId "+task.id+" to claim that exact task together. Read the brief, criteria and any agentProfile returned by the claim. Execute only the assigned task, report evidence and submit. Never modify the original project or integrate changes.";
+    return "Use Rootbound Teams. Join team "+data.team.id+" as "+(task.assignee||task.title.slice(0,60)+" "+task.id.slice(0,6))+". Use team.join with claimTaskId "+task.id+" to claim that exact task together. Read the brief, criteria and any agentProfile returned by the claim. If a profile names skills, check the available skills with the authorized skill tools and use only relevant installed skills. Execute only the assigned task, report evidence and submit. Never modify the original project or integrate changes.";
   }
   function setQueue(queue){if(data?.setup)data.setup={...data.setup,launchQueue:queue};}
   function updateLaunch(taskId,launch){
@@ -560,7 +562,7 @@
       modeSelect.value=f.mode||"readonly";instructions.value=f.instructions||"";instructions.maxLength=4000;
       name.addEventListener("input",()=>{f.name=name.value;});modeSelect.addEventListener("change",()=>{f.mode=modeSelect.value;});instructions.addEventListener("input",()=>{f.instructions=instructions.value;});skills.addEventListener("input",()=>{f.skillText=skills.value;f.skills=skills.value.split(",").map(s=>s.trim()).filter(Boolean);});if(f.skillText!==undefined)skills.value=f.skillText;
       n.append(el("h3",f.id?"Edit profile":"New custom profile"),field("Name",name),field("Task permission mode",modeSelect),field("Instructions",instructions),field("Skill labels (comma-separated)",skills),
-        muted("Skill labels are guidance, not installed tools or permission grants. Existing assigned tasks keep their snapshot."),
+        muted("Skill names guide the worker toward available Rootbound skills; they do not install tools or grant permissions. Existing tasks keep their snapshot."),
         btn("Save profile",()=>libraryAction({action:"save_profile",...(f.id?{profileId:f.id,expectedVersion:f.version}:{}),name:name.value,mode:modeSelect.value,instructions:instructions.value,skills:skills.value.split(",").map(s=>s.trim()).filter(Boolean)}),"primary"));
     }else if(f.kind==="save"){
       const name=textInput(f.name??data.team.name,120);name.addEventListener("input",()=>{f.name=name.value;});n.append(el("h3","Save this team"),muted("Stores all current task titles, briefs, criteria, profile snapshots and dependencies for reuse within this connection. No results or workspace files are copied."),field("Saved team name",name),btn("Save team template",()=>libraryAction({action:"save_team",name:name.value}),"primary"));
