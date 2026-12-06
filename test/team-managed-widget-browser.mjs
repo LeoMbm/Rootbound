@@ -63,7 +63,7 @@ try{
   await ui.getByRole("button",{name:"Launch agents",exact:true}).click();
   const prompt=await ui.getByLabel("Invite prompt for Research").inputValue();
   assert.ok(prompt.includes(teamId)&&prompt.includes(taskId));
-  await ui.getByRole("button",{name:"Back to agents",exact:true}).click();
+  await ui.getByRole("button",{name:"Back to tasks",exact:true}).click();
   store.join(worker,teamId,"Worker");store.claim(worker,teamId,taskId,"worker",{workspaceKind:"files",baseSha:baseline.digest});
   await writeFile(path.join(workspace,"a.md"),"Proposed document");
   const criterion=store.detail(worker,teamId,taskId).criteria[0].id;

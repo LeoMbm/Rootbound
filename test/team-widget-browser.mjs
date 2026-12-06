@@ -84,10 +84,10 @@ try{
   assert.ok(store.events(leader,teamId).events.some(e=>e.body.to==="Researcher"));
 
   for(let i=2;i<=15;i++)store.join(identity("w"+i),teamId,"Worker "+i);
-  await ui.getByRole("button",{name:"Members",exact:true}).click();
+  await ui.getByRole("button",{name:"Agents",exact:true}).click();
   await ui.getByRole("button",{name:"Refresh",exact:true}).click();
   await ui.getByRole("heading",{name:"Worker 15",exact:true}).waitFor();
-  await ui.getByRole("button",{name:"Agents",exact:true}).click();
+  await ui.getByRole("button",{name:"Tasks",exact:true}).click();
   const blocked=store.addTask(leader,teamId,{title:"Live QA research",brief:"Research",mode:"write"});
   store.provisioningStatus(worker,teamId,blocked.id,"failed",{code:"SNAPSHOT_SOURCE_CHANGED",message:"Source changed",paths:[".caseclosed-qa/browser/run.json"]});
   await ui.getByRole("button",{name:"Refresh",exact:true}).click();
@@ -95,7 +95,7 @@ try{
   await ui.getByRole("button",{name:"Live QA research",exact:true}).first().click();
   await ui.getByRole("button",{name:"Copy retry prompt",exact:true}).waitFor();
   assert.ok((await ui.getByLabel("Retry invitation").inputValue()).includes(blocked.id));
-  await ui.getByRole("button",{name:"Agents",exact:true}).click();
+  await ui.getByRole("button",{name:"Tasks",exact:true}).click();
   await ui.getByRole("button",{name:"Expand",exact:true}).click();
   await ui.locator("body[data-mode=fullscreen]").waitFor();
   await ui.getByRole("button",{name:"Inline",exact:true}).click();

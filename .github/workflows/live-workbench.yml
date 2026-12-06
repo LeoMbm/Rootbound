@@ -1,7 +1,7 @@
 name: Rootbound Live Workbench
 on:
   push:
-    branches: [design/studio-lab]
+    branches: [design/studio-lab, design/teams-task-first]
     paths:
       - "src/**"
       - "test/team-*-browser.mjs"
