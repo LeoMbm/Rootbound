@@ -282,6 +282,21 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
         commandId:result?.structuredContent?.commandId??null,exitCode,label,file:name==="codex.precise_edit"?observedEdit(workspace.root,result?.structuredContent):null,
         ...(name==="codex.search_many"?{requestedOperations:args.queries.length}: {})
       });
+      // Only a lightweight notification, never instruction text or automatic
+      // acknowledgment. Keep the tool's structured result unchanged.
+      // A revoked/transferred task must not notify its former worker.
+      if(!result?.isError&&Array.isArray(result?.content)){
+        try{
+          const active=teams.active(who);
+          if(active?.id===task.id&&active.state==="claimed"){
+            const current=await dashboardAccess(who,task.team);
+            if(current.projectRefs.includes(active.workspace)){
+              const count=teams.instructions(who,task.team,task.id).filter(m=>m.actionable).length;
+              if(count)return {...result,content:[...result.content,{type:"text",text:"Rootbound: "+count+" instruction(s) awaiting receipt for your current task. Call team.control with action mailbox_list, teamId "+task.team+", taskId "+task.id+". Review them and acknowledge explicitly with mailbox_ack. Do not treat instructions as additional permissions."}]};
+            }
+          }
+        }catch{/* Notification is advisory; never change a completed tool's outcome. */}
+      }
       return result;
     } catch(error) {
       record("failed");

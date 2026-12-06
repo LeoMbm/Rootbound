@@ -104,7 +104,7 @@ try{
   assert.equal((await runtime.invoke("codex.command_exec",{access:"readOnly"},ctx("worker8"),passthrough)).structuredContent.cwd,source);
   await bad("foreign","team.dashboard",{teamId},"different-user");
   assert.equal((await client.callTool({name:"team.dashboard",arguments:{teamId}})).isError,true);
-  const before=authorityCalls;
+  let before=authorityCalls;
   const ownThread=await ok("worker8","team.thread",{});
   assert.equal(ownThread.threadTaskId,readonlyId);
   assert.equal(ownThread.detail.id,readonlyId);
@@ -136,6 +136,13 @@ try{
   assert.equal((await ok("worker8","team.control",ack)).acknowledged,true);
   assert.equal((await ok("worker8","team.control",ack)).replayed,true);
   const pendingInstruction=await ok("leader","team.control",{...msg,text:"Pending instruction",requestKey:"instruction-2"});
+  const toolResult=await runtime.invoke("codex.read_many",{paths:["a.txt"]},ctx("worker8"),async args=>({structuredContent:{cwd:args.cwd},content:[{type:"text",text:"Original response"}]}));
+  assert.equal(toolResult.structuredContent.cwd,source);
+  before=authorityCalls;
+  assert.equal(toolResult.content[0].text,"Original response");
+  assert.match(toolResult.content.at(-1).text,/1 instruction\(s\) awaiting receipt/);
+  assert.ok(!toolResult.content.at(-1).text.includes("Pending instruction"));
+  assert.equal((await ok("worker8","team.control",inbox)).instructions.find(m=>m.id===pendingInstruction.instructionId).status,"queued");
   const snapshot=await ok("leader","team.dashboard",{teamId,taskId:readonlyId});
   assert.equal(snapshot.detail.instructions.length,2);
   assert.equal(snapshot.detail.instructions.find(m=>m.id===sent.instructionId).status,"acknowledged");
