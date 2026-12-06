@@ -1,0 +1,15 @@
+import assert from "node:assert/strict";
+import {checkSymbol,checkBody,checkReferences,graphCheck,smokeStructuralProviders} from "../scripts/smoke-structural-providers.mjs";
+const symbol={name:"normalizeAmount",relative_path:"src/amount.ts",body:"return Math.max(0, Math.round(amount * 100));"};
+assert.equal(checkBody([symbol]),true);
+assert.equal(checkBody({query:"normalizeAmount",text:symbol.body}),false);
+assert.equal(checkSymbol({nodes:[symbol]},"normalizeAmount","src/amount.ts"),true);
+assert.equal(checkSymbol([{name:"normalizeAmount",file:"src/unrelated.ts"}],"normalizeAmount","src/amount.ts"),false);
+const refs=[{symbol:{name_path:"createInvoice",relative_path:"src/invoice.ts"}},{name:"previewInvoice",filePath:"src/preview.ts"}];
+assert.equal(checkReferences(refs),true);
+assert.equal(checkReferences([...refs,{name:"unrelatedAmount",file:"src/unrelated.ts"}]),false);
+assert.equal(checkReferences([{query:"createInvoice previewInvoice",file:"src/invoice.ts"}]),false);
+assert.equal(graphCheck({nodes:[symbol]},"context"),true);
+assert.equal(graphCheck(refs,"impact"),true);
+await assert.rejects(smokeStructuralProviders({}),/Set ROOTBOUND/);
+console.log("structural-provider-smoke: ok");

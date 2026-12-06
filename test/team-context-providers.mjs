@@ -7,7 +7,7 @@ const fs={
   async realpath(p){return p;},
   async lstat(p){return {mode:0o755,isFile:()=>!p.endsWith(".codegraph"),isDirectory:()=>p.endsWith(".codegraph"),isSymbolicLink:()=>false};}
 };
-const authorityExecutor={async exec(args){calls.push(args);return {exitCode:0,stdout:"fixture result",stderr:""};}};
+const authorityExecutor={async exec(args){calls.push(args);return {exitCode:0,stdout:args.command.includes(graph)?JSON.stringify({fixture:true}):"fixture result",stderr:""};}};
 const options={cwd,mode:"readonly",authorityExecutor,env,platform:"darwin",fs};
 assert.equal(providerCatalogue({},"darwin").providers.every(p=>!p.configured),true);
 assert.equal(providerCatalogue(env,"darwin").providers.every(p=>p.configured),true);
@@ -29,11 +29,19 @@ assert.equal(r.lossy,true);assert.equal(r.status,"ok");
 assert.equal(calls[0].access,"readOnly");assert.equal(calls[0].cwd,cwd);
 assert.deepEqual(calls[0].command,["/usr/bin/env","RTK_TELEMETRY_DISABLED=1","CODEGRAPH_TELEMETRY=0","GIT_OPTIONAL_LOCKS=0",bin,"git","status","--short"]);
 const g=await runContextProvider({...options,provider:"codegraph",operation:"context",query:"foo"});
-assert.equal(g.indexFreshness,"not_verified");assert.ok(calls[1].command.includes("--no-code"));assert.ok(calls[1].command.includes(cwd));
+assert.equal(g.indexFreshness,"strict_status_passed_before_query");assert.deepEqual(calls[1].command.slice(-4),["status",cwd,"--json","--strict"]);assert.ok(calls[1].command.includes("CODEGRAPH_NO_DOWNLOAD=1"));assert.ok(calls[2].command.includes("--no-code"));assert.ok(calls[2].command.includes(cwd));
 const status=await runContextProvider({...options,provider:"codegraph",operation:"status"});
-assert.equal(status.indexFreshness,"strict_status_passed_at_check");assert.deepEqual(calls[2].command.slice(-4),["status",cwd,"--json","--strict"]);
+assert.equal(status.indexFreshness,"strict_status_passed_at_check");assert.deepEqual(calls[3].command.slice(-4),["status",cwd,"--json","--strict"]);
 const stale=await runContextProvider({...options,provider:"codegraph",operation:"status",authorityExecutor:{async exec(){return {exitCode:1,stderr:"Index stale"}}}});
 assert.equal(stale.status,"failed");assert.equal(stale.indexFreshness,undefined);
+let staleCalls=0;
+const blocked=await runContextProvider({...options,provider:"codegraph",operation:"callers",query:"foo",authorityExecutor:{async exec(){staleCalls++;return {exitCode:1,stderr:"Index stale"};}}});
+assert.equal(staleCalls,1);assert.equal(blocked.status,"failed");assert.equal(blocked.phase,"freshness");
+const invalid=await runContextProvider({...options,provider:"codegraph",operation:"impact",query:"foo",authorityExecutor:{async exec(){return {exitCode:0,stdout:"not JSON"};}}});
+assert.equal(invalid.status,"failed");assert.equal(invalid.phase,"freshness");
+let invalidQueryCalls=0;
+const invalidQuery=await runContextProvider({...options,provider:"codegraph",operation:"impact",query:"foo",authorityExecutor:{async exec(){return {exitCode:0,stdout:++invalidQueryCalls===1?JSON.stringify({ready:true}):"not JSON"};}}});
+assert.equal(invalidQueryCalls,2);assert.equal(invalidQuery.status,"failed");assert.equal(invalidQuery.phase,"query");
 await assert.rejects(runContextProvider({...options,provider:"codegraph",operation:"context",query:"foo",fs:{...fs,lstat:async p=>{if(p.endsWith("codegraph.db"))return null;return fs.lstat(p);}}}),/index/);
 const large=await runContextProvider({...options,provider:"rtk",operation:"status",authorityExecutor:{async exec(){return {exitCode:0,stdout:"x".repeat(13000)}}}});
 assert.equal(large.status,"failed");assert.equal(large.outputOmitted,true);assert.equal(large.stdout,undefined);
