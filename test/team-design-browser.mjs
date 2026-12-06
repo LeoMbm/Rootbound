@@ -56,6 +56,11 @@ try{
         store.resume(viewer,teamId,args.requestId,"design-connection");
         return {structuredContent:snapshot({})};
       }
+      if(name==="team.control"&&args.action==="thread_resume_prompt"){
+        const current=store.active(viewer);
+        if(!current||current.team!==args.teamId||current.id!==args.taskId||current.state!=="claimed"||revoked.has(current.id))throw new Error("This conversation does not own the active task");
+        return {structuredContent:{prompt:"Resume only task "+current.id,modelTurnStarted:false}};
+      }
       if(name==="team.dashboard")return {structuredContent:snapshot(args)};
       if(name==="team.inspect"){if(revoked.has(args.taskId))throw new Error("Workspace access revoked");return {structuredContent:store.detail(leader,teamId,args.taskId)};}
       if(name==="team.messages")return {structuredContent:store.publish(leader,teamId,"message",args.text,args.to??null)};
@@ -74,6 +79,7 @@ try{
       if(m.method==="ui/initialize")send(e.source,{id:m.id,result:{hostCapabilities:{experimental:{"openai/message":{}},message:{text:{}}},hostContext:{theme:"light",displayMode:"inline",availableDisplayModes:["inline","fullscreen","pip"]}}});
       else if(m.method==="ui/notifications/initialized")send(e.source,{method:"ui/notifications/tool-result",params:{structuredContent:initial}});
       else if(m.method==="tools/call")send(e.source,{id:m.id,result:await window.designCall(m.params.name,m.params.arguments)});
+      else if(m.method==="ui/message"){window.lastNativeDraft=m.params;send(e.source,{id:m.id,result:{}});}
       else if(m.method==="ui/open-link"){window.lastOpenedChat=m.params.url;send(e.source,{id:m.id,result:{}});}
       else if(m.method==="ui/request-display-mode")send(e.source,{id:m.id,result:{mode:m.params.mode}});
     });
@@ -263,6 +269,25 @@ try{
   assert.equal(store.status(viewer,teamId).team.role,"leader");
   assert.throws(()=>store.status(leader,teamId),/Join/);
   await capture("17-team-resumed");
+  // The host gives the panel a server-resolved active worker task. No join or
+  // claim is issued by the UI. Draft target must be active, never new or send.
+  viewer=worker(1);
+  const own=store.active(viewer);
+  assert.equal(own.id,tasks[1].id);
+  await page.setViewportSize({width:1360,height:940});
+  await page.evaluate(state=>document.getElementById("app").contentWindow.postMessage({jsonrpc:"2.0",method:"ui/notifications/tool-result",params:{structuredContent:state}},"*"),{...snapshot({taskId:own.id}),threadTaskId:own.id});
+  const resume=first.getByRole("button",{name:"Prepare resume in this chat",exact:true});
+  await resume.waitFor();
+  await resume.click();
+  await page.waitForFunction(()=>!!window.lastNativeDraft);
+  const receipt=await page.evaluate(()=>window.lastNativeDraft);
+  assert.deepEqual(receipt._meta["openai/message"],{target:"active",send:false});
+  assert.ok(receipt.content[0].text.includes(own.id));
+  assert.equal(store.active(viewer).id,own.id);
+  await capture("18-native-thread-draft");
+  await wb.locator(".wb-list button").filter({hasText:specs[2][0]}).click();
+  await first.getByRole("button",{name:"Session",exact:true}).click();
+  assert.equal(await first.getByRole("button",{name:"Prepare resume in this chat",exact:true}).count(),0);
   assert.deepEqual(errors,[]);
   console.log("team-design-browser: ok (four-area navigation, list/board filters, DOM identity, responsive inspector, light/dark screenshots, launch, library, mini view)");
 }finally{await browser?.close();store.close();}
