@@ -34,6 +34,7 @@ jobs:
           node test/team-mission.mjs
           node test/team-studio-links.mjs
       - name: Install Chromium test runner
+        if: ${{ !cancelled() }}
         run: |
           npm install --prefix "$RUNNER_TEMP/rootbound-ui" --no-save playwright@1.51.1
           "$RUNNER_TEMP/rootbound-ui/node_modules/.bin/playwright" install --with-deps chromium

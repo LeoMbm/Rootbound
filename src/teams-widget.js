@@ -436,7 +436,7 @@
       reading.append(card);
     }
     if(!secondary&&data.team.role==="leader"&&t.state==="claimed"&&t.owner){
-      reading.append(btn("Queue instruction",()=>openForm({kind:"mailbox_send",taskId:t.id,owner:t.owner,requestKey:crypto.randomUUID(),summary:"Queue an instruction for "+studioAgentLabel(t.owner)+". This does not open or wake their chat."}),"primary"));
+      reading.append(btn("Queue instruction",()=>openForm({kind:"mailbox_send",taskId:t.id,owner:t.owner,requestKey:"instruction-"+Array.from(crypto.getRandomValues(new Uint32Array(4)),n=>n.toString(16).padStart(8,"0")).join(""),summary:"Queue an instruction for "+studioAgentLabel(t.owner)+". This does not open or wake their chat."}),"primary"));
       if(t.chatLink?.url)reading.append(btn("Open native chat",()=>openLinkedChat(t),"ghost"));
     }
     return reading;

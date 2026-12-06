@@ -135,7 +135,7 @@ try{
   await bad("worker7","team.control",ack);await bad("leader","team.control",ack);
   assert.equal((await ok("worker8","team.control",ack)).acknowledged,true);
   assert.equal((await ok("worker8","team.control",ack)).replayed,true);
-  const pending=await ok("leader","team.control",{...msg,text:"Pending instruction",requestKey:"instruction-2"});
+  const pendingInstruction=await ok("leader","team.control",{...msg,text:"Pending instruction",requestKey:"instruction-2"});
   const snapshot=await ok("leader","team.dashboard",{teamId,taskId:readonlyId});
   assert.equal(snapshot.detail.instructions.length,2);
   assert.equal(snapshot.detail.instructions.find(m=>m.id===sent.instructionId).status,"acknowledged");
@@ -152,9 +152,9 @@ try{
   assert.equal(authorityCalls,before,"coordination does not invoke Codex");
   await ok("leader","team.control",{teamId,taskId:readonlyId,action:"transfer",memberName:"Worker 7",note:"Continue"});
   assert.deepEqual((await ok("worker7","team.control",inbox)).instructions,[]);
-  assert.equal((await ok("leader","team.control",inbox)).instructions.find(m=>m.id===pending.instructionId).status,"closed");
-  await bad("worker8","team.control",{...ack,instructionId:pending.instructionId});
-  assert.equal((await ok("worker8","team.control",inbox)).instructions.find(m=>m.id===pending.instructionId).text,null);
+  assert.equal((await ok("leader","team.control",inbox)).instructions.find(m=>m.id===pendingInstruction.instructionId).status,"closed");
+  await bad("worker8","team.control",{...ack,instructionId:pendingInstruction.instructionId});
+  assert.equal((await ok("worker8","team.control",inbox)).instructions.find(m=>m.id===pendingInstruction.instructionId).text,null);
   await bad("worker8","team.control",{teamId,taskId:readonlyId,action:"blocker",reason:null});
   await ok("worker7","team.control",{teamId,taskId:readonlyId,action:"blocker",reason:null});
   const delta=await ok("leader","team.dashboard",{teamId,after:snapshot.nextCursor});
