@@ -14,6 +14,7 @@
   // Correlate requests to this widget instance, not just its local sequence.
   const requestPrefix="teams-"+Array.from(crypto.getRandomValues(new Uint32Array(2)),n=>n.toString(16)).join("-")+"-";
   let threadTaskId=null,threadTeamId=null,threadDraftBusy=false;
+  let studioMode=false,studioCatalog=[],studioSwitching=false;
   let nativeMessage=false,launching=false,launchSelection=new Set(),cancelSelection=null,launchNote="",launchRecovery=null,pauseLaunch=false,stopQueueConfirm=false,labBusy=false;
   let libraryData=null,libraryForm=null,libraryBusy=false,libraryError="",libraryProfile=null;
   const reservationStates=new Set(["dispatching","sent","draft","uncertain","joined"]);
@@ -23,6 +24,7 @@
   let agentLayout="list",agentFilter="all",agentQuery="",agentUi=null,renderedView=null,renderedTeam=null,navRole=null,viewSignature=null,deferredRender=false;
   let workbench=null,wbTabs=[],wbDrafts=new Map(),wbViews=new Map(),wbScroll=new Map(),wbSplit=false,wbInspector=false,wbSide="overview",wbQuery="",wbSecond=null,wbSecondary=null,wbSecondaryRequest=null,wbEpoch=0;
   const iconPaths={
+    folder:"M3 7V5h6l2 2h10v13H3z",
     agents:"M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2 M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8 M22 21v-2a4 4 0 0 0-3-3.87 M16 3.13a4 4 0 0 1 0 7.75",
     inbox:"M4 4h16l2 11v5H2v-5L4 4 M2 15h6l2 3h4l2-3h6",
     review:"M9 12l2 2 4-4 M5 3h14v18H5z M8 17h8",
@@ -128,6 +130,10 @@
       const {taskUpserts,taskRemovals,taskOrder,...sections}=p;
       payload={...data,...sections,tasks:taskOrder?taskOrder.map(id=>tasks.get(id)).filter(Boolean):[...tasks.values()],versions:payload.versions,events:payload.events,nextCursor:payload.nextCursor,hasMore:payload.hasMore,at:payload.at};
       if(!changes&&!payload.events?.length){data=payload;connection();if(deferredRender)render(false);return;}
+    }
+    if(reset&&payload?.studioHome===true){
+      studioMode=true;studioCatalog=payload.studioCatalog||payload.teams||[];
+      if(payload.team)tab="workbench";
     }
     if(!payload?.team){threadTaskId=null;threadTeamId=null;resetWorkbench();agentQuery="";agentFilter="all";agentUi=null;renderedView=null;renderedTeam=null;data=payload;events=[];cursor=0;selected=null;detail=null;libraryData=null;libraryForm=null;libraryProfile=null;libraryError="";launchSelection.clear();launchRecovery=null;launchNote="";cancelSelection=null;stopQueueConfirm=false;render(true);return;}
     const changed=data?.team?.id!==payload.team.id;
@@ -613,7 +619,7 @@
   }
   function wbPaintCell(cell,t,d,secondary=false){
     if(!t){if(cell.id&&cell.scrollKey)wbScroll.set(cell.scrollKey,cell.body.scrollTop);cell.id=null;cell.key=null;cell.headKey=null;cell.tabKey=null;cell.input.value="";cell.head.replaceChildren();cell.tabs.replaceChildren();cell.body.replaceChildren(empty("Select a task."));show(cell.composer,false);return;}
-    const id=t.id,view=wbViews.get(id)||(data.setup?.mission?"session":["submitted","accepted"].includes(t.state)?"result":"activity"),scrollKey=id+":"+view+(secondary?":comparison":"");
+    const id=t.id,view=wbViews.get(id)||(studioMode||data.setup?.mission?"session":["submitted","accepted"].includes(t.state)?"result":"activity"),scrollKey=id+":"+view+(secondary?":comparison":"");
     if(cell.scrollKey!==scrollKey&&cell.scrollKey)wbScroll.set(cell.scrollKey,cell.body.scrollTop);
     if(cell.id!==id){cell.id=id;cell.input.value=wbDrafts.get(id)||"";cell.key=null;}
     const headKey=JSON.stringify([id,t.title,t.owner,t.assignee,t.mode,compactState(t),t.chatLink,t.workspaceAuthorized,data.team.role]);
@@ -626,12 +632,54 @@
     show(cell.composer,wbAllowed(id)&&view==="notes");cell.input.disabled=!wbAllowed(id);cell.send.disabled=!cell.input.value.trim()||cell.sending||writing||!(ready||legacy)||!wbAllowed(id);
   }
   function uiFirstWorkspace(){workbench?.list.querySelector("button")?.click();}
+  async function switchStudioMission(teamId){
+    if(studioSwitching||writing||busy||launching||teamId===data?.team?.id)return;
+    const candidate=studioCatalog.find(t=>t.id===teamId&&t.role);
+    if(!candidate)return;
+    studioSwitching=true;writing=true;clearTimeout(timer);
+    try{
+      const snapshot=await call("team.dashboard",{teamId});
+      if(!snapshot?.team||snapshot.team.id!==teamId)throw new Error("Mission could not be opened.");
+      tab="workbench";ingest({...snapshot,studioHome:true,studioCatalog},true);notice();
+    }catch(error){notice(error.message);}
+    finally{studioSwitching=false;writing=false;connection();schedule();}
+  }
+  function studioMissionTree(){
+    const tree=box("studio-mission-tree");
+    const groups=new Map();
+    const available=studioCatalog.filter(t=>t.role);
+    if(!available.some(t=>t.id===data.team.id))available.push({...data.team,projectName:"Current project"});
+    for(const entry of available){
+      if(!groups.has(entry.projectRef))groups.set(entry.projectRef,[]);
+      groups.get(entry.projectRef).push(entry);
+    }
+    for(const entries of groups.values()){
+      const section=box("studio-project-group");
+      section.append(row(glyph("folder"),el("strong",entries[0].projectName||"Project")));
+      for(const mission of entries){
+        const active=mission.id===data.team.id;
+        const b=btn(mission.name,()=>switchStudioMission(mission.id),"studio-mission-row");
+        b.setAttribute("aria-current",active?"true":"false");b.disabled=active;
+        section.append(b);
+      }
+      tree.append(section);
+    }
+    return tree;
+  }
   function makeWorkbench(){
     const root=box("wb-layout"),shelf=box("wb-shelf"),search=el("input"),list=box("wb-list"),center=box("wb-center"),tabbar=box("wb-tabbar"),editors=box("wb-editors"),rail=box("wb-rail");
     search.type="search";search.placeholder="Find a task";search.setAttribute("aria-label","Find a task");search.value=wbQuery;search.addEventListener("input",()=>{wbQuery=search.value;paintWorkbench();});search.addEventListener("keydown",e=>{if(e.key==="Enter"){e.preventDefault();uiFirstWorkspace();}});
-    shelf.append(box("wb-shelf-heading",el("h3","Tasks"),btn("List view",()=>go("overview"),"ghost")),box("studio-project",muted("CURRENT MISSION"),el("strong",data.team.name)),box("search-wrap",glyph("search"),search),list);
+    if(studioMode){
+      root.classList.add("studio-workspace");
+      shelf.setAttribute("aria-label","Projects, missions and agents");
+      search.placeholder="Find an agent or task";
+      shelf.append(box("wb-shelf-heading",el("h3","Projects"),btn("All teams",()=>{$("teams").click();},"ghost")),
+        studioMissionTree(),box("studio-agent-heading",el("h3","Agents"),muted("Current mission")),
+        box("search-wrap",glyph("search"),search),list,
+        box("studio-shelf-footer",btn("Task list",()=>go("overview"),"ghost"),muted("Native Chat · model-free")));
+    }else shelf.append(box("wb-shelf-heading",el("h3","Tasks"),btn("List view",()=>go("overview"),"ghost")),box("studio-project",muted("CURRENT MISSION"),el("strong",data.team.name)),box("search-wrap",glyph("search"),search),list);
     const split=btn("Split view",()=>{wbSplit=!wbSplit;paintWorkbench(true);},"ghost"),inspect=btn("Details",()=>{wbInspector=!wbInspector;paintWorkbench(true);},"ghost");
-    const actions=box("wb-toolbar",box("grow"),split,inspect);
+    const actions=box("wb-toolbar",studioMode?box("grow",el("strong","Workspace"),muted("Native Chat")):box("grow"),split,inspect);
     if(data.team.role==="leader")actions.append(btn("Launch agents",()=>go("invites"),"primary"));
     const first=wbCell(),second=wbCell(true),secondSelect=el("select");secondSelect.setAttribute("aria-label","Comparison workspace");secondSelect.addEventListener("change",()=>{wbSecond=secondSelect.value||null;wbSecondary=null;wbSecondaryRequest=null;paintWorkbench(true);});
     const secondWrap=box("wb-comparison",secondSelect,second.root);editors.append(first.root,secondWrap);center.append(actions,tabbar,editors);
@@ -654,13 +702,14 @@
     const q=wbQuery.trim().toLocaleLowerCase(),visible=tasks.filter(t=>[t.title,t.owner,t.assignee,t.agentProfile?.name].filter(Boolean).join(" ").toLocaleLowerCase().includes(q));
     for(const t of visible){
       let b=ui.rows.get(t.id);if(!b){b=btn("",()=>wbOpen(t.id),"wb-row");b.append(el("span","","status"),group(el("span","","wb-row-title"),el("span","","wb-row-state")));ui.rows.set(t.id,b);}
-      textOf(b.lastChild.firstChild,t.title);const [label,color]=compactState(t);textOf(b.lastChild.lastChild,label);b.firstChild.className="status "+color;b.setAttribute("aria-label",t.title+" · "+label);b.setAttribute("aria-pressed",String(t.id===selected));
+      const worker=t.owner||t.assignee||t.launch?.workerName;
+      textOf(b.lastChild.firstChild,studioMode&&worker?worker:t.title);const [label,color]=compactState(t);textOf(b.lastChild.lastChild,studioMode&&worker?t.title+" · "+label:label);b.firstChild.className="status "+color;b.setAttribute("aria-label",t.title+" · "+label);b.setAttribute("aria-pressed",String(t.id===selected));
     }
     reconcileChildren(ui.list,visible.map(t=>ui.rows.get(t.id)));
     const tabKey=JSON.stringify(wbTabs.map(id=>[id,wbTask(id)?.title,compactState(wbTask(id)),id===selected]));
     if(ui.tabKey!==tabKey){ui.tabKey=tabKey;ui.tabbar.replaceChildren(...wbTabs.map(id=>{const t=wbTask(id),open=btn(t.title,()=>wbOpen(id),"ghost"),close=btn("×",()=>wbClose(id),"ghost");open.setAttribute("aria-pressed",String(id===selected));close.setAttribute("aria-label","Close "+t.title);return box("wb-tab",open,close);}));}
     ui.split.setAttribute("aria-pressed",String(wbSplit));ui.inspect.setAttribute("aria-pressed",String(wbInspector));
-    show(ui.secondWrap,wbSplit);show(ui.tabbar,wbSplit);ui.editors.dataset.split=String(wbSplit);
+    show(ui.secondWrap,wbSplit);show(ui.tabbar,studioMode||wbSplit);ui.editors.dataset.split=String(wbSplit);
     const t=wbTask(selected);wbPaintCell(ui.first,t,detail);
     if(wbSplit){
       const candidates=tasks.filter(x=>x.id!==selected);
@@ -1202,19 +1251,25 @@
     show($("metrics"),!!data.team&&tab!=="workbench");show($("navigation"),!!data.team);
     $("shell").dataset.noTeam=String(!data.team);if(!data.team)delete $("shell").dataset.view;
     const body=$("body");
+    document.body.dataset.studio=String(studioMode&&!!data.team&&tab==="workbench"&&mode!=="pip");
     if(!data.team){
       agentUi=null;renderedView=null;renderedTeam=null;body.replaceChildren();
-      const n=panel("Your teams",muted("Open by name or resume coordination in this conversation with local approval."));
+      const n=panel(studioMode?"Projects & missions":"Your teams",muted("Open by name or resume coordination in this conversation with local approval."));
       const search=el("input");search.type="search";search.placeholder="Find a team";search.setAttribute("aria-label","Find a team");
       const list=box("stack");n.append(search,list);
       const draw=()=>{
         list.replaceChildren();
         const q=search.value.trim().toLocaleLowerCase();
         for(const t of (data.teams||[]).filter(t=>t.name.toLocaleLowerCase().includes(q))){
-          const entry=item(row(group(el("h3",t.name),muted(t.role==="leader"?"Coordinator":t.role==="worker"?"Worker":"Resume requires approval")),btn(t.role?"Open":"Resume",async()=>{
+          const entry=item(row(group(el("h3",t.name),muted((t.projectName?t.projectName+" · ":"")+(t.role==="leader"?"Coordinator":t.role==="worker"?"Worker":"Resume requires approval"))),btn(t.role?"Open":"Resume",async()=>{
             if(writing)return;writing=true;connection();
             try{
-              if(t.role){ingest(await call("team.dashboard",{teamId:t.id}),true);schedule();return;}
+              if(t.role){
+                const result=await call("team.dashboard",{teamId:t.id});
+                if(studioMode){tab="workbench";ingest({...result,studioHome:true,studioCatalog},true);}
+                else ingest(result,true);
+                schedule();return;
+              }
               const req=await call("team.control",{teamId:t.id,action:"request_resume"});
               if(req.alreadyCoordinator){ingest(await call("team.dashboard",{teamId:t.id}),true);schedule();return;}
               const approval=box("form",el("strong","Approve this exact conversation on your Mac"),muted("Run this command in your own Terminal. It transfers coordination only after you confirm below; worker tasks remain unchanged."),el("pre",req.localApprovalCommand,"scrolltext"),muted("Request expires "+new Date(req.expiresAt).toLocaleTimeString()));

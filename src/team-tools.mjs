@@ -371,11 +371,10 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
         if(!t.role)return {teams:[t],resumeRequired:true};
         teamId=t.id;
       }
-      if(!teamId) {
-        const current=await access();
-        return {teams:teams.list(who).filter(t=>current.projectRefs.includes(t.projectRef))};
-      }
-      return {...await dashboard(who,teamId),workflow:workflowFor()};
+      const current=await access(),projects=new Map(store.listProjects().filter(p=>p.trusted&&current.projectRefs.includes(p.projectRef)).map(p=>[p.projectRef,p.name]));
+      const catalog=teams.list(who).filter(t=>projects.has(t.projectRef)).map(t=>({...t,projectName:projects.get(t.projectRef)||"Project"}));
+      if(!teamId)return {teams:catalog,studioHome:true};
+      return {...await dashboard(who,teamId),workflow:workflowFor(),studioHome:true,studioCatalog:catalog};
     },true,globalWidgetMeta);
     // Opening the thread panel is read-only. Derive the task from authenticated
     // session membership; a caller cannot supply an arbitrary worker identity.

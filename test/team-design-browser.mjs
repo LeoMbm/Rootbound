@@ -36,8 +36,8 @@ store.linkChat(leader,teamId,tasks[1].id,"Morgan","https://chatgpt.com/c/1111111
 let revoked=new Set(),viewer=leader,resumeRequest=null;
 const snapshot=args=>{
   const data=store.dashboard(viewer,teamId,args??{});
-  return dashboardDelta({...data,setup:{automatic:true,launchQueue:store.launchBatch(viewer,teamId)},capacity:{configured:4},
-    detail:revoked.has(data.detail?.id)?null:data.detail,tasks:data.tasks.map(t=>({...t,workspaceAuthorized:!revoked.has(t.id),launch:store.launchStatus(viewer,teamId,t.id),provisioning:store.provisioning(t.id)}))},args?.known);
+  return dashboardDelta({...data,setup:{automatic:true,launchQueue:data.team.role==="leader"?store.launchBatch(viewer,teamId):null},capacity:{configured:4},
+    detail:revoked.has(data.detail?.id)?null:data.detail,tasks:data.tasks.map(t=>({...t,workspaceAuthorized:!revoked.has(t.id),launch:data.team.role==="leader"?store.launchStatus(viewer,teamId,t.id):null,provisioning:store.provisioning(t.id)}))},args?.known);
 };
 let browser;
 try{
@@ -62,7 +62,7 @@ try{
         return {structuredContent:{prompt:"Resume only task "+current.id,modelTurnStarted:false}};
       }
       if(name==="team.dashboard")return {structuredContent:snapshot(args)};
-      if(name==="team.inspect"){if(revoked.has(args.taskId))throw new Error("Workspace access revoked");return {structuredContent:store.detail(leader,teamId,args.taskId)};}
+      if(name==="team.inspect"){if(revoked.has(args.taskId))throw new Error("Workspace access revoked");return {structuredContent:store.detail(viewer,teamId,args.taskId)};}
       if(name==="team.messages")return {structuredContent:store.publish(leader,teamId,"message",args.text,args.to??null)};
       if(name==="team.control"&&args.action==="verify")return {structuredContent:store.criterion(leader,teamId,args.taskId,args.criterionId,"verify",args.note)};
       if(name==="team.library"&&args.action==="list")return {structuredContent:store.library(leader,teamId)};
@@ -288,6 +288,18 @@ try{
   await wb.locator(".wb-list button").filter({hasText:specs[2][0]}).click();
   await first.getByRole("button",{name:"Session",exact:true}).click();
   assert.equal(await first.getByRole("button",{name:"Prepare resume in this chat",exact:true}).count(),0);
+  // Exercise the new global workspace entrypoint with actual store data.
+  viewer={scope:"design",session:"new-coordinator"};
+  await page.evaluate(state=>document.getElementById("app").contentWindow.postMessage({jsonrpc:"2.0",method:"ui/notifications/tool-result",params:{structuredContent:state}},"*"),{...snapshot({}),studioHome:true,studioCatalog:store.list(viewer).map(t=>({...t,projectName:"CaseClosed"}))});
+  await ui.locator(".studio-workspace").waitFor();
+  await ui.getByLabel("Projects, missions and agents").getByText("CaseClosed",{exact:true}).waitFor();
+  await ui.locator(".studio-workspace .wb-list button").filter({hasText:"Morgan"}).click();
+  await first.getByRole("button",{name:"Session",exact:true}).waitFor();
+  await first.getByText(specs[1][1],{exact:true}).waitFor();
+  assert.ok(await ui.locator(".wb-tabbar").isVisible());
+  await capture("19-native-studio-workspace");
+  await page.setViewportSize({width:390,height:844});await noOverflow();
+  await capture("20-native-studio-compact");
   assert.deepEqual(errors,[]);
   console.log("team-design-browser: ok (four-area navigation, list/board filters, DOM identity, responsive inspector, light/dark screenshots, launch, library, mini view)");
 }finally{await browser?.close();store.close();}

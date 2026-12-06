@@ -431,6 +431,47 @@ body[data-mode=pip] .agent-row{cursor:default}
 .studio-followup textarea{width:100%;font-size:12px}
 .studio-followup .row{flex-wrap:wrap}
 @media(max-width:600px){.studio-head-actions{align-items:flex-start}.studio-chat-actions{justify-content:flex-start}.studio-event{grid-template-columns:1fr auto}.studio-event time{grid-column:1/-1}.studio-prompt{max-width:100%}#shell[data-view=workbench] .wb-cell-tabs{gap:10px;flex-wrap:wrap}}
+
+/* Native Studio: desktop workspace, not a dashboard of status cards. */
+body[data-studio=true] main{max-width:none;padding:0}
+body[data-studio=true] .brandbar{padding:10px 12px;gap:8px}
+body[data-studio=true] .brandcopy h1{font-size:14px}
+body[data-studio=true] #shell[data-view=workbench]{padding:0}
+body[data-studio=true] #shell[data-view=workbench] #navigation{margin:0;padding:4px 10px;gap:8px}
+#shell[data-view=workbench] .studio-workspace{grid-template-columns:244px minmax(0,1fr);gap:0;min-height:520px}
+#shell[data-view=workbench] .studio-workspace[data-inspector=true]{grid-template-columns:244px minmax(0,1fr) 300px}
+#shell[data-view=workbench] .studio-workspace .wb-shelf{background:var(--subtle);position:static;align-self:stretch;border-right:1px solid var(--line);padding:10px 8px;display:flex;flex-direction:column;min-width:0}
+.studio-workspace .wb-shelf-heading{padding:4px 6px}
+.studio-workspace .wb-shelf-heading h3,.studio-agent-heading h3{font-size:12px}
+.studio-mission-tree{padding:4px 0 12px;border-bottom:1px solid var(--line)}
+.studio-project-group{padding:6px 0}
+.studio-project-group>.row{padding:4px 6px;gap:6px;flex-wrap:nowrap;font-size:12px}
+.studio-project-group>.row strong{min-width:0;overflow-wrap:anywhere}
+.studio-mission-row{display:block;width:100%;border:0;background:transparent;text-align:left;padding:6px 8px 6px 24px;font-size:12px;line-height:1.4;min-height:28px}
+.studio-mission-row[aria-current=true]{opacity:1;background:var(--hover);font-weight:600;cursor:default}
+.studio-agent-heading{padding:12px 6px 8px}
+.studio-agent-heading .muted{font-size:11px}
+.studio-workspace .wb-row{min-height:36px;padding:7px 6px}
+.studio-workspace .wb-row-title{font-size:12px;font-weight:550}
+.studio-workspace .wb-row-state{font-size:11px}
+.studio-workspace .wb-list{margin-top:5px}
+.studio-shelf-footer{border-top:1px solid var(--line);margin-top:auto;padding:12px 6px 4px;display:grid;gap:4px}
+.studio-shelf-footer button{justify-content:flex-start;padding:4px 0;font-size:12px}
+.studio-shelf-footer .muted{font-size:10px}
+#shell[data-view=workbench] .studio-workspace .wb-toolbar{padding:8px 12px;border-bottom:1px solid var(--line);min-height:42px}
+.studio-workspace .wb-toolbar .grow{display:flex;align-items:center;gap:8px}
+.studio-workspace .wb-toolbar .grow strong{font-size:12px}
+.studio-workspace .wb-tabbar{border-bottom:1px solid var(--line);padding:0 6px;gap:0;overflow-x:auto;flex-wrap:nowrap}
+.studio-workspace .wb-tab{border:0;border-right:1px solid var(--line);border-radius:0;flex:none}
+.studio-workspace .wb-tab button{font-size:12px;max-width:210px}
+#shell[data-view=workbench] .studio-workspace .wb-cell-head{padding:16px 20px 10px}
+#shell[data-view=workbench] .studio-workspace .wb-cell-head h2{font-size:17px}
+#shell[data-view=workbench] .studio-workspace .wb-cell-tabs{padding:0 20px;gap:16px}
+#shell[data-view=workbench] .studio-workspace .wb-cell-body{padding:20px}
+.studio-workspace .wb-event{border-left:0;margin:0;padding:8px 0}
+body[data-mode=fullscreen][data-studio=true] .studio-workspace{min-height:calc(100vh - 100px)}
+@media(max-width:1199px){#shell[data-view=workbench] .studio-workspace[data-inspector=true]{grid-template-columns:216px minmax(0,1fr)}#shell[data-view=workbench] .studio-workspace{grid-template-columns:216px minmax(0,1fr)}}
+@media(max-width:760px){#shell[data-view=workbench] .studio-workspace,#shell[data-view=workbench] .studio-workspace[data-inspector=true]{grid-template-columns:minmax(0,1fr)}#shell[data-view=workbench] .studio-workspace .wb-shelf{border-right:0;border-bottom:1px solid var(--line)}.studio-mission-tree{max-height:160px;overflow:auto}.studio-workspace .wb-list{max-height:150px}.studio-shelf-footer{margin-top:8px}#shell[data-view=workbench] .studio-workspace .wb-cell-head,#shell[data-view=workbench] .studio-workspace .wb-cell-body{padding:12px}#shell[data-view=workbench] .studio-workspace .wb-cell-tabs{padding:0 12px;gap:12px}.studio-workspace .wb-toolbar{flex-wrap:wrap}}
 </style>
 </head>
 <body>
