@@ -43,6 +43,7 @@ await page.locator(".workspace-line").filter({hasText:"Evidence comparison"}).cl
 assert.equal(await evidence.inputValue(),"Unsent evidence draft");
 // Quick actions search by workspace title and support keyboard selection.
 await page.keyboard.press("Control+k");
+assert.equal(await page.getByLabel("Search commands").evaluate(el=>el===document.activeElement),true);
 await page.getByLabel("Search commands").fill("Interview experience");
 assert.equal(await page.locator(".quick:not([hidden])").count(),1);
 await page.keyboard.press("Enter");
@@ -53,6 +54,17 @@ await evidence.fill("");
 assert.ok(await b("Publish team note").isDisabled());
 await page.locator(".tool-disclosure summary").click();
 assert.equal(await page.locator(".tool-disclosure").getAttribute("open"),"");
+await page.setViewportSize({width:1440,height:500});
+const reading=page.locator(".cellbody");
+const scroll=await reading.evaluate(el=>{el.scrollTop=100;return el.scrollTop;});
+assert.ok(scroll>0,"Expanded activity must be scrollable in a short window");
+await b("Changes").click();
+assert.equal(await reading.evaluate(el=>el.scrollTop),scroll);
+await page.locator(".workspace-line").filter({hasText:"Interview experience"}).click();
+await page.locator(".workspace-line").filter({hasText:"Evidence comparison"}).click();
+assert.equal(await reading.evaluate(el=>el.scrollTop),scroll);
+await b("Overview").click();
+await page.setViewportSize({width:1440,height:940});
 await page.getByLabel("Note for Engineer").fill("Check the comparison screen with keyboard navigation.");
 await page.getByLabel("Note for Engineer").press("Control+Enter");
 assert.equal(await page.getByLabel("Note for Engineer").inputValue(),"");
