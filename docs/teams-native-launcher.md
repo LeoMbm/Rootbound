@@ -56,3 +56,15 @@ The Control Center is organized into four primary areas: Agents (search, status 
 Agent rows and filter inputs retain their DOM identity across ordinary dashboard updates. Navigation and summary counts update independently. Open evidence/profile editors retain their draft values; permission revocation clears affected data. The board is a read-only status representation, not a drag-and-drop mechanism for changing task state. Existing approval, integration, recovery, model choice, and native messaging semantics remain unchanged.
 
 The Chromium suite includes 1360px, 820px, 390px and 320px widths, both themes, list/board filters, stable row identity on delta refresh, responsive inspector navigation, and screenshots of the agent, inbox, library, launcher and mini views. CI publishes screenshots as the rootbound-studio-visuals artifact. This validates the widget in a simulated MCP host; actual ChatGPT Desktop rendering remains a separate acceptance check.
+
+
+## Live Workbench (first integration)
+
+Open **Agents → Workbench** in the existing Teams Control Center. This is the live implementation of the graphite V2.2 design study; the standalone design-lab HTML remains a simulation and the original list/board is still available through Agents.
+
+- Workspace search, task tabs, activity/result/file evidence views and comparison panes are populated from the authorized team dashboard and task inspection. No private ChatGPT transcript, arbitrary project file browser, or model-thinking telemetry is exposed. Activity is bounded to the recent observed team events.
+- The active task shares the existing inspector and its evidence verification, assignment, blocker, review and integration actions. The comparison pane retrieves authorized task detail separately; open it as the active workspace to perform reviews and inspect changes.
+- Team notes use the actual team.messages tool, with the task title as context. They are shared with the team, not privately sent to an agent, and do not wake inactive conversations. Drafts are local to the current widget session, independent by task, not persisted on disk. On an ambiguous publication failure the draft remains; check the shared event log before retrying.
+- Search keyboard shortcut is Ctrl/Cmd+K; Ctrl/Cmd+Enter publishes a note. Split panes stack at compact widths. The host chooses the color scheme; the widget does not impersonate a desktop host.
+- The launch button routes through the existing native invitation queue and preserves the exact claim and launchId protections. Existing Inbox, Review, Library and Resources remain available. No backend contract changes or autonomous model execution.
+- Browser tests exercise the real SQLite-backed fixtures through the MCP host bridge, including task switching, note publication, evidence verification, comparison, and revoked workspace access. Live ChatGPT Desktop/Web capability and rendering still need a separate acceptance check.

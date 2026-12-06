@@ -20,6 +20,7 @@
   const primaryViews=[["overview","Agents","agents"],["inbox","Inbox","inbox"],["review","Review","review"],["library","Library","library"]];
   const secondaryViews=[["members","Members","agents"],["activity","Activity","activity"],["dependencies","Dependencies","graph"],["resources","Resources","settings"],["lab","Launcher Lab","lab"]];
   let agentLayout="list",agentFilter="all",agentQuery="",agentUi=null,renderedView=null,renderedTeam=null,navRole=null,viewSignature=null,deferredRender=false;
+  let workbench=null,wbTabs=[],wbDrafts=new Map(),wbViews=new Map(),wbScroll=new Map(),wbSplit=false,wbInspector=true,wbSide="overview",wbQuery="",wbSecond=null,wbSecondary=null,wbSecondaryRequest=null,wbEpoch=0;
   const iconPaths={
     agents:"M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2 M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8 M22 21v-2a4 4 0 0 0-3-3.87 M16 3.13a4 4 0 0 1 0 7.75",
     inbox:"M4 4h16l2 11v5H2v-5L4 4 M2 15h6l2 3h4l2-3h6",
@@ -43,6 +44,7 @@
   function textOf(node,value){value=String(value??"");if(node.textContent!==value)node.textContent=value;}
   function show(node,visible){if(node.hidden===visible)node.hidden=!visible;}
   function go(view){
+    if(tab==="workbench"&&workbench){for(const cell of [workbench.first,workbench.second])if(cell.scrollKey)wbScroll.set(cell.scrollKey,cell.body.scrollTop);}
     tab=view;form=null;libraryForm=null;selected=null;detail=null;gitInfo=null;filePreview=null;
     if(view==="activity")newEvents=0;
     render(true);
@@ -59,7 +61,7 @@
         }
       }
     }
-    const current=view==="invites"?"overview":view;
+    const current=["invites","workbench"].includes(view)?"overview":view;
     const counts={inbox:inboxEntries().length,review:data.tasks.filter(t=>t.state==="submitted").length,activity:newEvents};
     for(const b of [...$("tabs").children,...$("secondary").children]){
       const key=b.dataset.view,isCurrent=key===current;
@@ -125,8 +127,9 @@
       payload={...data,...sections,tasks:taskOrder?taskOrder.map(id=>tasks.get(id)).filter(Boolean):[...tasks.values()],versions:payload.versions,events:payload.events,nextCursor:payload.nextCursor,hasMore:payload.hasMore,at:payload.at};
       if(!changes&&!payload.events?.length){data=payload;connection();if(deferredRender)render(false);return;}
     }
-    if(!payload?.team){agentQuery="";agentFilter="all";agentUi=null;renderedView=null;renderedTeam=null;data=payload;events=[];cursor=0;selected=null;detail=null;libraryData=null;libraryForm=null;libraryProfile=null;libraryError="";launchSelection.clear();launchRecovery=null;launchNote="";cancelSelection=null;stopQueueConfirm=false;render(true);return;}
+    if(!payload?.team){resetWorkbench();agentQuery="";agentFilter="all";agentUi=null;renderedView=null;renderedTeam=null;data=payload;events=[];cursor=0;selected=null;detail=null;libraryData=null;libraryForm=null;libraryProfile=null;libraryError="";launchSelection.clear();launchRecovery=null;launchNote="";cancelSelection=null;stopQueueConfirm=false;render(true);return;}
     const changed=data?.team?.id!==payload.team.id;
+    if(changed){resetWorkbench();}
     if(changed||reset){agentQuery="";agentFilter="all";agentUi=null;renderedView=null;renderedTeam=null;launchSelection.clear();cancelSelection=null;launchNote="";launchRecovery=null;pauseLaunch=false;stopQueueConfirm=false;libraryData=null;libraryForm=null;libraryProfile=null;libraryError="";events=[];cursor=0;selected=null;detail=null;gitInfo=null;filePreview=null;scanInfo=null;performanceInfo=null;form=null;newEvents=0;}
     data={...payload,tasks:payload.tasks||[],members:payload.members||[]};
     const known=new Set(events.map(e=>e.seq));
@@ -150,7 +153,7 @@
         ingest(result);more=result.hasMore;
       }
       failures=0;notice();
-    }catch(e){failures++;notice("Refresh failed: "+e.message+". Last successful snapshot retained.");if(/session|metadata|authoriz|join the team/i.test(e.message)){paused=true;detail=null;gitInfo=null;scanInfo=null;performanceInfo=null;if(/authoriz|join the team/i.test(e.message)){data=null;events=[];cursor=0;selected=null;detail=null;form=null;libraryData=null;libraryForm=null;filePreview=null;agentUi=null;renderedView=null;renderedTeam=null;$("body").replaceChildren(empty("Team access unavailable. Reopen from ChatGPT."));$("metrics").hidden=true;$("navigation").hidden=true;$("shell").dataset.noTeam="true";}}}
+    }catch(e){failures++;notice("Refresh failed: "+e.message+". Last successful snapshot retained.");if(/session|metadata|authoriz|join the team/i.test(e.message)){paused=true;detail=null;gitInfo=null;scanInfo=null;performanceInfo=null;if(/authoriz|join the team/i.test(e.message)){resetWorkbench();data=null;events=[];cursor=0;selected=null;detail=null;form=null;libraryData=null;libraryForm=null;filePreview=null;agentUi=null;renderedView=null;renderedTeam=null;$("body").replaceChildren(empty("Team access unavailable. Reopen from ChatGPT."));$("metrics").hidden=true;$("navigation").hidden=true;$("shell").dataset.noTeam="true";delete $("shell").dataset.view;}}}
     finally{busy=false;connection();if(refreshQueued){refreshQueued=false;queueMicrotask(()=>refresh(true));}else schedule();}
   }
   const provisioning=t=>t.state==="pending"?t.provisioning:null;
@@ -269,7 +272,7 @@
     const header=box("page-head"),copy=group(el("h2",review?"Review":"Agents"),muted(review?"Check submitted work and acceptance criteria before integrating.":"Follow tasks, launch workers and inspect their observed activity."));
     header.append(copy);
     let launch=null;
-    if(!review&&data.team.role==="leader"){launch=btn("Launch agents",()=>go("invites"),"primary");header.append(launch);}
+    if(!review){header.append(btn("Workbench",()=>go("workbench")));if(data.team.role==="leader"){launch=btn("Launch agents",()=>go("invites"),"primary");header.append(launch);}}
     const mainpane=box("agent-mainpane",header),toolsBar=box("agent-tools");
     const search=el("input");search.type="search";search.placeholder="Search tasks or agents";search.value=agentQuery;search.setAttribute("aria-label","Search tasks or agents");
     search.addEventListener("input",()=>{agentQuery=search.value;paintAgentRows();});
@@ -345,6 +348,163 @@
       if(agentUi.templateKey!==key){agentUi.templateKey=key;agentUi.templateHost.replaceChildren(...(key?[formView()]:[]));}
     }
   }
+  // Live Workbench: uses the same authoritative dashboard, task detail,
+  // review actions and message transport as the existing Control Center.
+  function resetWorkbench(){
+    wbEpoch++;workbench=null;wbTabs=[];wbDrafts.clear();wbViews.clear();wbScroll.clear();wbSplit=false;wbInspector=true;wbSide="overview";wbQuery="";wbSecond=null;wbSecondary=null;wbSecondaryRequest=null;
+  }
+  function wbTask(id){return data?.tasks.find(t=>t.id===id);}
+  function wbAllowed(id){const t=wbTask(id);return !!t&&t.workspaceAuthorized!==false;}
+  function wbOpen(id){
+    if(!wbTask(id))return;
+    if(!wbTabs.includes(id))wbTabs.push(id);
+    if(selected!==id){selected=id;detail=null;gitInfo=null;filePreview=null;form=null;wbSide="overview";}
+    paintWorkbench(true);void refresh(true);
+  }
+  function wbClose(id){
+    wbTabs=wbTabs.filter(x=>x!==id);
+    if(wbSecond===id){wbSecond=null;wbSecondary=null;}
+    if(selected===id){selected=null;detail=null;gitInfo=null;filePreview=null;form=null;if(wbTabs.length){wbOpen(wbTabs.at(-1));return;}}
+    paintWorkbench(true);
+  }
+  function wbView(id,view){wbViews.set(id,view);paintWorkbench(true);}
+  function wbEvent(e){
+    const b=e.body||{},label=e.kind==="operation"?(b.label||b.tool||"Tool operation")+" · "+(b.outcome||"observed"):activityLabel(e);
+    return box("wb-event",el("time",time(e.created),"muted mono"),group(el("strong",label),muted([e.name,b.file,b.durationMs!=null?b.durationMs+" ms":null,b.exitCode!=null?"exit "+b.exitCode:null,b.note,b.message].filter(Boolean).join(" · "))));
+  }
+  function wbReading(t,d,view,secondary=false){
+    const reading=box("wb-reading");
+    if(t.workspaceAuthorized===false){reading.append(empty("Workspace access revoked."));return reading;}
+    if(!d||d.id!==t.id){reading.append(empty(secondary&&wbSecondary?.error?wbSecondary.error:"Loading task details…"));if(secondary&&wbSecondary?.error)reading.append(btn("Retry comparison",()=>{wbSecondary=null;paintWorkbench(true);}));return reading;}
+    const report=box("wb-report",box("wb-author",glyph("bot"),group(el("strong",t.owner||t.assignee||"Unassigned"),muted("Agent submission"))));
+    if(d.result)report.append(el("p",d.result,"wb-result"));else report.append(muted("No submission has been reported."));
+    if(view==="result"){reading.append(report);if(d.review)reading.append(box("wb-review",el("h3","Coordinator review"),el("p",d.review,"wb-result")));return reading;}
+    if(view==="files"){
+      reading.append(el("h3","File evidence"),muted("Review actual changes through the authorized task inspector. Rootbound does not invent a diff or expose arbitrary project files."));
+      if(secondary)reading.append(btn("Open as active",()=>wbOpen(t.id)));
+      else reading.append(btn("Inspect changes",()=>{wbInspector=true;wbSide="changes";paintWorkbench(true);if(matchMedia("(max-width:760px)").matches)workbench.rail.scrollIntoView({block:"start"});}));
+      return reading;
+    }
+    reading.append(box("wb-brief",box("wb-author",el("span","C","wb-avatar"),group(el("strong","Coordinator"),muted("Task brief"))),el("p",d.brief,"wb-result")),report);
+    if(t.blocker)reading.append(box("wb-attention",el("strong","Needs clarification"),el("p",t.blocker)));
+    if(t.state==="submitted")reading.append(box("wb-attention",el("strong","Submission needs review"),muted("Verify the evidence before accepting the work."),btn("Review evidence",()=>{wbOpen(t.id);wbInspector=true;wbSide="overview";paintWorkbench(true);if(matchMedia("(max-width:760px)").matches)workbench.rail.scrollIntoView({block:"start"});})));
+    const taskEvents=events.filter(e=>e.body?.taskId===t.id).slice(-40).reverse();
+    const disclosure=el("details",null,"wb-events");disclosure.append(el("summary",taskEvents.length+" recorded task events"),muted("Recent observed operations · not a model transcript"));
+    for(const e of taskEvents)disclosure.append(wbEvent(e));
+    if(!taskEvents.length)disclosure.append(empty("No recent task events."));
+    disclosure.open=wbViews.get(t.id+":events")===true;disclosure.addEventListener("toggle",()=>wbViews.set(t.id+":events",disclosure.open));
+    reading.append(disclosure);
+    const messages=events.filter(e=>["message","memory"].includes(e.kind)).slice(-8).reverse();
+    const shared=el("details",null,"wb-events");shared.append(el("summary","Recent team messages & notes"),muted("Shared team log · not private agent chat"));
+    for(const e of messages)shared.append(box("wb-event",el("time",time(e.created),"muted mono"),group(el("strong",e.name),el("p",e.body?.text||e.body?.note||""))));
+    if(!messages.length)shared.append(empty("No recent team messages."));
+    shared.open=wbViews.get(t.id+":messages")===true;shared.addEventListener("toggle",()=>wbViews.set(t.id+":messages",shared.open));reading.append(shared);
+    return reading;
+  }
+  function wbSecondaryLoad(t){
+    if(!t||!wbAllowed(t.id)||!data?.team||!(ready||legacy))return;
+    const teamId=data.team.id,epoch=wbEpoch,id=t.id;
+    const key=JSON.stringify([id,t.state,t.progress,t.lastActivity,t.blocker,t.workspaceAuthorized]);
+    if(wbSecondary?.key===key||wbSecondaryRequest?.key===key)return;
+    const token={key,id};wbSecondaryRequest=token;wbSecondary=null;
+    call("team.inspect",{teamId,taskId:id}).then(d=>{
+      if(wbSecondaryRequest!==token||wbEpoch!==epoch||data?.team?.id!==teamId||wbSecond!==id||!wbAllowed(id))return;
+      wbSecondary=d?.id===id?{key,id,detail:d}:{key,id,error:"Task detail was unavailable."};
+    }).catch(e=>{if(wbSecondaryRequest===token&&wbEpoch===epoch&&data?.team?.id===teamId&&wbSecond===id&&wbAllowed(id))wbSecondary={key,id,error:"Cannot load comparison: "+e.message};}).finally(()=>{
+      if(wbSecondaryRequest===token){wbSecondaryRequest=null;if(tab==="workbench"&&workbench?.root.isConnected)paintWorkbench();}
+    });
+  }
+  function wbCell(secondary=false){
+    const root=box("wb-cell"),head=box("wb-cell-head"),tabs=box("wb-cell-tabs"),body=box("wb-cell-body");
+    const composer=box("wb-composer"),input=el("textarea");input.rows=2;input.maxLength=7600;input.placeholder="Leave a team note…";input.setAttribute("aria-label",secondary?"Comparison team note":"Workbench team note");
+    const send=btn("Publish note",async()=>{
+      const id=cell.id,teamId=data?.team?.id,epoch=wbEpoch,draft=input.value,task=wbTask(id);
+      if(!task||!wbAllowed(id)||!draft.trim()||writing||cell.sending||!(ready||legacy))return;
+      cell.sending=true;send.disabled=true;
+      try{
+        const receipt=await call("team.messages",{teamId,text:"["+task.title+"] "+draft.trim()});
+        if(receipt?.published!==true)throw new Error("Missing publication acknowledgement");
+        if(wbEpoch!==epoch||data?.team?.id!==teamId||!wbAllowed(id))return;
+        if(wbDrafts.get(id)===draft)wbDrafts.delete(id);
+        if(cell.id===id&&input.value===draft)input.value="";
+        notice();void refresh(true);
+      }catch(e){if(wbEpoch===epoch&&data?.team?.id===teamId)notice("Note not confirmed: "+e.message);}
+      finally{cell.sending=false;if(workbench?.root.isConnected)paintWorkbench();}
+    },"primary");
+    const cell={root,head,tabs,body,composer,input,send,id:null,key:null,sending:false};
+    input.addEventListener("input",()=>{if(cell.id)wbDrafts.set(cell.id,input.value);send.disabled=!input.value.trim()||cell.sending||writing||!wbAllowed(cell.id);});
+    input.addEventListener("keydown",e=>{if(e.key==="Enter"&&(e.metaKey||e.ctrlKey)){e.preventDefault();send.click();}});
+    composer.append(input,box("wb-composer-actions",muted("Shared with team · Ctrl/⌘ Enter"),send));
+    root.append(head,tabs,body,composer);return cell;
+  }
+  function wbPaintCell(cell,t,d,secondary=false){
+    if(!t){if(cell.id&&cell.scrollKey)wbScroll.set(cell.scrollKey,cell.body.scrollTop);cell.id=null;cell.key=null;cell.headKey=null;cell.tabKey=null;cell.input.value="";cell.head.replaceChildren();cell.tabs.replaceChildren();cell.body.replaceChildren(empty("Select a task from the workspace list."));show(cell.composer,false);return;}
+    const id=t.id,view=wbViews.get(id)||"activity",scrollKey=id+":"+view+(secondary?":comparison":"");
+    if(cell.scrollKey!==scrollKey&&cell.scrollKey)wbScroll.set(cell.scrollKey,cell.body.scrollTop);
+    if(cell.id!==id){cell.id=id;cell.input.value=wbDrafts.get(id)||"";cell.key=null;}
+    const headKey=JSON.stringify([id,t.title,t.owner,t.assignee,t.mode,compactState(t)]);
+    if(cell.headKey!==headKey){cell.headKey=headKey;cell.head.replaceChildren(box("wb-author",glyph("bot"),group(el("h2",t.title),muted([t.owner||t.assignee||"Unassigned",t.mode==="readonly"?"Read-only":"Isolated workspace"].join(" · ")))),el("span",compactState(t)[0],"status "+compactState(t)[1]));}
+    if(cell.tabKey!==id+":"+view){cell.tabKey=id+":"+view;cell.tabs.replaceChildren(...[["activity","Activity"],["result","Result"],["files","Files"]].map(([key,label])=>{const b=btn(label,()=>wbView(id,key),"ghost");b.setAttribute("aria-pressed",String(key===view));return b;}));}
+    const relevant=events.filter(e=>e.body?.taskId===id||["message","memory"].includes(e.kind)).map(e=>e.seq);
+    const key=JSON.stringify([id,view,d,t.state,t.blocker,t.workspaceAuthorized,relevant,secondary?wbSecondary?.error:null]);
+    if(cell.key!==key){const same=cell.scrollKey===scrollKey;const top=same?cell.body.scrollTop:(wbScroll.get(scrollKey)||0);cell.body.replaceChildren(wbReading(t,d,view,secondary));cell.body.scrollTop=top;cell.key=key;cell.scrollKey=scrollKey;}
+    if(!wbAllowed(id))cell.input.value="";
+    show(cell.composer,wbAllowed(id));cell.input.disabled=!wbAllowed(id);cell.send.disabled=!cell.input.value.trim()||cell.sending||writing||!(ready||legacy)||!wbAllowed(id);
+  }
+  function uiFirstWorkspace(){workbench?.list.querySelector("button")?.click();}
+  function makeWorkbench(){
+    const root=box("wb-layout"),shelf=box("wb-shelf"),search=el("input"),list=box("wb-list"),center=box("wb-center"),tabbar=box("wb-tabbar"),editors=box("wb-editors"),rail=box("wb-rail");
+    search.type="search";search.placeholder="Search workspaces";search.setAttribute("aria-label","Search workspaces");search.value=wbQuery;search.addEventListener("input",()=>{wbQuery=search.value;paintWorkbench();});search.addEventListener("keydown",e=>{if(e.key==="Enter"){e.preventDefault();uiFirstWorkspace();}});
+    shelf.append(box("wb-shelf-heading",el("h3","Workspaces"),btn("Agents",()=>go("overview"),"ghost")),box("search-wrap",glyph("search"),search),muted(data.team.name),list);
+    const split=btn("Split workspace",()=>{wbSplit=!wbSplit;paintWorkbench(true);},"ghost"),inspect=btn("Toggle inspector",()=>{wbInspector=!wbInspector;paintWorkbench(true);},"ghost");
+    const actions=box("wb-toolbar",group(el("strong","Agent Workbench"),muted("Live team state")),split,inspect);
+    if(data.team.role==="leader")actions.append(btn("Launch agents",()=>go("invites"),"primary"));
+    const first=wbCell(),second=wbCell(true),secondSelect=el("select");secondSelect.setAttribute("aria-label","Comparison workspace");secondSelect.addEventListener("change",()=>{wbSecond=secondSelect.value||null;wbSecondary=null;wbSecondaryRequest=null;paintWorkbench(true);});
+    const secondWrap=box("wb-comparison",secondSelect,second.root);editors.append(first.root,secondWrap);center.append(actions,tabbar,editors);
+    rail.setAttribute("aria-label","Workbench inspector");root.append(shelf,center,rail);
+    workbench={root,shelf,search,list,center,tabbar,editors,rail,first,second,secondSelect,secondWrap,split,inspect,rows:new Map(),tabKey:null,railKey:null};
+    return root;
+  }
+  function paintWorkbench(force=false){
+    const ui=workbench;if(!ui||!data?.team||!ui.root.isConnected)return;
+    const tasks=data.tasks,ids=new Set(tasks.map(t=>t.id));wbTabs=wbTabs.filter(id=>ids.has(id));
+    for(const id of [...wbDrafts.keys()])if(!wbAllowed(id))wbDrafts.delete(id);
+    if(wbSecond&&!wbAllowed(wbSecond)){wbSecondary=null;wbSecondaryRequest=null;if(ui.second.id===wbSecond){ui.second.input.value="";ui.second.body.replaceChildren(empty("Workspace access revoked."));ui.second.key=null;}}
+    for(const id of [...ui.rows.keys()])if(!ids.has(id)){ui.rows.get(id).remove();ui.rows.delete(id);}
+    if(!selected&&wbTabs.length){selected=wbTabs.at(-1);detail=null;queueMicrotask(()=>refresh(true));}
+    if(selected&&!ids.has(selected)){selected=null;detail=null;gitInfo=null;filePreview=null;form=null;}
+    if(!selected&&!wbTabs.length&&!ui.initialized&&tasks.length){selected=tasks[0].id;wbTabs=[selected];queueMicrotask(()=>refresh(true));}
+    ui.initialized=true;
+    if(selected&&!wbTabs.includes(selected))wbTabs.push(selected);
+    if(selected&&!wbAllowed(selected)){detail=null;gitInfo=null;filePreview=null;form=null;}
+    const q=wbQuery.trim().toLocaleLowerCase(),visible=tasks.filter(t=>[t.title,t.owner,t.assignee,t.agentProfile?.name].filter(Boolean).join(" ").toLocaleLowerCase().includes(q));
+    for(const t of visible){
+      let b=ui.rows.get(t.id);if(!b){b=btn("",()=>wbOpen(t.id),"wb-row");b.append(glyph("bot"),el("span","","grow"),el("span","","status"));ui.rows.set(t.id,b);}
+      textOf(b.children[1],t.title);const [label,color]=compactState(t);textOf(b.lastChild,"");b.lastChild.className="status "+color;b.lastChild.title=label;b.setAttribute("aria-label",t.title+" · "+label);b.setAttribute("aria-pressed",String(t.id===selected));
+    }
+    reconcileChildren(ui.list,visible.map(t=>ui.rows.get(t.id)));
+    const tabKey=JSON.stringify(wbTabs.map(id=>[id,wbTask(id)?.title,compactState(wbTask(id)),id===selected]));
+    if(ui.tabKey!==tabKey){ui.tabKey=tabKey;ui.tabbar.replaceChildren(...wbTabs.map(id=>{const t=wbTask(id),open=btn(t.title,()=>wbOpen(id),"ghost"),close=btn("×",()=>wbClose(id),"ghost");open.setAttribute("aria-pressed",String(id===selected));close.setAttribute("aria-label","Close "+t.title);return box("wb-tab",open,close);}));}
+    ui.split.setAttribute("aria-pressed",String(wbSplit));ui.inspect.setAttribute("aria-pressed",String(wbInspector));
+    show(ui.secondWrap,wbSplit);ui.editors.dataset.split=String(wbSplit);
+    const t=wbTask(selected);wbPaintCell(ui.first,t,detail);
+    if(wbSplit){
+      const candidates=tasks.filter(x=>x.id!==selected);
+      if(!candidates.some(x=>x.id===wbSecond)){wbSecond=candidates[0]?.id||null;wbSecondary=null;wbSecondaryRequest=null;}
+      const optionsKey=JSON.stringify(candidates.map(x=>[x.id,x.title]));if(ui.optionsKey!==optionsKey){ui.optionsKey=optionsKey;ui.secondSelect.replaceChildren(...candidates.map(x=>{const o=el("option",x.title);o.value=x.id;return o;}));}
+      ui.secondSelect.value=wbSecond||"";const other=wbTask(wbSecond);if(other&&!wbAllowed(other.id)){wbSecondary=null;wbSecondaryRequest=null;}else wbSecondaryLoad(other);
+      wbPaintCell(ui.second,other,wbSecondary?.id===wbSecond?wbSecondary.detail:null,true);
+    }
+    show(ui.rail,wbInspector&&!!t);ui.root.dataset.inspector=String(wbInspector&&!!t);
+    if(!wbInspector||!t){ui.rail.replaceChildren();ui.railKey=null;return;}
+    const railKey=JSON.stringify([selected,t,detail,gitInfo,filePreview,form?.kind,wbSide,data.team.role,data.members,data.setup?.allowUiExclusions]);
+    if(!force&&form?.taskId===selected&&wbAllowed(selected))return;
+    if(force||ui.railKey!==railKey){
+      ui.railKey=railKey;const scroll=ui.rail.scrollTop,nav=box("wb-inspect-tabs");
+      for(const [key,label] of [["overview","Overview"],["changes","Changes"]]){const b=btn(label,()=>{wbSide=key;paintWorkbench(true);},"ghost");b.setAttribute("aria-pressed",String(wbSide===key));nav.append(b);}
+      ui.rail.replaceChildren(nav,inspector(wbSide));ui.rail.scrollTop=scroll;
+    }
+  }
   function membersView(){
     const n=panel("Members",muted("Team membership and last observed contact. This is not a model activity indicator."));
     for(const m of data.members){
@@ -364,7 +524,7 @@
     }
     n.append(btn("Write team message",()=>openForm({kind:"message",options:["",...data.members.filter(m=>!m.self).map(m=>m.name)]})));if(form?.kind==="message")n.append(formView());return n;
   }
-  function openForm(config){form=config;render(true);}
+  function openForm(config){form=config;if(tab==="workbench"){wbInspector=true;if(!["integrate","rollback"].includes(config.kind))wbSide="overview";}render(true);}
   async function mutate(name,args){
     if(writing)throw new Error("Another action is running");
     writing=true;clearTimeout(timer);let success=false;
@@ -413,7 +573,7 @@
     f.addEventListener("submit",submitAction);
     return f;
   }
-  function inspector(){
+  function inspector(section="all"){
     const t=data.tasks.find(x=>x.id===selected);if(!t)return panel("Task inspector",empty("Select a task to inspect its brief and evidence."));
     const [stateLabel,stateColor]=compactState(t);
     const n=panel(t.title,row(el("span",stateLabel,"status "+stateColor),muted(t.mode==="readonly"?"Read-only":"Isolated workspace")));
@@ -438,8 +598,8 @@
       }
       n.append(diagnostic);
     }
-    n.append(item(el("h3","Task brief"),el("p",d.brief,"scrolltext")));
-    if(d.agentProfile)n.append(item(el("h3","Agent profile"),muted(d.agentProfile.name+" · v"+d.agentProfile.version),el("p",d.agentProfile.instructions,"scrolltext")));
+    if(section==="all")n.append(item(el("h3","Task brief"),el("p",d.brief,"scrolltext")));
+    if(section!=="changes"&&d.agentProfile)n.append(item(el("h3","Agent profile"),muted(d.agentProfile.name+" · v"+d.agentProfile.version),el("p",d.agentProfile.instructions,"scrolltext")));
     const criteria=item(el("h3","Acceptance criteria"));
     if(!d.criteria?.length)criteria.append(empty("No explicit criteria."));
     for(const c of d.criteria||[]){
@@ -450,15 +610,15 @@
       if(leader&&["claimed","submitted"].includes(t.state)){if(c.state==="reported")add("Verify","verify");if(c.state!=="pending")add("Reopen","reopen");}
       if(actions.childNodes.length)line.append(actions);criteria.append(line);
     }
-    n.append(criteria);
-    if(d.result)n.append(item(el("h3","Submission"),el("p",d.result,"scrolltext")));
-    if(d.review)n.append(item(el("h3","Review note"),el("p",d.review,"scrolltext")));
-    if(t.workspace_kind==="files"&&t.managed?.status!=="cleaned")n.append(item(el("h3","File evidence"),muted("Managed "+(t.managed?.mode||"snapshot")+" · no Git commit required"),btn("Inspect file changes",async()=>{
-      try{const id=t.id,result=await call("team.inspect",{teamId:data.team.id,taskId:id,gitEvidence:true});if(selected===id){gitInfo=result;render(true);}}catch(e){notice(e.message);}
+    if(section!=="changes")n.append(criteria);
+    if(section==="all"&&d.result)n.append(item(el("h3","Submission"),el("p",d.result,"scrolltext")));
+    if(section!=="changes"&&d.review)n.append(item(el("h3","Review note"),el("p",d.review,"scrolltext")));
+    if(section!=="overview"&&t.workspace_kind==="files"&&t.managed?.status!=="cleaned")n.append(item(el("h3","File evidence"),muted("Managed "+(t.managed?.mode||"snapshot")+" · no Git commit required"),btn("Inspect file changes",async()=>{
+      try{const id=t.id,teamId=data.team.id,result=await call("team.inspect",{teamId,taskId:id,gitEvidence:true});if(data?.team?.id===teamId&&selected===id&&data.tasks.find(x=>x.id===id)?.workspaceAuthorized!==false){gitInfo=result;render(true);}}catch(e){notice(e.message);}
     })));
-    if(gitInfo?.id===t.id&&gitInfo.files){const plan=gitInfo.files;const review=item(el("h3","File integration preview"),muted(plan.totalChanges+" changed files · "+plan.conflicts.length+" conflicts"));
+    if(section!=="overview"&&gitInfo?.id===t.id&&gitInfo.files){const plan=gitInfo.files;const review=item(el("h3","File integration preview"),muted(plan.totalChanges+" changed files · "+plan.conflicts.length+" conflicts"));
       for(const change of plan.changes)review.append(row(group(btn(change.file,async()=>{
-        try{const id=t.id,result=await call("team.inspect",{teamId:data.team.id,taskId:id,file:change.file});if(selected===id){filePreview=result.preview;render(true);}}catch(e){notice(e.message);}
+        try{const id=t.id,teamId=data.team.id,result=await call("team.inspect",{teamId,taskId:id,file:change.file});if(data?.team?.id===teamId&&selected===id&&data.tasks.find(x=>x.id===id)?.workspaceAuthorized!==false){filePreview=result.preview;render(true);}}catch(e){notice(e.message);}
       },"link mono")),el("span",change.kind,"status "+(change.kind==="deleted"?"amber":"blue"))));
       if(filePreview&&plan.changes.some(c=>c.file===filePreview.file)){
         const view=panel(filePreview.file);
@@ -476,10 +636,10 @@
       if(leader&&t.state==="submitted"&&!t.managed?.integrated&&!plan.conflicts.length&&!plan.truncated&&plan.digest===d.submission_digest&&!d.criteria?.some(c=>c.state!=="verified"))review.append(btn("Integrate reviewed files",()=>openForm({kind:"integrate",taskId:t.id,digest:plan.digest,summary:plan.totalChanges+" files will be applied to the original project. Backups are retained."}),"primary"));
       n.append(review);
     }
-    if(t.branch)n.append(item(el("h3","Git evidence"),el("p",t.branch,"mono"),muted(d.commit_sha||"No submitted commit"),btn("Inspect committed changes",async()=>{
-      try{const id=t.id,result=await call("team.inspect",{teamId:data.team.id,taskId:id,gitEvidence:true});if(selected===id){gitInfo=result;render(true);}}catch(e){notice(e.message);}
+    if(section!=="overview"&&t.branch)n.append(item(el("h3","Git evidence"),el("p",t.branch,"mono"),muted(d.commit_sha||"No submitted commit"),btn("Inspect committed changes",async()=>{
+      try{const id=t.id,teamId=data.team.id,result=await call("team.inspect",{teamId,taskId:id,gitEvidence:true});if(data?.team?.id===teamId&&selected===id&&data.tasks.find(x=>x.id===id)?.workspaceAuthorized!==false){gitInfo=result;render(true);}}catch(e){notice(e.message);}
     })));
-    if(gitInfo?.id===t.id&&gitInfo.git)n.append(item(muted("Observed HEAD · "+gitInfo.git.head),muted(gitInfo.git.dirty?"Uncommitted changes present":"Clean at inspection"),el("pre",gitInfo.git.stats||"No committed changes","scrolltext"),el("pre",gitInfo.git.diff||"No committed diff","scrolltext"),...(gitInfo.git.diffTruncated?[muted("Diff preview truncated; inspect full diff in ChatGPT.")]:[])));
+    if(section!=="overview"&&gitInfo?.id===t.id&&gitInfo.git)n.append(item(muted("Observed HEAD · "+gitInfo.git.head),muted(gitInfo.git.dirty?"Uncommitted changes present":"Clean at inspection"),el("pre",gitInfo.git.stats||"No committed changes","scrolltext"),el("pre",gitInfo.git.diff||"No committed diff","scrolltext"),...(gitInfo.git.diffTruncated?[muted("Diff preview truncated; inspect full diff in ChatGPT.")]:[])));
     const controls=box("actions"),workers=data.members.filter(m=>!m.leader).map(m=>m.name);
     if(leader&&t.state==="pending")controls.append(btn("Assign",()=>openForm({kind:"assign",taskId:t.id,options:["",...workers]})));
     if(t.state==="claimed"&&(leader||owner)){
@@ -497,7 +657,8 @@
         if(t.managed?.integrated)controls.append(btn("Rollback integration",()=>openForm({kind:"rollback",taskId:t.id,summary:"Restore original file versions if they still match the integrated submission."})));
       }else if(t.mode==="write")n.append(muted("Acceptance requires the submitted commit already merged. No automatic merge."));
     }
-    if(controls.childNodes.length)n.append(controls);if(form?.taskId===t.id)n.append(formView());return n;
+    if(section==="changes"&&!t.branch&&t.workspace_kind!=="files")n.append(empty("No file change evidence is available for this task."));
+    if(section!=="changes"&&controls.childNodes.length)n.append(controls);if(form?.taskId===t.id)n.append(formView());return n;
   }
   function launchLabel(state){
     return ({dispatching:"Request prepared · delivery unconfirmed",sent:"Host acknowledged · waiting for worker",draft:"Draft requested · choose model and send",uncertain:"Delivery uncertain · reconcile before retry",joined:"Worker joined · claim not yet confirmed",claimed:"Worker claimed task",cancelled:"Invitation invalidated"})[state]||state;
@@ -849,7 +1010,7 @@
     connection();if(!data)return;
     textOf($("heading"),data.team?.name||"Rootbound Teams");
     show($("metrics"),!!data.team);show($("navigation"),!!data.team);
-    $("shell").dataset.noTeam=String(!data.team);
+    $("shell").dataset.noTeam=String(!data.team);if(!data.team)delete $("shell").dataset.view;
     const body=$("body");
     if(!data.team){
       agentUi=null;renderedView=null;renderedTeam=null;body.replaceChildren();
@@ -859,8 +1020,12 @@
     }
     if(tab==="tasks")tab="overview";
     const view=mode==="pip"?"overview":tab,teamId=data.team.id,isAgent=view==="overview"||view==="review";
-    updateMetrics();updateNavigation(view);
+    $("shell").dataset.view=view;updateMetrics();updateNavigation(view);
     const changed=renderedView!==view||renderedTeam!==teamId;
+    if(view==="workbench"){
+      if(changed||!workbench||!workbench.root.isConnected){body.replaceChildren(makeWorkbench());}
+      agentUi=null;renderedView=view;renderedTeam=teamId;viewSignature=null;paintWorkbench(force);return;
+    }
     if(isAgent){
       if(changed||!agentUi){body.replaceChildren(makeAgentScreen(view==="review"));}
       renderedView=view;renderedTeam=teamId;viewSignature=null;
@@ -880,6 +1045,7 @@
     if(focusText&&!changed){const same=[...body.querySelectorAll("button")].find(b=>b.textContent===focusText&&!b.disabled);same?.focus({preventScroll:true});}
   }
   $("body").addEventListener("focusout",()=>{if(deferredRender&&!form&&!libraryForm)queueMicrotask(()=>render(false));});
+  document.addEventListener("keydown",e=>{if(tab==="workbench"&&workbench?.root.isConnected&&(e.metaKey||e.ctrlKey)&&e.key.toLowerCase()==="k"){e.preventDefault();workbench.search.focus();}});
   $("teams").addEventListener("click",async()=>{
     if(writing||launching||busy)return;
     const previous=data;writing=true;clearTimeout(timer);connection();

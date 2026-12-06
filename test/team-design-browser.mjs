@@ -32,10 +32,11 @@ for(let i=1;i<=3;i++){
     if(i===3){for(const c of criteria)store.criterion(leader,teamId,tasks[i].id,c.id,"verify","Verified evidence.");store.review(leader,teamId,tasks[i].id,true,"Accepted.");}
   }
 }
+let revoked=new Set();
 const snapshot=args=>{
   const data=store.dashboard(leader,teamId,args??{});
   return dashboardDelta({...data,setup:{automatic:true,launchQueue:store.launchBatch(leader,teamId)},capacity:{configured:4},
-    tasks:data.tasks.map(t=>({...t,launch:store.launchStatus(leader,teamId,t.id),provisioning:store.provisioning(t.id)}))},args?.known);
+    detail:revoked.has(data.detail?.id)?null:data.detail,tasks:data.tasks.map(t=>({...t,workspaceAuthorized:!revoked.has(t.id),launch:store.launchStatus(leader,teamId,t.id),provisioning:store.provisioning(t.id)}))},args?.known);
 };
 let browser;
 try{
@@ -46,6 +47,9 @@ try{
     try{
       assert.equal(args.teamId,teamId);
       if(name==="team.dashboard")return {structuredContent:snapshot(args)};
+      if(name==="team.inspect"){if(revoked.has(args.taskId))throw new Error("Workspace access revoked");return {structuredContent:store.detail(leader,teamId,args.taskId)};}
+      if(name==="team.messages")return {structuredContent:store.publish(leader,teamId,"message",args.text,args.to??null)};
+      if(name==="team.control"&&args.action==="verify")return {structuredContent:store.criterion(leader,teamId,args.taskId,args.criterionId,"verify",args.note)};
       if(name==="team.library"&&args.action==="list")return {structuredContent:store.library(leader,teamId)};
       throw new Error("Unexpected tool: "+name);
     }catch(error){return {isError:true,structuredContent:{error:error.message}};}
@@ -75,6 +79,62 @@ try{
   const noOverflow=async()=>assert.equal(await ui.locator("body").evaluate(n=>n.scrollWidth<=n.clientWidth+1),true,"No horizontal page overflow");
   const assertVisibleControl=async name=>assert.ok(await control(name).isVisible(),name+" must be visible");
   await capture("01-agents-light-desktop");
+  // Live Workbench uses actual SQLite state through the existing MCP host bridge.
+  await control("Workbench").click();
+  const wb=ui.locator(".wb-layout"),first=ui.locator(".wb-editors > .wb-cell"),second=ui.locator(".wb-comparison .wb-cell");
+  await first.getByText(specs[0][1],{exact:true}).waitFor();
+  await capture("13-workbench-light-desktop");
+  const search=ui.getByLabel("Search workspaces",{exact:true});
+  await search.fill("Evidence");
+  assert.equal(await wb.locator(".wb-list button").count(),1);
+  await wb.locator(".wb-list button").click();
+  await first.getByText(specs[1][1],{exact:true}).waitFor();
+  await search.fill("");
+  const draft=ui.getByLabel("Workbench team note",{exact:true});
+  await draft.fill("Evidence draft");
+  await wb.locator(".wb-list button").filter({hasText:"Interview experience"}).click();
+  await first.getByText("Findings submitted for review.",{exact:true}).waitFor();
+  assert.equal(await draft.inputValue(),"");
+  await draft.fill("Interview draft");
+  await wb.locator(".wb-tab").getByRole("button",{name:"Evidence comparison",exact:true}).click();
+  assert.equal(await draft.inputValue(),"Evidence draft");
+  await control("Refresh").click();
+  assert.equal(await draft.inputValue(),"Evidence draft");
+  await draft.press("Control+Enter");
+  await draft.evaluate(el=>new Promise((resolve,reject)=>{const deadline=Date.now()+10000;const check=()=>{if(!el.value)return resolve();if(Date.now()>deadline)return reject(new Error("Note publication was not acknowledged"));setTimeout(check,20);};check();}));
+  assert.ok(await first.getByRole("button",{name:"Publish note",exact:true}).isDisabled());
+  assert.ok(store.events(leader,teamId).events.some(e=>e.kind==="message"&&e.body.text==="[Evidence comparison] Evidence draft"));
+  await control("Split workspace").click();
+  await ui.getByLabel("Comparison workspace",{exact:true}).selectOption(tasks[2].id);
+  await second.getByText("Findings submitted for review.",{exact:true}).waitFor();
+  assert.equal(await ui.getByLabel("Comparison team note").inputValue(),"Interview draft");
+  await first.getByRole("button",{name:"Result",exact:true}).click();
+  await first.getByText("No submission has been reported.",{exact:true}).waitFor();
+  await second.getByRole("button",{name:"Activity",exact:true}).click();
+  await second.getByText(specs[2][1],{exact:true}).waitFor();
+  await capture("14-workbench-split");
+  await noOverflow();
+  await control("Split workspace").click();
+  await wb.locator(".wb-tab").getByRole("button",{name:"Interview experience",exact:true}).click();
+  await ui.locator(".wb-rail").getByRole("button",{name:"Verify",exact:true}).first().click();
+  await ui.getByLabel("Evidence or decision note").fill("Verified from Workbench");
+  await control("Confirm").click();
+  await ui.getByText("Review: Verified from Workbench",{exact:true}).waitFor();
+  assert.equal(store.detail(leader,teamId,tasks[2].id).criteria[0].state,"verified");
+  assert.equal(await draft.inputValue(),"Interview draft");
+  revoked.add(tasks[2].id);await control("Refresh").click();
+  await first.getByText("Workspace access revoked.",{exact:true}).waitFor();
+  assert.equal(await draft.isVisible(),false);
+  revoked.clear();await control("Refresh").click();
+  await first.getByText("Findings submitted for review.",{exact:true}).waitFor();
+  assert.equal(await draft.inputValue(),"");
+  await page.evaluate(()=>window.setDesignTheme("dark"));
+  await ui.locator('html[data-theme="dark"]').waitFor();await capture("15-workbench-dark-desktop");
+  await page.setViewportSize({width:390,height:844});await noOverflow();await capture("16-workbench-dark-compact");
+  await page.setViewportSize({width:1360,height:940});
+  await page.evaluate(()=>window.setDesignTheme("light"));
+  await ui.locator(".wb-shelf").getByRole("button",{name:"Agents",exact:true}).click();
+  await ui.locator(".agent-list > .agent-row").first().waitFor();
   await ui.getByLabel("Search tasks or agents",{exact:true}).fill("Morgan");
   assert.equal(await ui.locator(".agent-list > .agent-row").count(),1);
   assert.ok(await control("Evidence comparison").isVisible());
