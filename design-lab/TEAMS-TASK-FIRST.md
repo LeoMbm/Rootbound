@@ -19,3 +19,7 @@ Vibe Kanban: https://github.com/BloopAI/vibe-kanban/blob/main/docs/reviewing-cod
 Firetower: see AGENT-WORKBENCH.md for the previous source review and license notes.
 
 This iteration adapts these interaction patterns, not their UI code. It intentionally retains the existing review and launch authority boundary. The browser suite tests real SQLite fixtures via the MCP bridge and captures desktop/compact screenshots. Actual ChatGPT-host visual validation is still required.
+
+## Agent Experience
+
+Document-first result with DOM-only Markdown subset (headings, emphasis, flat lists, checklists, code, tables, quotes, HTTP(S) links). No raw HTML, embedded media, or executable links. Old P0/P1/P2 labels gain paragraph breaks without rewriting content. New invitation prompts encourage structured findings and honest test limitations. Activity and team-wide Notes are separate views. Criteria and review controls sit after the report; existing review forms and authority checks remain in the details panel. Single-task reading uses the page scroll rather than a fixed nested viewport. Split view retains independent scrolling. No claim that observed activity is a conversation transcript.

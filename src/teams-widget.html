@@ -353,6 +353,63 @@ body[data-mode=pip] .agent-row{cursor:default}
 @media(min-width:1200px){.wb-layout{grid-template-columns:264px minmax(0,1fr)}.wb-layout[data-inspector=true]{grid-template-columns:264px minmax(0,1fr) 324px}}
 @media(max-width:1199px){.wb-rail{border-left:0;border-top:1px solid var(--wb-line)}}
 @media(max-width:760px){.wb-shelf{border-right:0;border-bottom:1px solid var(--wb-line)}.wb-cell-body{padding:14px}.wb-cell-head{padding:12px}.wb-cell-head h2{font-size:16px}.wb-list{max-height:200px}#shell[data-view=workbench] #navigation{gap:4px}#shell[data-view=workbench] #navigation .nav-icon{display:none}#shell[data-view=workbench] #navigation button{padding:5px 7px}}
+/* Agent Experience — document-first, flat workspace, no nested scroll in single-task mode. */
+#shell[data-view=workbench] .wb-layout{border:0;border-radius:0;overflow:visible}
+#shell[data-view=workbench] .wb-shelf{background:var(--bg);border-right:1px solid var(--line);position:sticky;top:8px;align-self:start;min-height:0;padding:8px 12px 12px 0}
+#shell[data-view=workbench] .wb-center{background:transparent;overflow:visible}
+#shell[data-view=workbench] .wb-toolbar{padding:0 12px 8px;min-height:38px}
+#shell[data-view=workbench] .wb-toolbar button{min-height:28px;font-size:12px}
+#shell[data-view=workbench] .wb-cell-head{padding:22px 32px 12px;align-items:flex-start}
+#shell[data-view=workbench] .wb-cell-head h2{font-size:21px;font-weight:650;letter-spacing:-.4px}
+#shell[data-view=workbench] .wb-cell-tabs{padding:0 32px;gap:22px}
+#shell[data-view=workbench] .wb-cell-tabs button{min-height:35px;font-size:13px;font-weight:500}
+#shell[data-view=workbench] .wb-editors:not([data-split=true])>.wb-cell{height:auto;min-height:0}
+#shell[data-view=workbench] .wb-editors:not([data-split=true])>.wb-cell>.wb-cell-body{overflow:visible;flex:initial}
+#shell[data-view=workbench] .wb-cell-body{padding:26px 32px 32px}
+#shell[data-view=workbench] .wb-reading{max-width:760px;margin:0 auto}
+#shell[data-view=workbench] .wb-report{margin:0 0 24px}
+#shell[data-view=workbench] .wb-shelf-heading{padding:2px 6px 12px}
+#shell[data-view=workbench] .wb-list{margin-top:8px}
+#shell[data-view=workbench] .wb-row{min-height:0;padding:10px 8px}
+#shell[data-view=workbench] .wb-row[aria-pressed=true]{background:var(--hover);box-shadow:inset 2px 0 var(--ink)}
+#shell[data-view=workbench] .wb-rail{background:var(--bg);position:sticky;top:8px}
+.markdown{font-size:14px;line-height:1.75;color:var(--ink);min-width:0;overflow-wrap:anywhere;white-space:normal}
+.markdown>*+*{margin-top:14px}
+.markdown p{white-space:pre-wrap}
+.markdown h2{font-size:21px;letter-spacing:-.35px;line-height:1.35}
+.markdown h3{font-size:17px;font-weight:650;line-height:1.45}
+.markdown h4,.markdown h5,.markdown h6{font-size:14px;font-weight:650}
+.markdown h2:not(:first-child),.markdown h3:not(:first-child){margin-top:28px}
+.markdown ul,.markdown ol{padding-left:22px;margin-bottom:0}
+.markdown li+li{margin-top:5px}
+.markdown code{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:.88em;background:var(--subtle);padding:2px 4px;border-radius:3px}
+.markdown pre{overflow:auto;white-space:pre;max-width:100%;margin-bottom:0;padding:14px;background:var(--subtle);border:1px solid var(--line);border-radius:6px;line-height:1.5}
+.markdown pre code{padding:0;background:transparent}
+.markdown .md-code-label{font-size:11px;color:var(--muted);font-family:ui-monospace,monospace}
+.markdown .md-code-label+pre{margin-top:4px}
+.markdown blockquote{margin-left:0;margin-right:0;border-left:2px solid var(--line);padding-left:12px;color:var(--muted);white-space:pre-wrap}
+.markdown hr{border:0;border-top:1px solid var(--line)}
+.markdown a{color:var(--accent);text-decoration:underline;text-underline-offset:2px}
+.markdown .md-table{overflow:auto;max-width:100%}
+.markdown table{border-collapse:collapse;width:100%;font-size:13px;text-align:left}
+.markdown th,.markdown td{border-bottom:1px solid var(--line);padding:8px 10px;vertical-align:top}
+.markdown th{font-weight:650;background:var(--subtle)}
+.markdown .md-priority{padding-left:12px;border-left:2px solid var(--line)}
+.markdown .md-priority strong{color:var(--ink)}
+.wb-review-actions{margin-top:32px;padding:20px 0 0;border-top:1px solid var(--wb-line);border-bottom:0}
+.wb-review-actions h3{font-size:17px}
+.wb-checks{margin:16px 0}
+.wb-check{border-top:1px solid var(--wb-line);padding:12px 0}
+.wb-check:last-child{border-bottom:1px solid var(--wb-line)}
+.wb-check>.markdown{margin:8px 0 0 18px;font-size:13px;color:var(--wb-muted)}
+.wb-check>.ghost{margin-left:18px;color:var(--ink);padding-left:0}
+.wb-note{padding:15px 0;border-bottom:1px solid var(--line)}
+.wb-note>.row{margin-bottom:8px}
+.wb-event{border-bottom:0;border-left:1px solid var(--line);margin-left:4px;padding:10px 0 10px 12px}
+.wb-composer{margin:0 32px 24px}
+@media(min-width:1200px){#shell[data-view=workbench] .wb-layout{grid-template-columns:246px minmax(0,1fr)}#shell[data-view=workbench] .wb-layout[data-inspector=true]{grid-template-columns:246px minmax(0,1fr) 324px}}
+@media(max-width:1199px){#shell[data-view=workbench] .wb-rail{position:static}}
+@media(max-width:760px){#shell[data-view=workbench] .wb-shelf{position:static;border-right:0;padding:4px 0 12px}#shell[data-view=workbench] .wb-cell-head{padding:14px 12px 10px}#shell[data-view=workbench] .wb-cell-head h2{font-size:18px}#shell[data-view=workbench] .wb-cell-tabs{padding:0 12px;gap:15px}#shell[data-view=workbench] .wb-cell-body{padding:16px 12px}#shell[data-view=workbench] .wb-composer{margin:0 12px 12px}.markdown{font-size:14px}}
 </style>
 </head>
 <body>

@@ -28,7 +28,7 @@ for(let i=1;i<=3;i++){
     store.criterion(w,teamId,tasks[i].id,criteria[0].id,"report","Compared the existing flow.");
     store.recordOperation(w,tasks[i].id,{tool:"codex.read_many",outcome:"ok",durationMs:120});
   }else{
-    store.submit(w,teamId,tasks[i].id,"Findings submitted for review.",null,null,criteria.map(c=>({criterionId:c.id,note:"Checked against the source."})));
+    store.submit(w,teamId,tasks[i].id,"Findings submitted for review.\n\n## Findings\n\n- **Clearer instructions**\n- `src/example.js`\n\n| Check | Result |\n| --- | --- |\n| Static | Done |\n\n```js\nconst safe = true;\n```\n\n[Reference](https://example.com)\n\n<img src=x onerror=alert(1)>\n\n[Unsafe](javascript:alert(1))",null,null,criteria.map(c=>({criterionId:c.id,note:"Checked against the source."})));
     if(i===3){for(const c of criteria)store.criterion(leader,teamId,tasks[i].id,c.id,"verify","Verified evidence.");store.review(leader,teamId,tasks[i].id,true,"Accepted.");}
   }
 }
@@ -91,6 +91,7 @@ try{
   // Live Workbench uses actual SQLite state through the existing MCP host bridge.
   await control("Task view").click();
   const wb=ui.locator(".wb-layout"),first=ui.locator(".wb-editors > .wb-cell"),second=ui.locator(".wb-comparison .wb-cell");
+  await wb.locator(".wb-list button").filter({hasText:specs[0][0]}).click();
   await first.getByText(specs[0][1],{exact:true}).waitFor();
   await capture("13-workbench-light-desktop");
   const search=ui.getByLabel("Find a task",{exact:true});
@@ -99,14 +100,21 @@ try{
   await wb.locator(".wb-list button").click();
   await first.getByText(specs[1][1],{exact:true}).waitFor();
   await search.fill("");
+  await first.getByRole("button",{name:"Notes",exact:true}).click();
   const draft=ui.getByLabel("Team note",{exact:true});
   await draft.fill("Evidence draft");
   await wb.locator(".wb-list button").filter({hasText:"Interview experience"}).click();
   await first.getByText("Findings submitted for review.",{exact:true}).waitFor();
+  assert.ok(await first.getByRole("heading",{name:"Findings",exact:true}).isVisible());
+  assert.equal(await first.locator(".markdown table").count(),1);
+  assert.equal(await first.locator(".markdown pre code").textContent(),"const safe = true;");
+  assert.equal(await first.locator(".markdown img").count(),0);
+  assert.equal(await first.locator(".markdown a").count(),1);
   assert.ok(await first.getByRole("button",{name:"Review evidence",exact:true}).isVisible());
   assert.ok(await first.getByRole("button",{name:"Approve",exact:true}).isDisabled());
   assert.equal(await ui.locator(".wb-rail").isVisible(),false);
   assert.equal(await ui.locator("#metrics").isVisible(),false);
+  await first.getByRole("button",{name:"Notes",exact:true}).click();
   assert.equal(await draft.inputValue(),"");
   await draft.fill("Interview draft");
   await wb.locator(".wb-list button").filter({hasText:"Evidence comparison"}).click();
@@ -119,7 +127,7 @@ try{
   assert.ok(store.events(leader,teamId).events.some(e=>e.kind==="message"&&e.body.text==="[Evidence comparison] Evidence draft"));
   await control("Split view").click();
   await ui.getByLabel("Comparison workspace",{exact:true}).selectOption(tasks[2].id);
-  await second.getByText("Findings submitted for review.",{exact:true}).waitFor();
+  await second.getByRole("button",{name:"Notes",exact:true}).click();
   assert.equal(await ui.getByLabel("Comparison team note").inputValue(),"Interview draft");
   await first.getByRole("button",{name:"Result",exact:true}).click();
   await first.getByText("No result yet.",{exact:true}).waitFor();
@@ -129,23 +137,28 @@ try{
   await noOverflow();
   await control("Split view").click();
   await wb.locator(".wb-list button").filter({hasText:"Interview experience"}).click();
+  await first.getByRole("button",{name:"Result",exact:true}).click();
   await first.getByRole("button",{name:"Review evidence",exact:true}).click();
   await ui.locator(".wb-rail").getByRole("button",{name:"Verify",exact:true}).first().click();
   await ui.getByLabel("Evidence or decision note").fill("Verified from Workbench");
   await control("Confirm").click();
   await ui.getByText("Review: Verified from Workbench",{exact:true}).waitFor();
   assert.equal(store.detail(leader,teamId,tasks[2].id).criteria[0].state,"verified");
+  await first.getByRole("button",{name:"Notes",exact:true}).click();
   assert.equal(await draft.inputValue(),"Interview draft");
   revoked.add(tasks[2].id);await control("Refresh").click();
   await first.getByText("Workspace access revoked.",{exact:true}).waitFor();
   assert.equal(await draft.isVisible(),false);
   revoked.clear();await control("Refresh").click();
+  await first.getByRole("button",{name:"Result",exact:true}).click();
   await first.getByText("Findings submitted for review.",{exact:true}).waitFor();
   assert.ok(await first.getByRole("button",{name:"Review evidence",exact:true}).isVisible());
   assert.ok(await first.getByRole("button",{name:"Approve",exact:true}).isDisabled());
 
   assert.equal(await ui.locator("#metrics").isVisible(),false);
+  await first.getByRole("button",{name:"Notes",exact:true}).click();
   assert.equal(await draft.inputValue(),"");
+  await first.getByRole("button",{name:"Result",exact:true}).click();
   await page.evaluate(()=>window.setDesignTheme("dark"));
   await ui.locator('html[data-theme="dark"]').waitFor();await capture("15-workbench-dark-desktop");
   await page.setViewportSize({width:390,height:844});await noOverflow();await capture("16-workbench-dark-compact");
