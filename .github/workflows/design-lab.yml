@@ -19,7 +19,9 @@ jobs:
           npm install --prefix "$RUNNER_TEMP/design-lab" --no-save playwright@1.51.1
           "$RUNNER_TEMP/design-lab/node_modules/.bin/playwright" install --with-deps chromium
       - name: Validate interactive designs and capture screenshots
-        run: node design-lab/test.mjs
+        run: |
+          node design-lab/test.mjs
+          node design-lab/test-workbench-v2.mjs
         env:
           ROOTBOUND_PLAYWRIGHT_PATH: ${{ runner.temp }}/design-lab/node_modules/playwright
       - name: Publish standalone prototypes and captures
