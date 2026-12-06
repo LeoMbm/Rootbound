@@ -100,4 +100,31 @@ try{
   assert.equal(migrated.active(a).id,write);
   assert.equal(migrated.detail(leader,newTeam,newTask).state,"submitted");
 }finally{migrated?.close();await rm(migrationDir,{recursive:true,force:true});}
+// Local approval persists across restart, expires, and cannot be consumed by
+// another conversation, even with the same account and request ID.
+const resumeDir=await mkdtemp(path.join(os.tmpdir(),"rootbound-team-resume-"));
+const resumeFile=path.join(resumeDir,"teams.sqlite");
+let clock=1000,rs=openTeamStore(resumeFile,{now:()=>clock});
+try{
+  const owner={scope:"resume",session:"original"},fresh={scope:"resume",session:"fresh"},foreign={scope:"foreign",session:"fresh"};
+  const teamId=rs.create(owner,{name:"Persistent",projectRef:"main",memberName:"Coordinator"}).team.id;
+  const taskId=rs.addTask(owner,teamId,{title:"Saved task",brief:"Keep",mode:"readonly"}).id;
+  const grant={connectionId:"local",projectRefs:["main"]};
+  const expired=rs.requestResume(fresh,teamId,"local");
+  clock=expired.expiresAt;
+  assert.throws(()=>rs.approveResume(expired.requestId,grant),/expired/);
+  const request=rs.requestResume(fresh,teamId,"local");
+  assert.notEqual(request.requestId,expired.requestId);
+  rs.approveResume(request.requestId,grant);
+  rs.close();rs=null;
+  rs=openTeamStore(resumeFile,{now:()=>clock});
+  assert.throws(()=>rs.resume(foreign,teamId,request.requestId,"local"),/not found/);
+  const result=rs.resume(fresh,teamId,request.requestId,"local");
+  assert.equal(result.tasks[0].id,taskId);
+  assert.equal(result.members.filter(m=>m.leader).length,1);
+  assert.throws(()=>rs.status(owner,teamId),/Join/);
+  assert.ok(rs.events(fresh,teamId).events.some(e=>e.kind==="created"&&e.name==="Coordinator"));
+  assert.ok(rs.events(fresh,teamId).events.some(e=>e.kind==="coordinator_resumed"));
+  assert.throws(()=>rs.approveResume(request.requestId,grant),/missing/);
+}finally{rs?.close();await rm(resumeDir,{recursive:true,force:true});}
 console.log("team-store: ok");

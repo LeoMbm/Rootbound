@@ -31,7 +31,7 @@ States:
 
 When the worker has joined, prefer recovering provisioning in that same conversation. If it is lost, the leader can explicitly invalidate an unclaimed joined reservation (not while the task is provisioning or the worker owns active work); the pending assignment is released, any workspace is retained, and late claims using the old launchId are refused. Existing task release, leave, handoff and review mechanisms remain applicable. To retry an unresolved attempt, explicitly invalidate it, then create a fresh invitation; the old token is rejected. Cancellation does not delete a ChatGPT conversation or stop its generation. Team dependencies, ownership, permissions and workspace cleanup are not changed by delivery acknowledgements. Existing manual joins remain supported when no active launch reservation prevents the claim.
 
-The Control Center advertises a global entrypoint through documented tool metadata. It may appear in supported host navigation. The entrypoint accepts empty arguments and lists authorized teams. It **does not impersonate a leader in a different thread**. A separate global-entrypoint session without membership cannot manage an existing team; return to its original leader chat. No raw conversation IDs are stored, and reopening an arbitrary host thread is not claimed.
+The Control Center advertises a global entrypoint through documented tool metadata. It may appear in supported host navigation. The entrypoint accepts empty arguments and lists authorized teams. It does not impersonate a leader in a different thread. A separate conversation must explicitly resume coordination using the locally approved recovery flow below. No raw conversation IDs are stored, and reopening an arbitrary host thread is not claimed.
 
 ## Future autonomous provider
 
@@ -68,3 +68,13 @@ Open **Agents → Workbench** in the existing Teams Control Center. This is the 
 - Search keyboard shortcut is Ctrl/Cmd+K; Ctrl/Cmd+Enter publishes a note. Split panes stack at compact widths. The host chooses the color scheme; the widget does not impersonate a desktop host.
 - The launch button routes through the existing native invitation queue and preserves the exact claim and launchId protections. Existing Inbox, Review, Library and Resources remain available. No backend contract changes or autonomous model execution.
 - Browser tests exercise the real SQLite-backed fixtures through the MCP host bridge, including task switching, note publication, evidence verification, comparison, and revoked workspace access. Live ChatGPT Desktop/Web capability and rendering still need a separate acceptance check.
+
+## Resume an existing named team
+
+Ask Rootbound to list teams using \`team.status\`, or find an exact name with \`team.status {teamName}\`. The name is unique within the current saved connection and ChatGPT subject. An unjoined conversation sees the matching list entry, not its private task details. Search the team list in the Control Center, then choose Resume.
+
+1. \`team.control {action:"request_resume",teamId}\` creates a request bound to this exact conversation, current coordinator, connection, and team. Requests expire after ten minutes.
+2. Run the returned \`rootbound teams approve-resume REQUEST_ID\` command yourself in your local Terminal. Do not ask a remote agent to approve its own request.
+3. Choose Open after approval, or invoke \`team.control {action:"resume",teamId,requestId}\` from the requesting chat. Then open \`team.status\` by name or ID.
+
+This transfers the single active coordinator role transactionally; the old chat loses team membership. Existing workers, task IDs, workspace grants, submissions, evidence, profiles, invitations, launch queues and historical event actors are retained. The former coordinator can request a new transfer from their old chat. Worker conversations (including those that left a team) cannot use this flow. The local operator can only approve requests on the selected saved connection with a currently trusted, granted project. The request ID is not a bearer credential; approval and the matching hashed session are both required. Concurrent coordination requests may require a retry, without repeating local approval. A name change uses \`team.control {action:"rename",teamId,name}\` and is leader-only. No schema change to existing task ownership, no new model-visible tool name, and no new project authorization is introduced.

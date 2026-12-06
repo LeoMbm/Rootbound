@@ -1014,8 +1014,34 @@
     const body=$("body");
     if(!data.team){
       agentUi=null;renderedView=null;renderedTeam=null;body.replaceChildren();
-      const n=panel("Your teams",muted("Open an existing team in its authorized conversation."));
-      for(const t of data.teams||[]){const open=btn("Open",async()=>{try{ingest(await call("team.dashboard",{teamId:t.id}),true);schedule();}catch(e){notice(e.message);}});if(t.role===null)open.disabled=true;n.append(item(row(group(el("h3",t.name),muted(t.role===null?"Open the original team conversation to manage this team":t.projectRef)),open)));}
+      const n=panel("Your teams",muted("Open by name or resume coordination in this conversation with local approval."));
+      const search=el("input");search.type="search";search.placeholder="Find a team";search.setAttribute("aria-label","Find a team");
+      const list=box("stack");n.append(search,list);
+      const draw=()=>{
+        list.replaceChildren();
+        const q=search.value.trim().toLocaleLowerCase();
+        for(const t of (data.teams||[]).filter(t=>t.name.toLocaleLowerCase().includes(q))){
+          const entry=item(row(group(el("h3",t.name),muted(t.role==="leader"?"Coordinator":t.role==="worker"?"Worker":"Resume requires approval")),btn(t.role?"Open":"Resume",async()=>{
+            if(writing)return;writing=true;connection();
+            try{
+              if(t.role){ingest(await call("team.dashboard",{teamId:t.id}),true);schedule();return;}
+              const req=await call("team.control",{teamId:t.id,action:"request_resume"});
+              if(req.alreadyCoordinator){ingest(await call("team.dashboard",{teamId:t.id}),true);schedule();return;}
+              const approval=box("form",el("strong","Approve this exact conversation on your Mac"),muted("Run this command in your own Terminal. It transfers coordination only after you confirm below; worker tasks remain unchanged."),el("pre",req.localApprovalCommand,"scrolltext"),muted("Request expires "+new Date(req.expiresAt).toLocaleTimeString()));
+              const finish=btn("Open after approval",async()=>{
+                if(writing)return;writing=true;finish.disabled=true;connection();
+                try{const result=await call("team.control",{teamId:t.id,action:"resume",requestId:req.requestId});ingest(result,true);schedule();}
+                catch(e){notice(e.message);}
+                finally{writing=false;finish.disabled=false;connection();}
+              },"primary");
+              approval.append(finish);entry.querySelector(".form")?.remove();entry.append(approval);
+            }catch(e){notice(e.message);}
+            finally{writing=false;connection();}
+          })));
+          list.append(entry);
+        }
+      };
+      search.addEventListener("input",draw);draw();
       if(!(data.teams||[]).length)n.append(empty("No teams. Ask ChatGPT to create one."));body.append(n);return;
     }
     if(tab==="tasks")tab="overview";

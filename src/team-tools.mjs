@@ -86,6 +86,7 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
   const operations=new Map();
   const claiming=new Set();
   const scans=new Set();
+  const coordinationCalls=new Map();
   async function access() {
     const current=await projectAccessProvider();
     if (!current?.enforced || !current.connectionId) throw new Error("Teams requires a saved, scoped Rootbound connection");
@@ -326,9 +327,16 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
       }finally{claiming.delete(who.session);}
   }
   function register(server) {
+    async function coordinated(who,args,ctx,fn){
+      const teamId=args.teamId;
+      if(!teamId)return fn(who,args,ctx);
+      coordinationCalls.set(teamId,(coordinationCalls.get(teamId)||0)+1);
+      try{return await fn(who,args,ctx);}
+      finally{const n=coordinationCalls.get(teamId)-1;if(n)coordinationCalls.set(teamId,n);else coordinationCalls.delete(teamId);}
+    }
     function tool(name,description,schema,fn,readOnly=false,meta=null) {
       server.registerTool(name,{...(name==="team.status"?{title:"Rootbound Teams"}:{}),description,inputSchema:schema,annotations:{readOnlyHint:readOnly,destructiveHint:!readOnly,idempotentHint:false,openWorldHint:false},...(meta?{_meta:meta}:{})},
-        (args,ctx)=>typedToolResponse(()=>measured(name==="team.dashboard"?"dashboard":name==="team.claim"||name==="team.join"&&args.claimTaskId||name==="team.control"&&args.action==="join_claim"?"provision":name==="team.inspect"&&(args.gitEvidence||args.file)||(["team.scan","team.integrate","team.submit","team.review"].includes(name)||name==="team.control"&&args.action==="submit_bundle")?"execution":"control",async()=>fn(await identity(ctx),args,ctx)),{operation:name,compactText:name==="team.dashboard"}));
+        (args,ctx)=>typedToolResponse(()=>measured(name==="team.dashboard"?"dashboard":name==="team.claim"||name==="team.join"&&args.claimTaskId||name==="team.control"&&args.action==="join_claim"?"provision":name==="team.inspect"&&(args.gitEvidence||args.file)||(["team.scan","team.integrate","team.submit","team.review"].includes(name)||name==="team.control"&&args.action==="submit_bundle")?"execution":"control",async()=>coordinated(await identity(ctx),args,ctx,fn)),{operation:name,compactText:name==="team.dashboard"}));
     }
     const obj=fields=>z.object(fields).strict();
     tool("team.create","Create a persistent model-free team for an already authorized project, optionally with up to 16 independent tasks in one transaction. The widget generates invitations; agents claim their exact task and automatic workspaces are created on demand.",obj({name:label,projectRef,memberName:label,tasks:z.array(taskSpec).max(16).default([])}),async(who,args)=>{
@@ -349,7 +357,14 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
       return {joined:true,task:await claimTask(who,{teamId,taskId:claimTaskId},ctx),workflow:workflowFor()};
     });
     server.registerResource("Rootbound Teams",uri,{title:"Rootbound Teams",mimeType:"text/html;profile=mcp-app"},async()=>({contents:[{uri,mimeType:"text/html;profile=mcp-app",text:readFileSync(new URL("./teams-widget.html",import.meta.url),"utf8").replace("/* ROOTBOUND_TEAMS_SCRIPT */",()=>readFileSync(new URL("./teams-widget.js",import.meta.url),"utf8")),_meta:{"openai/ui":{availableDisplayModes:["inline","fullscreen"],preferredDisplayMode:"inline"}}}]}));
-    tool("team.status","Discover teams or inspect a joined team's task board and members. Last seen is not model activity.",obj({teamId:ref.optional()}),async(who,{teamId})=>{
+    tool("team.status","List authorized teams, find an exact teamName, or inspect a joined team by teamId. To resume coordinator access in a new conversation use team.control request_resume, local approval, then resume. Last seen is not model activity.",obj({teamId:ref.optional(),teamName:label.optional()}),async(who,{teamId,teamName})=>{
+      if(teamId&&teamName)throw new Error("Specify teamId or teamName, not both");
+      if(teamName){
+        const current=await access(),t=teams.findByName(who,teamName);
+        if(!t||!current.projectRefs.includes(t.projectRef))throw new Error("Team not found on this connection");
+        if(!t.role)return {teams:[t],resumeRequired:true};
+        teamId=t.id;
+      }
       if(!teamId) {
         const current=await access();
         return {teams:teams.list(who).filter(t=>current.projectRefs.includes(t.projectRef))};
@@ -549,7 +564,10 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
           incomplete:items.length<tasks.length||items.some(x=>x.error||x.truncated||x.storage?.truncated)||overlaps.length>200,modelTurnStarted:false};
       }finally{scans.delete(teamId);}
     },true,interactiveMeta);
-    tool("team.control","Teams workflow and compatibility actions: join_claim (teamId, taskId, memberName, optional launchId for native invitations), search_batch (teamId, taskId, queries), publish_batch (teamId, notes, batchId), submit_bundle (teamId, taskId, result, evidence), performance (teamId), providers (teamId), provider_call (teamId, taskId, provider auto/codegraph/rtk, operation incl. symbol, query?), context_read (teamId, taskId, paths, queries, cursor?). Also report_batch/verify_batch/reopen_batch (entries), report, verify, reopen, blocker, transfer and exclude_future. No model turn or conversation launch.",z.discriminatedUnion("action",[
+    tool("team.control","Teams workflow and compatibility actions: request_resume (teamId; requires local CLI approval), resume (teamId, requestId), rename (teamId, name; coordinator only), join_claim (teamId, taskId, memberName, optional launchId for native invitations), search_batch (teamId, taskId, queries), publish_batch (teamId, notes, batchId), submit_bundle (teamId, taskId, result, evidence), performance (teamId), providers (teamId), provider_call (teamId, taskId, provider auto/codegraph/rtk, operation incl. symbol, query?), context_read (teamId, taskId, paths, queries, cursor?). Also report_batch/verify_batch/reopen_batch (entries), report, verify, reopen, blocker, transfer and exclude_future. No model turn or conversation launch.",z.discriminatedUnion("action",[
+      obj({...teamField,action:z.literal("request_resume")}),
+      obj({...teamField,action:z.literal("resume"),requestId:ref}),
+      obj({...teamField,action:z.literal("rename"),name:label}),
       obj({...teamField,action:z.literal("join_claim"),taskId:ref,memberName:label,launchId:ref.optional()}),
       obj({...teamField,action:z.literal("search_batch"),taskId:ref,queries:z.array(searchSpec).min(1).max(5)}),
       obj({...teamField,action:z.literal("publish_batch"),notes:noteBatch,batchId:batchKey}),
@@ -564,7 +582,17 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
       obj({...teamField,taskId:ref,action:z.literal("transfer"),memberName:label,note:body}),
       obj({...teamField,taskId:ref,action:z.literal("exclude_future"),relative:z.string().min(1).max(4096),confirmed:z.literal(true)}),
     ]),async(who,args,ctx)=>{
-      await dashboardAccess(who,args.teamId);
+      const currentAccess=await dashboardAccess(who,args.teamId);
+      if(args.action==="request_resume"){
+        const request=teams.requestResume(who,args.teamId,currentAccess.connectionId);
+        return {...request,...(request.requestId?{localApprovalCommand:"rootbound teams approve-resume "+request.requestId}:{})};
+      }
+      if(args.action==="resume"){
+        if((coordinationCalls.get(args.teamId)||0)>1)throw new Error("A team coordination request is still in progress; retry after it completes");
+        teams.resume(who,args.teamId,args.requestId,currentAccess.connectionId);
+        return dashboard(who,args.teamId);
+      }
+      if(args.action==="rename"){teams.rename(who,args.teamId,args.name);return dashboard(who,args.teamId);}
       if(args.action==="join_claim"){
         if(args.launchId){
           teams.joinLaunch(who,args.teamId,args.taskId,args.launchId);

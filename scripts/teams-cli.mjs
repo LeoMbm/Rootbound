@@ -19,6 +19,13 @@ try{
   const access=await createRuntimeProjectAccessProvider({store,paths})();
   if(!access.enforced||!access.connectionId)throw new Error("Select a saved scoped Rootbound connection first");
   if(action==="status")console.log(JSON.stringify({connection:access.connectionId,policies:teams.workspacePolicies(access.connectionId).map(p=>({...p,workspaces:teams.managedWorkspaces(access.connectionId,p.projectRef).map(r=>({taskId:r.taskId,root:r.root,status:r.status,mode:r.mode,integration:r.integration?.status??null}))}))},null,2));
+  else if(action==="approve-resume"){
+    if(!/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(input)||flags.length)throw new Error("Usage: rootbound teams approve-resume REQUEST_ID");
+    if(!process.stdin.isTTY||!process.stdout.isTTY)throw new Error("Approve from your own interactive Terminal, not a buffered remote command");
+    const trusted=new Set(store.listProjects().filter(p=>p.trusted).map(p=>p.projectRef));
+    const result=teams.approveResume(input,{connectionId:access.connectionId,projectRefs:access.projectRefs.filter(ref=>trusted.has(ref))});
+    console.log(JSON.stringify({...result,next:"Return to the requesting chat and complete the resume. No tasks or project grants were changed."},null,2));
+  }
   else if(action==="enable"){
     const options={};
     const exclude=[];
@@ -51,6 +58,6 @@ try{
     const cpaths=resolveConnectionPaths({paths,connection});
     for(const record of teams.managedWorkspaces(access.connectionId,ref))await revokeConnectionProjectAccess({paths:cpaths,projectRef:record.workspaceRef});
     console.log("Automatic provisioning and integration disabled; managed workspace connection grants revoked. Files, journals and local trust records are retained. Stop Rootbound to terminate any ongoing commands.");
-  }else throw new Error("Usage: rootbound teams enable PROJECT [--allow-copy] [--keep-workspaces] | disable PROJECT | status | recover TASK_ID --retry|--rollback|--rollback-accepted");
+  }else throw new Error("Usage: rootbound teams enable PROJECT [--allow-copy] [--keep-workspaces] | disable PROJECT | status | approve-resume REQUEST_ID | recover TASK_ID --retry|--rollback|--rollback-accepted");
 }catch(e){console.error(e.message);process.exitCode=1;}
 finally{teams?.close();store?.close();}

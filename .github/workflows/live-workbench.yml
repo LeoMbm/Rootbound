@@ -24,6 +24,7 @@ jobs:
       - run: npm ci --ignore-scripts
       - name: Validate Teams contracts
         run: |
+          node test/team-store.mjs
           node test/team-tools.mjs
           node test/team-dashboard-delta.mjs
           node test/team-native-launch.mjs

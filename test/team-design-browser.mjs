@@ -32,11 +32,11 @@ for(let i=1;i<=3;i++){
     if(i===3){for(const c of criteria)store.criterion(leader,teamId,tasks[i].id,c.id,"verify","Verified evidence.");store.review(leader,teamId,tasks[i].id,true,"Accepted.");}
   }
 }
-let revoked=new Set();
+let revoked=new Set(),viewer=leader,resumeRequest=null;
 const snapshot=args=>{
-  const data=store.dashboard(leader,teamId,args??{});
-  return dashboardDelta({...data,setup:{automatic:true,launchQueue:store.launchBatch(leader,teamId)},capacity:{configured:4},
-    detail:revoked.has(data.detail?.id)?null:data.detail,tasks:data.tasks.map(t=>({...t,workspaceAuthorized:!revoked.has(t.id),launch:store.launchStatus(leader,teamId,t.id),provisioning:store.provisioning(t.id)}))},args?.known);
+  const data=store.dashboard(viewer,teamId,args??{});
+  return dashboardDelta({...data,setup:{automatic:true,launchQueue:store.launchBatch(viewer,teamId)},capacity:{configured:4},
+    detail:revoked.has(data.detail?.id)?null:data.detail,tasks:data.tasks.map(t=>({...t,workspaceAuthorized:!revoked.has(t.id),launch:store.launchStatus(viewer,teamId,t.id),provisioning:store.provisioning(t.id)}))},args?.known);
 };
 let browser;
 try{
@@ -45,7 +45,16 @@ try{
   const errors=[];page.on("pageerror",error=>errors.push(error.message));
   await page.exposeFunction("designCall",async(name,args)=>{
     try{
+      if(name==="team.status")return {structuredContent:{teams:store.list(viewer)}};
       assert.equal(args.teamId,teamId);
+      if(name==="team.control"&&args.action==="request_resume"){
+        resumeRequest=store.requestResume(viewer,teamId,"design-connection");
+        return {structuredContent:{...resumeRequest,localApprovalCommand:"rootbound teams approve-resume "+resumeRequest.requestId}};
+      }
+      if(name==="team.control"&&args.action==="resume"){
+        store.resume(viewer,teamId,args.requestId,"design-connection");
+        return {structuredContent:snapshot({})};
+      }
       if(name==="team.dashboard")return {structuredContent:snapshot(args)};
       if(name==="team.inspect"){if(revoked.has(args.taskId))throw new Error("Workspace access revoked");return {structuredContent:store.detail(leader,teamId,args.taskId)};}
       if(name==="team.messages")return {structuredContent:store.publish(leader,teamId,"message",args.text,args.to??null)};
@@ -207,6 +216,23 @@ try{
   await control("Mini view").click();await ui.locator('body[data-mode="pip"]').waitFor();
   assert.equal(await ui.locator("#navigation").isVisible(),false);await noOverflow();
   await capture("12-mini-view");await control("Inline").click();
+  // A new conversation can discover the name but cannot read the team until
+  // the exact request is approved locally. Use real SQLite state, not mocks.
+  viewer={scope:"design",session:"new-coordinator"};
+  await page.evaluate(state=>document.getElementById("app").contentWindow.postMessage({jsonrpc:"2.0",method:"ui/notifications/tool-result",params:{structuredContent:state}},"*"),{teams:store.list(viewer)});
+  await ui.getByLabel("Find a team").fill("caseclosed");
+  await control("Resume").click();
+  await control("Open after approval").waitFor();
+  assert.ok(resumeRequest?.requestId);
+  await control("Open after approval").click();
+  await ui.getByRole("alert").filter({hasText:"Resume requires local approval of this exact request"}).waitFor();
+  store.approveResume(resumeRequest.requestId,{connectionId:"design-connection",projectRefs:["main"]});
+  await control("Open after approval").click();
+  await ui.getByRole("heading",{name:"CaseClosed · Gameplay Engineering",exact:true}).waitFor();
+  await control("Workbench").waitFor();
+  assert.equal(store.status(viewer,teamId).team.role,"leader");
+  assert.throws(()=>store.status(leader,teamId),/Join/);
+  await capture("17-team-resumed");
   assert.deepEqual(errors,[]);
   console.log("team-design-browser: ok (four-area navigation, list/board filters, DOM identity, responsive inspector, light/dark screenshots, launch, library, mini view)");
 }finally{await browser?.close();store.close();}

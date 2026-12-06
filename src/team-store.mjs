@@ -96,6 +96,15 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
       kind TEXT NOT NULL, body TEXT NOT NULL, created INTEGER NOT NULL
     );
     CREATE INDEX IF NOT EXISTS team_events_cursor ON team_events(team,seq);
+    CREATE TABLE IF NOT EXISTS team_coordinator_history (
+      team TEXT NOT NULL REFERENCES teams(id), session TEXT NOT NULL, PRIMARY KEY(team,session)
+    );
+    CREATE TABLE IF NOT EXISTS team_resume_requests (
+      id TEXT PRIMARY KEY, team TEXT NOT NULL REFERENCES teams(id), session TEXT NOT NULL,
+      connection TEXT NOT NULL, previous_leader TEXT NOT NULL, expires INTEGER NOT NULL,
+      approved INTEGER, UNIQUE(team,session)
+    );
+    CREATE INDEX IF NOT EXISTS team_resume_expiry ON team_resume_requests(expires);
     CREATE TABLE IF NOT EXISTS team_memory_batches (team TEXT NOT NULL REFERENCES teams(id), actor TEXT NOT NULL, batch_id TEXT NOT NULL, notes TEXT NOT NULL, PRIMARY KEY(team,actor,batch_id));
   `);
   const query = (sql, ...args) => db.prepare(sql).get(...args);
@@ -135,6 +144,7 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
     // the same transaction, without rewriting historical tasks or evidence.
     db.exec("CREATE UNIQUE INDEX IF NOT EXISTS team_one_active_v2 ON tasks(owner) WHERE state='claimed' OR (state='submitted' AND mode='write')");
     db.exec("DROP INDEX IF EXISTS team_one_active");
+    db.exec("INSERT OR IGNORE INTO team_coordinator_history(team,session) SELECT id,leader FROM teams");
   });
   function team(identity, ref) {
     return query("SELECT * FROM teams WHERE id=? AND scope=?", ref, identity.scope) ?? fail("Team not found on this connection");
@@ -145,6 +155,17 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
     if (leader && t.leader !== identity.session) fail("Only the team leader can perform this operation");
     if (touch) run("UPDATE members SET seen=? WHERE team=? AND session=?", now(), ref, identity.session);
     return t;
+  }
+  function assertResumeCandidate(identity,t){
+    if(t.leader===identity.session)return;
+    // Membership is not authentication. Reject workers even after leaving;
+    // a previous coordinator may recover only while not acting as a worker.
+    if(query("SELECT 1 FROM members m JOIN teams t ON t.id=m.team WHERE t.scope=? AND m.session=? AND t.leader<>m.session AND (m.left_at IS NULL OR NOT EXISTS(SELECT 1 FROM team_coordinator_history h WHERE h.team=m.team AND h.session=m.session))",identity.scope,identity.session))
+      fail("Worker conversations cannot resume coordinator access; use a separate chat");
+    if(query("SELECT 1 FROM tasks a JOIN teams t ON t.id=a.team WHERE t.scope=? AND a.owner=? AND (a.state='claimed' OR (a.state='submitted' AND a.mode='write'))",identity.scope,identity.session))
+      fail("Finish the current worker task first");
+    if(query("SELECT 1 FROM team_launches l JOIN tasks a ON a.id=l.task JOIN teams t ON t.id=a.team WHERE t.scope=? AND l.worker_session=? AND l.state='joined'",identity.scope,identity.session))
+      fail("Pending native worker invitation cannot resume coordinator access");
   }
   function task(ref, taskId) {
     return query("SELECT * FROM tasks WHERE id=? AND team=?", taskId, ref) ?? fail("Task not found");
@@ -370,7 +391,68 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
     },
     detailAccess(identity,ref){member(identity,ref,false,false);},
     lookup(identity, ref) { const t = team(identity, ref); return { projectRef: t.project_ref }; },
+    findByName(identity,name){
+      return query("SELECT t.id,t.name,t.project_ref AS projectRef,CASE WHEN m.session IS NULL THEN NULL WHEN t.leader=m.session THEN 'leader' ELSE 'worker' END AS role FROM teams t LEFT JOIN members m ON m.team=t.id AND m.session=? AND m.left_at IS NULL WHERE t.scope=? AND t.name=?",identity.session,identity.scope,bounded(name,120))??null;
+    },
     list(identity) { return all("SELECT t.id,t.name,t.project_ref AS projectRef,CASE WHEN m.session IS NULL THEN NULL WHEN t.leader=m.session THEN 'leader' ELSE 'worker' END AS role FROM teams t LEFT JOIN members m ON m.team=t.id AND m.session=? AND m.left_at IS NULL WHERE t.scope=? ORDER BY t.created DESC LIMIT 100", identity.session,identity.scope); },
+    requestResume(identity,ref,connection){
+      return tx(()=>{
+        const t=team(identity,ref);
+        if(t.leader===identity.session)return {alreadyCoordinator:true,teamId:ref};
+        assertResumeCandidate(identity,t);
+        const at=now();
+        run("DELETE FROM team_resume_requests WHERE expires<=?",at);
+        const previous=query("SELECT * FROM team_resume_requests WHERE team=? AND session=?",ref,identity.session);
+        if(previous&&previous.previous_leader===t.leader&&previous.connection===connection)
+          return {requestId:previous.id,teamId:ref,teamName:t.name,expiresAt:previous.expires,approved:previous.approved!==null};
+        if(query("SELECT count(*) AS n FROM team_resume_requests WHERE team=?",ref).n>=16)fail("Too many pending resume requests; wait for expiration");
+        if(previous)run("DELETE FROM team_resume_requests WHERE id=?",previous.id);
+        const requestId=id(),expiresAt=at+10*60*1000;
+        run("INSERT INTO team_resume_requests(id,team,session,connection,previous_leader,expires) VALUES(?,?,?,?,?,?)",requestId,ref,identity.session,connection,t.leader,expiresAt);
+        return {requestId,teamId:ref,teamName:t.name,expiresAt,approved:false};
+      });
+    },
+    // Local CLI only. Never register approval as an MCP tool.
+    approveResume(requestId,{connectionId,projectRefs}){
+      return tx(()=>{
+        const p=query("SELECT r.*,t.name,t.scope,t.project_ref,t.leader FROM team_resume_requests r JOIN teams t ON t.id=r.team WHERE r.id=?",requestId);
+        if(!p||p.connection!==connectionId||!projectRefs.includes(p.project_ref)||p.expires<=now()||p.previous_leader!==p.leader)fail("Resume request missing, expired or no longer authorized");
+        assertResumeCandidate({scope:p.scope,session:p.session},{id:p.team,leader:p.leader});
+        if(p.approved===null)run("UPDATE team_resume_requests SET approved=? WHERE id=?",now(),requestId);
+        return {approved:true,teamName:p.name,teamId:p.team,requestId,expiresAt:p.expires};
+      });
+    },
+    resume(identity,ref,requestId,connection){
+      return tx(()=>{
+        const t=team(identity,ref);
+        if(t.leader===identity.session)return snapshot(identity,ref);
+        assertResumeCandidate(identity,t);
+        const p=query("SELECT * FROM team_resume_requests WHERE id=? AND team=? AND session=?",requestId,ref,identity.session);
+        if(!p||p.connection!==connection||p.approved===null||p.expires<=now()||p.previous_leader!==t.leader)fail("Resume requires local approval of this exact request");
+        const old=query("SELECT name FROM members WHERE team=? AND session=? AND left_at IS NULL",ref,t.leader);
+        if(!old)fail("Coordinator membership is inconsistent");
+        // Preserve historical actors and all task/launch ownership. Exactly one
+        // active coordinator; no new filesystem or project grant is created.
+        const at=now();
+        run("UPDATE members SET left_at=? WHERE team=? AND session=?",at,ref,t.leader);
+        run("INSERT INTO members(team,session,name,seen,left_at) VALUES(?,?,?,?,NULL) ON CONFLICT(team,session) DO UPDATE SET name=excluded.name,seen=excluded.seen,left_at=NULL",ref,identity.session,old.name,at);
+        run("UPDATE teams SET leader=? WHERE id=?",identity.session,ref);
+        run("INSERT OR IGNORE INTO team_coordinator_history VALUES(?,?)",ref,identity.session);
+        run("DELETE FROM team_resume_requests WHERE team=?",ref);
+        event(identity,ref,"coordinator_resumed",{});
+        return snapshot(identity,ref);
+      });
+    },
+    rename(identity,ref,name){
+      return tx(()=>{
+        member(identity,ref,true);
+        const value=bounded(name,120);
+        if(query("SELECT 1 FROM teams WHERE scope=? AND name=? AND id<>?",identity.scope,value,ref))fail("Team name already exists; choose a fresh name");
+        run("UPDATE teams SET name=? WHERE id=?",value,ref);
+        event(identity,ref,"team_renamed",{name:value});
+        return snapshot(identity,ref);
+      });
+    },
     create(identity, { name, projectRef, memberName, tasks = [], labSize = null, savedTemplateId = null }) {
       return tx(() => {
         const existing=query("SELECT * FROM teams WHERE scope=? AND name=?",identity.scope,bounded(name,120));
@@ -378,6 +460,7 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
         const ref = id();
         run("INSERT INTO teams VALUES(?,?,?,?,?,?)", ref, identity.scope, bounded(name,120), projectRef, identity.session, now());
         run("INSERT INTO members(team,session,name,seen) VALUES(?,?,?,?)", ref, identity.session, bounded(memberName,80), now());
+        run("INSERT INTO team_coordinator_history VALUES(?,?)",ref,identity.session);
         event(identity, ref, "created", {});
         if(!Array.isArray(tasks)||tasks.length>16)fail("At most 16 initial tasks");
         if(savedTemplateId){
