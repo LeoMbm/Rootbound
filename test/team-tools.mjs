@@ -31,7 +31,7 @@ try{
       assert.equal(access,"readOnly");
       if(command[0]==="/usr/bin/env"){assert.equal(cwd,source);assert.deepEqual(command.slice(-3),["git","status","--short"]);return {exitCode:0,stdout:"RTK fixture",stderr:""};}
       try{return {exitCode:0,stdout:execFileSync(command[0],command.slice(1),{cwd,stdio:["ignore","pipe","pipe"]}).toString()};}
-      catch(e){return {exitCode:e.status??1,stdout:""};}
+      catch(e){return {exitCode:e.status??1,stdout:e.stdout?.toString()??"",stderr:e.stderr?.toString()??""};}
     },
   };
   const runtime=createTeamsRuntime({teams,store,projectAccessProvider:async()=>({enforced:true,connectionId:"connection-test",projectRefs:grants}),authorityExecutor:authority});
@@ -73,6 +73,38 @@ try{
   assert.equal((await runtime.invoke("local_mcp.call_tool",{},ctx(winner),passthrough)).isError,true);
   assert.equal((await runtime.invoke("codex.command_exec",{cwd:work},ctx("worker8"),passthrough)).isError,true);
   await writeFile(path.join(work,"a.txt"),"changed");
+  await writeFile(path.join(work,"new.txt"),"new file\n");
+  await writeFile(path.join(work,".gitignore"),"ignored.txt\n");
+  await writeFile(path.join(work,"ignored.txt"),"not shown");
+  const liveList=await ok("leader","team.inspect",{teamId,taskId,gitEvidence:true,workingTree:true});
+  assert.equal(liveList.git.workingTree,true);
+  assert.deepEqual([...liveList.git.changedPaths].sort(),[".gitignore","a.txt","new.txt"]);
+  assert.ok(liveList.git.untrackedPaths.includes("new.txt"));
+  const oldList=await ok("leader","team.inspect",{teamId,taskId,gitEvidence:true});
+  assert.deepEqual(oldList.git.changedPaths,[]);
+  const liveFileArgs={teamId,taskId,file:"a.txt",gitEvidence:true,workingTree:true,expectedHead:liveList.git.head};
+  const liveFile=await ok("leader","team.inspect",liveFileArgs);
+  assert.match(liveFile.gitFile.diff,/changed/);
+  const added=await ok("leader","team.inspect",{...liveFileArgs,file:"new.txt"});
+  assert.match(added.gitFile.diff,/\+new file/);
+  await bad("leader","team.inspect",{...liveFileArgs,file:"ignored.txt"});
+  await bad("leader","team.inspect",{...liveFileArgs,file:"../a.txt"});
+  const liveReview={teamId,taskId,action:"mailbox_review",memberName:"Worker "+winner.slice(6),file:"a.txt",side:"proposed",line:1,version:liveFile.reviewVersion,expectedHead:liveList.git.head,workingTree:true,text:"Review working copy",requestKey:"live-review-1"};
+  await writeFile(path.join(work,"a.txt"),"changed again");
+  await bad("leader","team.control",liveReview);
+  await writeFile(path.join(work,"a.txt"),"changed");
+  const liveReceipt=await ok("leader","team.control",liveReview);
+  assert.equal(liveReceipt.queued,true);
+  const liveInbox=await ok(winner,"team.control",{teamId,taskId,action:"mailbox_list"});
+  assert.match(liveInbox.instructions.find(m=>m.id===liveReceipt.instructionId).text,/"workingTree":true/);
+  await ok(winner,"team.control",{teamId,taskId,action:"mailbox_ack",instructionId:liveReceipt.instructionId});
+  git(work,"add","a.txt");
+  await writeFile(path.join(work,"a.txt"),"unstaged");
+  assert.match((await ok("leader","team.inspect",liveFileArgs)).gitFile.diff,/unstaged/);
+  await rm(path.join(work,"a.txt"));
+  assert.match((await ok("leader","team.inspect",liveFileArgs)).gitFile.diff,/-base/);
+  await writeFile(path.join(work,"a.txt"),"changed");
+  for(const name of ["new.txt",".gitignore","ignored.txt"])await rm(path.join(work,name));
   await bad(winner,"team.submit",{teamId,taskId,result:"Done"});
   git(work,"add",".");git(work,"commit","-m","worker change");
   const beforeReview=await ok("leader","team.inspect",{teamId,taskId,gitEvidence:true});
@@ -86,9 +118,10 @@ try{
   assert.equal(reviewSent.queued,true);
   assert.equal((await ok("leader","team.control",reviewArgs)).instructionId,reviewSent.instructionId);
   const reviewInbox=await ok(winner,"team.control",{teamId,taskId,action:"mailbox_list"});
-  assert.match(reviewInbox.instructions[0].text,/Check this line/);
-  assert.match(reviewInbox.instructions[0].text,/"line":1/);
-  assert.equal(reviewInbox.instructions[0].status,"queued");
+  const reviewMessage=reviewInbox.instructions.find(m=>m.id===reviewSent.instructionId);
+  assert.match(reviewMessage.text,/Check this line/);
+  assert.match(reviewMessage.text,/"line":1/);
+  assert.equal(reviewMessage.status,"queued");
   await ok(winner,"team.control",{teamId,taskId,action:"mailbox_ack",instructionId:reviewSent.instructionId});
   const submitted=await ok(winner,"team.submit",{teamId,taskId,result:"Done"});
   await bad("leader","team.control",{...reviewArgs,requestKey:"line-review-2"});

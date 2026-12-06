@@ -36,7 +36,7 @@ export function reviewInstruction(comparison,{file,side,line,version,text}){
   if(!comparison||comparison.file!==file||reviewVersion(comparison)!==version)throw new Error("Diff changed; refresh the change list and select the line again");
   if(!["original","proposed"].includes(side)||!Number.isSafeInteger(line)||line<1)throw new Error("Invalid review line");
   const source=Object.hasOwn(comparison,"diff")?gitLine(comparison,side,line):snapshotLine(comparison,side,line);
-  const anchor={file,side,line,version,...(comparison.head?{head:comparison.head}:{})};
+  const anchor={file,side,line,version,...(comparison.head?{head:comparison.head}:{}),...(comparison.workingTree?{workingTree:true}:{})};
   // Keep the anchor as machine-readable text in the existing durable mailbox.
   // Source text is quoted, not a new instruction or authorization.
   const body="Diff review "+JSON.stringify(anchor)+"\n"+text.trim()+"\nInspected line: "+JSON.stringify(source.slice(0,160));

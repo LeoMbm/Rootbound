@@ -82,6 +82,7 @@ try{
   await page.evaluate(state=>document.getElementById("app").contentWindow.postMessage({jsonrpc:"2.0",method:"ui/notifications/tool-result",params:{structuredContent:state}},"*"),{...snapshot(),studioHome:true,studioCatalog:[{id:teamId,name:"File research",projectRef:"main",projectName:"Fixture",role:"leader"}]});
   await ui.locator(".studio-workspace").waitFor();
   await ui.getByRole("button",{name:"Changes",exact:true}).click();
+  assert.equal(await ui.getByRole("button",{name:"Working tree",exact:true}).count(),0);
   await ui.getByRole("button",{name:"Load changes",exact:true}).click();
   await ui.getByRole("button",{name:"View diff for a.md",exact:true}).click();
   await ui.getByLabel("Read-only line diff").waitFor();

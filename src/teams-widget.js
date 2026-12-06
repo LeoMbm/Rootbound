@@ -167,6 +167,8 @@
         ingest(result);more=result.hasMore;
       }
       failures=0;notice();
+      const task=wbTask(selected);
+      if(studioLiveAuto&&studioMode&&tab==="workbench"&&wbViews.get(selected)==="files"&&task?.state==="claimed"&&wbAllowed(selected)&&!paused&&!document.hidden&&intersecting&&!form&&!writing&&!studioDiffBusy&&Date.now()-studioDiffAt>=10000)await loadStudioDiff(task,null,true,true);
     }catch(e){failures++;notice("Refresh failed: "+e.message+". Last successful snapshot retained.");if(/session|metadata|authoriz|join the team/i.test(e.message)){paused=true;detail=null;gitInfo=null;scanInfo=null;performanceInfo=null;if(/authoriz|join the team/i.test(e.message)){resetWorkbench();data=null;events=[];cursor=0;selected=null;detail=null;form=null;libraryData=null;libraryForm=null;filePreview=null;agentUi=null;renderedView=null;renderedTeam=null;$("body").replaceChildren(empty("Team access unavailable. Reopen from ChatGPT."));$("metrics").hidden=true;$("navigation").hidden=true;$("shell").dataset.noTeam="true";delete $("shell").dataset.view;}}}
     finally{busy=false;connection();if(refreshQueued){refreshQueued=false;queueMicrotask(()=>refresh(true));}else schedule();}
   }
@@ -365,7 +367,7 @@
   // Live Workbench: uses the same authoritative dashboard, task detail,
   // review actions and message transport as the existing Control Center.
   function resetWorkbench(){
-    studioDiffRequest=null;studioDiffBusy=false;studioDiffError="";
+    studioDiffRequest=null;studioDiffBusy=false;studioDiffError="";studioLiveAuto=false;studioDiffAt=0;studioDiffMode=null;
     wbEpoch++;workbench=null;wbTabs=[];wbDrafts.clear();wbViews.clear();wbScroll.clear();wbSplit=false;wbInspector=false;wbSide="overview";wbQuery="";wbSecond=null;wbSecondary=null;wbSecondaryRequest=null;
   }
   function wbTask(id){return data?.tasks.find(t=>t.id===id);}
@@ -374,7 +376,7 @@
     if(!wbTask(id))return;
     if(!wbTabs.includes(id))wbTabs.push(id);
     if(studioMode&&matchMedia("(max-width:519px)").matches&&workbench){studioSidebarOpen=false;workbench.root.dataset.sidebar="closed";workbench.root.querySelector(".studio-sidebar-toggle")?.setAttribute("aria-expanded","false");}
-    if(selected!==id){studioDiffRequest=null;studioDiffBusy=false;studioDiffError="";selected=id;detail=null;gitInfo=null;filePreview=null;form=null;wbSide="overview";}
+    if(selected!==id){studioDiffRequest=null;studioDiffBusy=false;studioDiffError="";studioLiveAuto=false;studioDiffAt=0;studioDiffMode=null;selected=id;detail=null;gitInfo=null;filePreview=null;form=null;wbSide="overview";}
     paintWorkbench(true);void refresh(true);
   }
   function wbClose(id){
@@ -570,7 +572,7 @@
     return box("wb-review-actions",row(group(el("h3","Review"),muted(description)),el("span",(d.criteria||[]).filter(c=>c.state==="verified").length+"/"+(d.criteria||[]).length,"muted")),checks,actions);
   }
   // Read-only, bounded text renderer. Source contents are always text nodes.
-  let studioDiffRequest=null,studioDiffError="",studioDiffBusy=false;
+  let studioDiffRequest=null,studioDiffError="",studioDiffBusy=false,studioLiveAuto=false,studioDiffAt=0,studioDiffMode=null;
   function diffRow(kind,oldNo,newNo,text){return {kind,oldNo,newNo,text};}
   function gitRows(patch){
     const rows=[];let oldNo=0,newNo=0,inHunk=false;
@@ -621,7 +623,7 @@
       const gutter=box("diff-comment-gutter");
       if(commentable&&line!==null){
         const label="Comment on "+side+" line "+line;
-        const b=btn("+",()=>openForm({kind:"mailbox_review",taskId:review.task.id,owner:review.task.owner,file:review.file,side,line,version:review.version,expectedHead:review.head,requestKey:"diff-review-"+Array.from(crypto.getRandomValues(new Uint32Array(4)),n=>n.toString(16).padStart(8,"0")).join(""),summary:"To "+studioAgentLabel(review.task.owner)+" · "+review.file+" · "+side+" line "+line+". Queues an instruction; does not wake the chat."}),"diff-comment-button");
+        const b=btn("+",()=>openForm({kind:"mailbox_review",taskId:review.task.id,owner:review.task.owner,file:review.file,side,line,version:review.version,expectedHead:review.head,workingTree:review.workingTree,requestKey:"diff-review-"+Array.from(crypto.getRandomValues(new Uint32Array(4)),n=>n.toString(16).padStart(8,"0")).join(""),summary:"To "+studioAgentLabel(review.task.owner)+" · "+review.file+" · "+side+" line "+line+". Queues an instruction; does not wake the chat."}),"diff-comment-button");
         b.title=label;b.setAttribute("aria-label",label);gutter.append(b);
       }
       code.append(box("studio-diff-line diff-"+r.kind,gutter,el("span",r.oldNo??"","diff-number"),el("span",r.newNo??"","diff-number"),el("span",r.kind==="add"?"+":r.kind==="del"?"−":"","diff-sign"),el("code",r.text)));
@@ -634,30 +636,41 @@
     if(truncated||rows.length>1800)wrap.append(muted("Preview truncated. Counts describe visible lines only."));
     return wrap;
   }
-  async function loadStudioDiff(t,file=null){
-    if(!wbAllowed(t.id)||selected!==t.id||studioDiffBusy)return;
-    const token={},teamId=data.team.id,epoch=wbEpoch,id=t.id,plan=gitInfo;
-    const valid=()=>studioDiffRequest===token&&data?.team?.id===teamId&&wbEpoch===epoch&&selected===id&&wbAllowed(id)&&wbTask(id)?.workspace===t.workspace&&wbTask(id)?.owner===t.owner;
-    studioDiffRequest=token;studioDiffBusy=true;studioDiffError="";filePreview=null;
+  async function loadStudioDiff(t,file=null,workingTree=studioDiffMode??(t.workspace_kind!=="files"&&t.state==="claimed"),retain=false){
+    if(!wbAllowed(t.id)||selected!==t.id||studioDiffBusy||closed)return;
+    const token={},teamId=data.team.id,epoch=wbEpoch,id=t.id;
+    const valid=()=>!closed&&studioDiffRequest===token&&data?.team?.id===teamId&&wbEpoch===epoch&&selected===id&&wbAllowed(id)&&wbTask(id)?.workspace===t.workspace&&wbTask(id)?.owner===t.owner;
+    const previousFile=retain?filePreview?.file:null;
+    studioDiffRequest=token;studioDiffBusy=true;studioDiffError="";studioDiffMode=workingTree;filePreview=null;
     if(!file)gitInfo=null;
     paintWorkbench(true);
     try{
-      const answer=await call("team.inspect",{teamId,taskId:id,...(file?{file,...(plan?.git?{gitEvidence:true,expectedHead:plan.git.head}:{})}:{gitEvidence:true})});
-      if(!valid())return;
-      if(answer?.id!==id)throw new Error("Unexpected task response");
+      if(!file){
+        const answer=await call("team.inspect",{teamId,taskId:id,gitEvidence:true,...(workingTree?{workingTree:true}:{})});
+        if(!valid())return;
+        if(answer?.id!==id||(!answer.files&&!answer.git))throw new Error("No inspectable changes in this workspace");
+        if(answer.git&&!!answer.git.workingTree!==workingTree)throw new Error("Unexpected comparison mode");
+        gitInfo=answer;
+        const paths=answer.git?.changedPaths??answer.files?.changes.map(c=>c.file)??[];
+        if(previousFile&&paths.includes(previousFile))file=previousFile;
+      }
       if(file){
-        if(plan!==gitInfo)throw new Error("Change list changed");
+        const plan=gitInfo;
+        if(!plan||plan.id!==id)throw new Error("Change list changed");
+        const answer=await call("team.inspect",{teamId,taskId:id,file,...(plan.git?{gitEvidence:true,expectedHead:plan.git.head,...(workingTree?{workingTree:true}:{})}:{})});
+        if(!valid())return;
+        if(answer?.id!==id||plan!==gitInfo)throw new Error("Change list changed");
         if(plan.git){
-          if(answer.gitFile?.file!==file||answer.gitFile.head!==plan.git.head)throw new Error("File comparison changed");
+          if(answer.gitFile?.file!==file||answer.gitFile.head!==plan.git.head||!!answer.gitFile.workingTree!==workingTree)throw new Error("File comparison changed");
           filePreview={file,gitFile:answer.gitFile,reviewVersion:answer.reviewVersion};
         }else{
           const entry=plan.files.changes.find(c=>c.file===file);
           if(answer.preview?.file!==file||!entry||JSON.stringify(answer.preview.before)!==JSON.stringify(entry.before)||JSON.stringify(answer.preview.after)!==JSON.stringify(entry.after))throw new Error("File changed; refresh the list");
           filePreview={...answer.preview,reviewVersion:answer.reviewVersion};
         }
-      }else if(answer.files||answer.git)gitInfo=answer;
-      else throw new Error("No inspectable changes in this workspace");
-    }catch(error){if(valid()){studioDiffError=error.message;if(file)filePreview=null;else gitInfo=null;}}
+      }
+      studioDiffAt=Date.now();
+    }catch(error){if(valid()){studioDiffError=error.message;studioLiveAuto=false;filePreview=null;if(!file)gitInfo=null;}}
     finally{if(studioDiffRequest===token){studioDiffBusy=false;studioDiffRequest=null;if(workbench?.root.isConnected)paintWorkbench(true);}}
   }
   function studioFileView(t,d,secondary){
@@ -665,16 +678,31 @@
     if(secondary){root.append(btn("Open as active",()=>wbOpen(t.id)));return root;}
     if(t.mode==="readonly"||!t.workspace||t.managed?.status==="cleaned"){root.append(empty("No isolated editable workspace to inspect."));return root;}
     const info=gitInfo?.id===t.id?gitInfo:null;
-    const refresh=btn(info?"Refresh changes":"Load changes",()=>loadStudioDiff(t),"ghost");refresh.disabled=studioDiffBusy;
-    root.append(row(group(el("h3",info?.git?"Committed changes":info?.files?"Snapshot changes":"Changes"),muted("Read-only comparison")),refresh));
+    const isGit=t.workspace_kind!=="files"&&!info?.files;
+    const live=isGit&&(studioDiffMode??(t.state==="claimed"));
+    const refresh=btn(info?"Refresh changes":"Load changes",()=>loadStudioDiff(t,null,live,true),"ghost");refresh.disabled=studioDiffBusy;
+    root.append(row(group(el("h3",isGit?(live?"Live changes":"Committed changes"):"Snapshot changes"),muted("Read-only comparison")),refresh));
+    if(isGit){
+      const modes=box("studio-change-modes");
+      for(const [mode,label] of [[true,"Working tree"],[false,"Commits"]]){
+        const b=btn(label,()=>{studioLiveAuto=false;void loadStudioDiff(t,null,mode,true);},"ghost");
+        b.setAttribute("aria-pressed",String(live===mode));b.disabled=studioDiffBusy;modes.append(b);
+      }
+      if(live&&t.state==="claimed"){
+        const b=btn(studioLiveAuto?"Auto refresh on":"Auto refresh off",()=>{studioLiveAuto=!studioLiveAuto;paintWorkbench(true);if(studioLiveAuto&&!form)void loadStudioDiff(t,null,true,true);},"ghost");
+        b.setAttribute("aria-label","Auto refresh changes");b.setAttribute("aria-pressed",String(studioLiveAuto));b.disabled=studioDiffBusy;modes.append(b);
+      }
+      root.append(modes);
+      if(studioDiffAt&&info)root.append(muted("Last inspected "+time(studioDiffAt)+(studioLiveAuto?" · refresh approximately every 10 seconds while visible":"")));
+    }
     if(studioDiffBusy)root.append(muted("Inspecting workspace…"));
     if(studioDiffError)root.append(el("p",studioDiffError,"amber"));
     if(!info)return root;
-    const list=box("studio-change-list"),entries=info.files?info.files.changes:info.git.changedPaths.map(file=>({file}));
+    const list=box("studio-change-list"),entries=info.files?info.files.changes:info.git.changedPaths.map(file=>({file,kind:info.git.untrackedPaths?.includes(file)?"added":null}));
     root.append(muted((info.files?.totalChanges??info.git?.totalPaths??entries.length)+" changed files"));
     if(info.git){
-      root.append(muted("Base → committed HEAD "+info.git.head.slice(0,12)));
-      if(info.git.dirty)root.append(el("p","Uncommitted changes exist and are not included.","amber"));
+      root.append(muted(info.git.workingTree?"Task base → current checkout · includes uncommitted changes":"Base → committed HEAD "+info.git.head.slice(0,12)));
+      if(!info.git.workingTree&&info.git.dirty)root.append(el("p","Uncommitted changes exist and are not included.","amber"));
     }
     if(info.files?.conflicts?.length)root.append(el("p","Original changed: "+info.files.conflicts.join(", "),"amber"));
     if(info.files?.truncated||info.git?.pathsTruncated)root.append(muted("File list truncated at 200 entries."));
@@ -689,7 +717,7 @@
     root.append(list);
     if(filePreview&&entries.some(e=>e.file===filePreview.file)){
       root.append(el("h3",filePreview.file,"studio-diff-path"));
-      const review={task:t,file:filePreview.file,version:filePreview.reviewVersion,head:filePreview.gitFile?.head,instructions:d.instructions||[],canSend:data.team.role==="leader"&&t.state==="claimed"&&!!t.owner&&!!filePreview.reviewVersion&&!studioDiffBusy};
+      const review={task:t,file:filePreview.file,version:filePreview.reviewVersion,head:filePreview.gitFile?.head,workingTree:filePreview.gitFile?.workingTree,instructions:d.instructions||[],canSend:data.team.role==="leader"&&t.state==="claimed"&&!!t.owner&&!!filePreview.reviewVersion&&!studioDiffBusy};
       if(data.team.role==="leader"&&t.state!=="claimed")root.append(muted("Line instructions require an active assigned task."));
       if(filePreview.gitFile)root.append(studioDiffRows(gitRows(filePreview.gitFile.diff),{truncated:filePreview.gitFile.truncated,review}));
       else{
@@ -786,7 +814,7 @@
     if(cell.headKey!==headKey){cell.headKey=headKey;cell.head.replaceChildren(group(el("h2",t.title),muted([t.owner&&t.owner!==t.title&&!t.owner.startsWith(t.title+" ")?(studioMode?studioAgentLabel(t.owner):t.owner):t.assignee&&t.assignee!==t.title&&!t.assignee.startsWith(t.title+" ")?(studioMode?studioAgentLabel(t.assignee):t.assignee):null,t.mode==="readonly"?"Read-only task":"Isolated workspace"].filter(Boolean).join(" · "))),box("studio-head-actions",el("span",compactState(t)[0],"status "+compactState(t)[1]),wbChatActions(t)));}
     if(cell.tabKey!==id+":"+view){cell.tabKey=id+":"+view;cell.tabs.replaceChildren(...[["session","Session"],["mailbox","Instructions"],["result","Result"],["activity","Activity"],["files",studioMode?"Changes":"Files"],["notes","Notes"]].map(([key,label])=>{const b=btn(label,()=>wbView(id,key),"ghost");b.setAttribute("aria-pressed",String(key===view));return b;}));}
     const relevant=events.filter(e=>e.body?.taskId===id||["message","memory"].includes(e.kind)).map(e=>e.seq);
-    const key=JSON.stringify([id,view,d,t.state,t.blocker,t.workspaceAuthorized,t.managed?.integrated,t.operation,t.chatLink,data.team.role,threadTaskId,nativeMessage,view==="files"?[gitInfo,filePreview,studioDiffBusy,studioDiffError]:null,relevant,secondary?wbSecondary?.error:null]);
+    const key=JSON.stringify([id,view,d,t.state,t.blocker,t.workspaceAuthorized,t.managed?.integrated,t.operation,t.chatLink,data.team.role,threadTaskId,nativeMessage,view==="files"?[gitInfo,filePreview,studioDiffBusy,studioDiffError,studioDiffMode,studioLiveAuto,studioDiffAt,t.owner,t.workspace_kind]:null,relevant,secondary?wbSecondary?.error:null]);
     if(cell.key!==key){const same=cell.scrollKey===scrollKey;const top=same?cell.body.scrollTop:(wbScroll.get(scrollKey)||0);cell.body.replaceChildren(wbReading(t,d,view,secondary));cell.body.scrollTop=top;cell.key=key;cell.scrollKey=scrollKey;}
     if(!wbAllowed(id))cell.input.value="";
     show(cell.composer,wbAllowed(id)&&view==="notes");cell.input.disabled=!wbAllowed(id);cell.send.disabled=!cell.input.value.trim()||cell.sending||writing||!(ready||legacy)||!wbAllowed(id);
@@ -965,7 +993,7 @@
       submit.disabled=true;
       const args=config.taskId?{taskId:config.taskId}:{},value=note.value.trim();let name;
       switch(config.kind){
-        case "mailbox_review":name="team.control";Object.assign(args,{action:"mailbox_review",memberName:config.owner,file:config.file,side:config.side,line:config.line,version:config.version,...(config.expectedHead?{expectedHead:config.expectedHead}:{}),text:value,requestKey:config.requestKey});break;
+        case "mailbox_review":name="team.control";Object.assign(args,{action:"mailbox_review",memberName:config.owner,file:config.file,side:config.side,line:config.line,version:config.version,...(config.expectedHead?{expectedHead:config.expectedHead}:{}),...(config.workingTree?{workingTree:true}:{}),text:value,requestKey:config.requestKey});break;
         case "mailbox_send":name="team.control";Object.assign(args,{action:"mailbox_send",memberName:config.owner,text:value,requestKey:config.requestKey});break;
         case "link_chat":name="team.control";Object.assign(args,{action:"link_chat",memberName:config.owner,url:value||null,confirmed:true});break;
         case "message":name="team.messages";args.text=value;if(select.value)args.to=select.value;break;
@@ -1054,7 +1082,7 @@
     if(section!=="overview"&&t.branch)n.append(item(el("h3","Git evidence"),el("p",t.branch,"mono"),muted(d.commit_sha||"No submitted commit"),btn("Inspect committed changes",async()=>{
       try{const id=t.id,teamId=data.team.id,result=await call("team.inspect",{teamId,taskId:id,gitEvidence:true});if(data?.team?.id===teamId&&selected===id&&data.tasks.find(x=>x.id===id)?.workspaceAuthorized!==false){gitInfo=result;render(true);}}catch(e){notice(e.message);}
     })));
-    if(section!=="overview"&&gitInfo?.id===t.id&&gitInfo.git)n.append(item(muted("Observed HEAD · "+gitInfo.git.head),muted(gitInfo.git.dirty?"Uncommitted changes present":"Clean at inspection"),el("pre",gitInfo.git.stats||"No committed changes","scrolltext"),el("pre",gitInfo.git.diff||"No committed diff","scrolltext"),...(gitInfo.git.diffTruncated?[muted("Diff preview truncated; inspect full diff in ChatGPT.")]:[])));
+    if(section!=="overview"&&gitInfo?.id===t.id&&gitInfo.git&&!gitInfo.git.workingTree)n.append(item(muted("Observed HEAD · "+gitInfo.git.head),muted(gitInfo.git.dirty?"Uncommitted changes present":"Clean at inspection"),el("pre",gitInfo.git.stats||"No committed changes","scrolltext"),el("pre",gitInfo.git.diff||"No committed diff","scrolltext"),...(gitInfo.git.diffTruncated?[muted("Diff preview truncated; inspect full diff in ChatGPT.")]:[])));
     const controls=box("actions"),workers=data.members.filter(m=>!m.leader).map(m=>m.name);
     if(leader&&t.state==="pending")controls.append(btn("Assign",()=>openForm({kind:"assign",taskId:t.id,options:["",...workers]})));
     if(t.state==="claimed"&&(leader||owner)){

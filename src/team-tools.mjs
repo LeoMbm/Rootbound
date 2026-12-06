@@ -6,7 +6,7 @@ import {searchPageAuthorized} from "./repo-tools.mjs";
 import {providerCatalogue,providerRouting,runContextProvider,resolveContextProvider} from "./team-context-providers.mjs";
 import {captureReadiness,runContextCapture} from "./team-context-capture.mjs";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { realpath } from "node:fs/promises";
+import { realpath,lstat } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { dashboardDelta } from "./team-dashboard-delta.mjs";
 import { teamIdentity } from "./team-sessions.mjs";
@@ -527,13 +527,14 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
       return dashboard(who,created.team.id);
     },false,interactiveMeta);
     tool("team.dashboard","Refresh the Teams widget from coordination state only. Does not launch model or authority processes.",obj({...teamField,after:z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),taskId:ref.optional(),known:knownVersions.optional()}),async(who,{teamId,after,taskId,known})=>dashboardDelta(await dashboard(who,teamId,{after:after??null,taskId:taskId??null}),known),true,appMeta);
-    async function inspectTaskChanges(who,{teamId,taskId,gitEvidence,file,expectedHead}){
+    async function inspectTaskChanges(who,{teamId,taskId,gitEvidence,file,expectedHead,workingTree=false}){
       await dashboardAccess(who,teamId);
       const item=teams.detail(who,teamId,taskId);
       if(item.workspace&&!(await access()).projectRefs.includes(item.workspace))throw new Error("Task workspace is no longer authorized");
+      if(workingTree&&(!gitEvidence||item.workspace_kind==="files"||item.mode!=="write"||!item.workspace||!item.base_sha))throw new Error("Working tree inspection requires an authorized Git workspace");
       if(!file&&!gitEvidence)return item;
       const main=await authorizedTeam(who,teamId);
-      if(file&&item.workspace_kind!=="files"&&(!gitEvidence||!expectedHead||item.mode!=="write"||!item.workspace||!item.base_sha))throw new Error("Committed file diff requires an inspected Git HEAD");
+      if(file&&item.workspace_kind!=="files"&&(!gitEvidence||!expectedHead||item.mode!=="write"||!item.workspace||!item.base_sha))throw new Error("Git file diff requires an inspected Git HEAD");
       if(expectedHead&&(!file||item.workspace_kind==="files"))throw new Error("Expected HEAD is only used for committed Git file diffs");
       if(item.workspace_kind==="files"&&file){
         if(!managedWorkspaces)throw new Error("Managed workspace service unavailable");
@@ -553,17 +554,41 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
       const head=await git(candidate,"rev-parse","HEAD");
       await git(candidate,"merge-base","--is-ancestor",item.base_sha,head);
       if(expectedHead&&expectedHead!==head)throw new Error("Git HEAD changed; refresh the change list");
-      const changed=await gitRaw(candidate,"diff","--no-renames","--name-only","-z",item.base_sha,head,"--");
-      const changedPaths=changed.split("\0").filter(Boolean);
-      if(file){
-        if(!changedPaths.includes(file))throw new Error("File is not in the committed change list");
-        const result=await authorityExecutor.exec({command:[await resolveGitExecutable(),"--no-optional-locks","--literal-pathspecs","diff","--no-renames","--no-ext-diff","--no-textconv","--no-color","--unified=3",item.base_sha,head,"--",file],cwd:candidate.root,access:"readOnly",timeoutMs:15000});
-        if(result.exitCode!==0)throw new Error("Git file diff inspection failed");
-        const diff=result.stdout.slice(0,24000);
+      // In working-tree mode compare the task base to the current checkout, not
+      // just HEAD. Keep ignored files out and never mutate the index.
+      const compare=workingTree?[item.base_sha]:[item.base_sha,head];
+      const changed=await gitRaw(candidate,"diff","--no-renames","--no-ext-diff","--no-textconv","--ignore-submodules=dirty","--name-only","-z",...compare,"--");
+      const tracked=changed.split("\0").filter(Boolean);
+      const untracked=workingTree?(await gitRaw(candidate,"ls-files","--others","--exclude-standard","-z","--")).split("\0").filter(Boolean):[];
+      const changedPaths=[...new Set([...tracked,...untracked])];
+      async function recheck(){
         const current=await dashboardAccess(who,teamId),latest=teams.detail(who,teamId,taskId);
-        if(!current.projectRefs.includes(item.workspace)||latest.workspace!==item.workspace||latest.owner!==item.owner||latest.base_sha!==item.base_sha)throw new Error("Task or workspace changed; refresh the change list");
-        const gitFile={file,head,diff,truncated:!!result.stdoutTruncated||result.stdout.length>diff.length};
+        if(!current.projectRefs.includes(item.workspace)||latest.workspace!==item.workspace||latest.owner!==item.owner||latest.base_sha!==item.base_sha||latest.branch!==item.branch)throw new Error("Task or workspace changed; refresh the change list");
+        if(workingTree&&(await git(candidate,"rev-parse","HEAD")!==head||await git(candidate,"symbolic-ref","--short","HEAD")!==branch))throw new Error("Git checkout changed; refresh the change list");
+      }
+      if(file){
+        if(!changedPaths.includes(file))throw new Error("File is not in the inspected change list");
+        const isNew=workingTree&&untracked.includes(file);
+        if(isNew&&tracked.includes(file))throw new Error("File has conflicting index and working-tree entries; preview unavailable");
+        if(isNew){
+          // Never use --no-index on directories, symlinks, or outside the
+          // authorized checkout. Git's literal path is derived from ls-files.
+          const target=path.resolve(candidate.root,file),relative=path.relative(candidate.root,target);
+          if(!relative||relative===".."||relative.startsWith(".."+path.sep)||path.isAbsolute(relative)||!samePath(await realpath(target),target)||!(await lstat(target)).isFile())throw new Error("Untracked file is not a regular file inside the workspace");
+        }
+        const flags=["--no-ext-diff","--no-textconv","--no-color","--unified=3"];
+        const args=isNew?["diff","--no-index",...flags,"--","/dev/null",file]:["diff","--no-renames","--ignore-submodules=dirty",...flags,...compare,"--",file];
+        const result=await authorityExecutor.exec({command:[await resolveGitExecutable(),"--no-optional-locks","--literal-pathspecs",...args],cwd:candidate.root,access:"readOnly",timeoutMs:15000});
+        if(result.exitCode!==0&&!(isNew&&result.exitCode===1))throw new Error("Git file diff inspection failed");
+        const diff=result.stdout.slice(0,24000);
+        if(workingTree&&!diff&&!result.stdoutTruncated)throw new Error("File changed during inspection; refresh the change list");
+        await recheck();
+        const gitFile={file,head,diff,truncated:!!result.stdoutTruncated||result.stdout.length>diff.length,...(workingTree?{workingTree:true}:{})};
         return {id:item.id,gitFile,reviewVersion:reviewVersion(gitFile)};
+      }
+      if(workingTree){
+        await recheck();
+        return {...item,git:{head,changedPaths:changedPaths.slice(0,200),totalPaths:changedPaths.length,pathsTruncated:changedPaths.length>200,untrackedPaths:changedPaths.slice(0,200).filter(p=>untracked.includes(p)),workingTree:true,committedOnly:false}};
       }
       const stats=await git(candidate,"diff","--no-ext-diff","--no-textconv","--stat",item.base_sha,head,"--");
       const diffResult=await authorityExecutor.exec({command:[await resolveGitExecutable(),"--no-optional-locks","diff","--no-ext-diff","--no-textconv","--no-color","--unified=3",item.base_sha,head,"--"],cwd:candidate.root,access:"readOnly",timeoutMs:15000});
@@ -572,7 +597,7 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
       const dirty=!!await git(candidate,"status","--porcelain=v1","--untracked-files=all");
       return {...item,git:{head,changedPaths:changedPaths.slice(0,200),totalPaths:changedPaths.length,pathsTruncated:changedPaths.length>200,stats,diff,diffTruncated:!!diffResult.stdoutTruncated||diffResult.stdout.length>diff.length,dirty,committedOnly:true}};
     }
-    tool("team.inspect","Read task brief, criteria, evidence, blockers and submission. Optionally inspect actual Git changes in the authorized worker workspace. No merge or write.",obj({...teamField,taskId:ref,gitEvidence:z.boolean().default(false),file:z.string().min(1).max(4096).optional(),expectedHead:z.string().regex(/^[0-9a-f]{40,64}$/).optional()}),inspectTaskChanges,true,interactiveMeta);
+    tool("team.inspect","Read task brief, criteria, evidence, blockers and submission. Optionally inspect actual Git changes in the authorized worker workspace. workingTree:true compares the task base to current checkout, including non-ignored untracked files. Default remains committed HEAD. No merge or write.",obj({...teamField,taskId:ref,gitEvidence:z.boolean().default(false),file:z.string().min(1).max(4096).optional(),expectedHead:z.string().regex(/^[0-9a-f]{40,64}$/).optional(),workingTree:z.boolean().default(false)}),inspectTaskChanges,true,interactiveMeta);
     tool("team.scan","Explicitly inspect authorized team workspaces for potentially overlapping changes or logical/allocated storage. Bounded read-only scan; never performs a merge, copy or cleanup.",obj({...teamField,kind:z.enum(["conflicts","storage"])}),async(who,{teamId,kind})=>{
       const main=await authorizedTeam(who,teamId);
       const snapshot=teams.dashboard(who,teamId);
@@ -626,7 +651,7 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
       obj({...teamField,action:z.literal("mission_status")}),
       obj({...teamField,action:z.literal("thread_resume_prompt"),taskId:ref}),
       obj({...teamField,action:z.literal("mailbox_send"),taskId:ref,memberName:label,text:z.string().min(1).max(2000),requestKey:batchKey}),
-      obj({...teamField,action:z.literal("mailbox_review"),taskId:ref,memberName:label,file:z.string().min(1).max(4096),side:z.enum(["original","proposed"]),line:z.number().int().min(1).max(Number.MAX_SAFE_INTEGER),version:versionHash,expectedHead:z.string().regex(/^[0-9a-f]{40,64}$/).optional(),text:z.string().trim().min(1).max(1000),requestKey:batchKey}),
+      obj({...teamField,action:z.literal("mailbox_review"),taskId:ref,memberName:label,file:z.string().min(1).max(4096),side:z.enum(["original","proposed"]),line:z.number().int().min(1).max(Number.MAX_SAFE_INTEGER),version:versionHash,expectedHead:z.string().regex(/^[0-9a-f]{40,64}$/).optional(),workingTree:z.boolean().default(false),text:z.string().trim().min(1).max(1000),requestKey:batchKey}),
       obj({...teamField,action:z.literal("mailbox_list"),taskId:ref}),
       obj({...teamField,action:z.literal("mailbox_ack"),taskId:ref,instructionId:ref}),
       obj({...teamField,action:z.literal("link_chat"),taskId:ref,memberName:label,url:z.string().max(128).nullable(),confirmed:z.literal(true)}),
@@ -657,7 +682,7 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
         if(teams.dashboard(who,args.teamId).team.role!=="leader")throw new Error("Only the coordinator can queue a diff review");
         const item=teams.inspectTask(who,args.teamId,args.taskId);
         if(item.state!=="claimed"||item.owner!==args.memberName||!item.workspace||item.mode!=="write")throw new Error("Task owner changed or is not active; refresh before sending");
-        const inspected=await inspectTaskChanges(who,{teamId:args.teamId,taskId:args.taskId,gitEvidence:true,file:args.file,expectedHead:args.expectedHead});
+        const inspected=await inspectTaskChanges(who,{teamId:args.teamId,taskId:args.taskId,gitEvidence:true,file:args.file,expectedHead:args.expectedHead,workingTree:args.workingTree});
         const text=reviewInstruction(inspected.gitFile??inspected.preview,args);
         const latestAccess=await dashboardAccess(who,args.teamId),latest=teams.inspectTask(who,args.teamId,args.taskId);
         if(!latestAccess.projectRefs.includes(item.workspace)||latest.workspace!==item.workspace||latest.base_sha!==item.base_sha||latest.owner!==item.owner||latest.state!=="claimed")throw new Error("Task or workspace changed; refresh before sending");
