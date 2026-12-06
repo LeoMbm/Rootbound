@@ -1,0 +1,18 @@
+import assert from "node:assert/strict";
+import {localEndpoint,probeChecks,containerChecks,percentile,measure} from "../scripts/benchmark-toolhive.mjs";
+assert.equal(localEndpoint("http://127.0.0.1:1234/mcp").port,"1234");
+for(const url of ["https://example.com/mcp","http://127.0.0.1:1234/admin","http://user:pass@127.0.0.1:1234/mcp","http://0.0.0.0:1234/mcp"])assert.throws(()=>localEndpoint(url),/loopback/);
+assert.equal(percentile([3,1,2],.5),2);
+const probe={readMarker:true,unmountedDenied:true,mountWriteDenied:true,rootWriteDenied:true,tmpWrite:true,network:{connected:false,matched:false},dockerSocketAbsent:true,hostEnvAbsent:true};
+assert.equal(probeChecks(probe).passed,true);
+assert.equal(probeChecks({...probe,network:{connected:true,matched:false}}).passed,false);
+assert.equal(probeChecks({...probe,network:{connected:false,matched:false,invalid:true}}).passed,false);
+const c={HostConfig:{ReadonlyRootfs:true,Privileged:false,NetworkMode:"none"},Mounts:[{Type:"bind",Destination:"/fixture",RW:false}]};
+assert.equal(containerChecks(c).passed,true);
+assert.equal(containerChecks({...c,Mounts:[...c.Mounts,{Type:"bind",Destination:"/host",RW:false}]}).passed,false);
+assert.equal(containerChecks({...c,HostConfig:{...c.HostConfig,Privileged:true}}).passed,false);
+const reply=v=>({content:[{type:"text",text:JSON.stringify(v)}]});
+const fake={listTools:async()=>({tools:[{name:"echo"},{name:"probe"}]}),callTool:async({name,arguments:a})=>name==="echo"?reply({seq:a.seq,readMarker:true}):name==="probe"?reply(probe):{isError:true,content:[{type:"text",text:"Tool not allowed"}]}};
+assert.equal((await measure(fake,"test",{count:10,probes:true,filtered:true})).passed,true);
+assert.equal((await measure({...fake,callTool:async a=>a.name==="hidden"?reply({hidden:true}):fake.callTool(a)},"test",{count:2,probes:true,filtered:true})).passed,false);
+console.log("toolhive-benchmark: ok");

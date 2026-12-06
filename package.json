@@ -46,7 +46,9 @@
     "smoke:context-capture": "node scripts/smoke-context-capture.mjs",
     "smoke:structural-providers": "node scripts/smoke-structural-providers.mjs",
     "bench:context-routing": "node scripts/benchmark-context-routing.mjs",
-    "test:context-routing": "node test/context-routing-benchmark.mjs"
+    "test:context-routing": "node test/context-routing-benchmark.mjs",
+    "bench:toolhive": "node scripts/benchmark-toolhive.mjs",
+    "test:toolhive-bench": "node test/toolhive-benchmark.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/client": "2.0.0",
