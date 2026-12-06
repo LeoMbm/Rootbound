@@ -1,11 +1,12 @@
 name: Rootbound Live Workbench
 on:
   push:
-    branches: [design/studio-lab, design/teams-task-first]
+    branches: [design/studio-lab, design/teams-task-first, design/orchestration-v1]
     paths:
       - "src/**"
       - "test/team-*-browser.mjs"
       - "test/team-tools.mjs"
+      - "test/team-mission.mjs"
       - "package.json"
       - "npm-shrinkwrap.json"
       - ".github/workflows/live-workbench.yml"
@@ -29,6 +30,7 @@ jobs:
           node test/team-dashboard-delta.mjs
           node test/team-native-launch.mjs
           node test/team-agent-experience.mjs
+          node test/team-mission.mjs
       - name: Install Chromium test runner
         run: |
           npm install --prefix "$RUNNER_TEMP/rootbound-ui" --no-save playwright@1.51.1

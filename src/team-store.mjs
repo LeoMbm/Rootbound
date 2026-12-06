@@ -70,6 +70,11 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
       mode TEXT NOT NULL, items TEXT NOT NULL, next_index INTEGER NOT NULL,
       stopped INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS team_missions (
+      team TEXT PRIMARY KEY REFERENCES teams(id),
+      objective TEXT NOT NULL, plan TEXT NOT NULL, task_ids TEXT NOT NULL,
+      parallelism INTEGER NOT NULL CHECK(parallelism BETWEEN 1 AND 4), created INTEGER NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS team_lab_runs (
       team TEXT PRIMARY KEY REFERENCES teams(id), expected INTEGER NOT NULL
     );
@@ -193,6 +198,34 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
     const blocked=last&&["dispatching","uncertain"].includes(last.state);
     return {id:row.batch_id,mode:row.mode,items,nextIndex:row.next_index,created:row.created,
       state:row.stopped?"stopped":blocked?"reconcile":row.next_index>=items.length?"complete":"ready"};
+  }
+  // The task DAG and launch ledger are authoritative; no shadow task states.
+  function missionFor(ref){
+    const mission=query("SELECT * FROM team_missions WHERE team=?",ref);
+    if(!mission)return null;
+    const ids=JSON.parse(mission.task_ids),specs=JSON.parse(mission.plan);
+    const tasks=ids.map(({key,id})=>{
+      const row=task(ref,id),launch=launchFor(id);
+      const waitingFor=JSON.parse(row.deps).filter(dep=>!dependencyAccepted(ref,dep));
+      const blocker=query("SELECT reason FROM team_blockers WHERE task=?",id)?.reason??null;
+      const state=row.invalidated_at?"invalidated":row.state==="accepted"?"accepted":
+        row.state==="submitted"?"review":row.state==="claimed"?(blocker?"blocked":"claimed"):
+        waitingFor.length?"waiting":blocker?"blocked":isReservedLaunch(launch?.state)?"invited":
+        row.assignee?"assigned":"ready";
+      return {id,key,title:row.title,mode:row.mode,state,waitingFor,blocker,priority:specs.find(s=>s.key===key).priority};
+    });
+    const batch=batchFor(ref),queueOpen=!!batch&&["ready","reconcile"].includes(batch.state);
+    const occupied=all("SELECT id,state,assignee FROM tasks WHERE team=? AND state IN ('claimed','pending')",ref)
+      .filter(t=>t.state==="claimed"||t.assignee||isReservedLaunch(launchFor(t.id)?.state)).length;
+    const memberCount=query("SELECT count(*) AS n FROM members WHERE team=? AND left_at IS NULL",ref).n;
+    const outstanding=query("SELECT count(*) AS n FROM team_launches l JOIN tasks t ON t.id=l.task WHERE t.team=? AND l.state IN ('dispatching','sent','draft','uncertain')",ref).n;
+    const slots=Math.max(0,Math.min(mission.parallelism-occupied,32-memberCount-outstanding));
+    const counts=Object.fromEntries(["ready","waiting","invited","assigned","claimed","blocked","review","accepted","invalidated"].map(s=>[s,tasks.filter(t=>t.state===s).length]));
+    const nextTaskIds=queueOpen||counts.invalidated?[]:tasks.filter(t=>t.state==="ready").sort((a,b)=>b.priority-a.priority||a.key.localeCompare(b.key)).slice(0,slots).map(t=>t.id);
+    return {objective:mission.objective,created:mission.created,parallelism:mission.parallelism,tasks,counts,occupied,slots,nextTaskIds,
+      state:counts.accepted===tasks.length?"complete":counts.invalidated?"needs_repair":queueOpen?(batch.state==="reconcile"?"reconcile":"resume_queue"):
+        nextTaskIds.length?"ready":counts.review?"review":counts.blocked?"blocked":"waiting",
+      launchQueueId:queueOpen?batch.id:null,modelTurnStarted:false};
   }
   function prepareLaunchInternal(identity,ref,taskId,mode){
     member(identity,ref,true,false);
@@ -571,6 +604,13 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
     startLaunchBatch(identity,ref,taskIds,mode){
       return tx(()=>{
         member(identity,ref,true,false);
+        // Compute and persist the next wave inside the existing transaction.
+        if(taskIds===null){
+          const mission=missionFor(ref);
+          if(!mission)fail("No mission planned");
+          if(mission.state!=="ready"||!mission.nextTaskIds.length)fail("No mission tasks ready to launch; refresh or review the existing queue");
+          taskIds=mission.nextTaskIds;
+        }
         if(!LAUNCH_MODES.includes(mode)||!Array.isArray(taskIds)||!taskIds.length||taskIds.length>4||
            new Set(taskIds).size!==taskIds.length||(mode==="draft"&&taskIds.length!==1))fail("Invalid launch queue");
         const old=batchFor(ref);
@@ -700,6 +740,37 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
         return {left:true};
       });
     },
+    createMission(identity,ref,{objective,tasks,parallelism=4}){
+      return tx(()=>{
+        member(identity,ref,true,false);
+        const goal=bounded(objective,4000);
+        if(!Number.isInteger(parallelism)||parallelism<1||parallelism>4)fail("Mission parallelism must be 1–4");
+        if(!Array.isArray(tasks)||tasks.length<1||tasks.length>16)fail("Mission requires 1–16 tasks");
+        const specs=tasks.map(s=>{
+          if(typeof s.key!=="string"||!/^[a-zA-Z0-9_-]{1,48}$/.test(s.key))fail("Invalid mission task key");
+          const deps=s.deps??[],priority=s.priority??0,criteria=s.criteria??[];
+          if(!Array.isArray(deps)||deps.length>15||new Set(deps).size!==deps.length||!Number.isInteger(priority)||priority<0||priority>100)fail("Invalid mission dependency or priority");
+          if(!Array.isArray(criteria)||criteria.length>24)fail("Invalid mission criteria");
+          return {key:s.key,title:bounded(s.title,200),brief:bounded(s.brief),mode:s.mode,deps,priority,criteria:criteria.map(c=>bounded(c,240))};
+        });
+        const ordered=orderTemplateTasks(specs),encoded=JSON.stringify(specs);
+        const existing=query("SELECT * FROM team_missions WHERE team=?",ref);
+        if(existing){
+          if(existing.objective!==goal||existing.plan!==encoded||existing.parallelism!==parallelism)fail("Mission already exists; use a new team for a different plan");
+          return missionFor(ref);
+        }
+        if(query("SELECT 1 FROM tasks WHERE team=?",ref))fail("Create a new empty team before planning a mission");
+        const mapping=new Map();
+        for(const spec of ordered){
+          const created=insertTask(identity,ref,{...spec,deps:spec.deps.map(key=>mapping.get(key))});
+          mapping.set(spec.key,created.id);
+        }
+        run("INSERT INTO team_missions VALUES(?,?,?,?,?,?)",ref,goal,encoded,JSON.stringify(specs.map(s=>({key:s.key,id:mapping.get(s.key)}))),parallelism,now());
+        event(identity,ref,"mission_created",{taskCount:specs.length,parallelism});
+        return missionFor(ref);
+      });
+    },
+    mission(identity,ref){member(identity,ref,false,false);return missionFor(ref);},
     addTask(identity, ref, spec) { return tx(()=>insertTask(identity,ref,spec)); },
     addTemplate(identity,ref,name,brief) {
       return tx(()=>{

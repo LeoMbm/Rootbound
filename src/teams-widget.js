@@ -779,14 +779,14 @@
   function updateLaunch(taskId,launch){
     const task=data?.tasks.find(t=>t.id===taskId);if(task)task.launch=launch;
   }
-  async function launchBatch(taskIds,launchMode,resume=null){
+  async function launchBatch(taskIds,launchMode,resume=null,mission=false){
     if(launching||writing||closed||!ready||!nativeMessage||data?.team?.role!=="leader")return;
-    if(!resume&&(!taskIds.length||taskIds.length>4||(launchMode==="draft"&&taskIds.length!==1)))return;
+    if(!resume&&!mission&&(!taskIds.length||taskIds.length>4||(launchMode==="draft"&&taskIds.length!==1)))return;
     const teamId=data.team.id;launching=true;writing=true;pauseLaunch=false;clearTimeout(timer);
     let queue=resume;
     launchNote="Preparing launch queue…";render(true);
     try{
-      if(!queue)queue=await call("team.launch",{teamId,action:"batch_start",taskIds,mode:launchMode,confirmed:true});
+      if(!queue)queue=await call("team.launch",mission?{teamId,action:"mission_batch_start",confirmed:true}:{teamId,action:"batch_start",taskIds,mode:launchMode,confirmed:true});
       if(closed||data?.team?.id!==teamId)return;
       setQueue(queue);render(true);
       while(queue.state==="ready"&&!pauseLaunch&&!closed&&data?.team?.id===teamId){
@@ -921,6 +921,21 @@
     const queue=data.setup?.launchQueue;
     if(queue)n.append(queueView(queue));
     const queueOpen=queue&&["ready","reconcile"].includes(queue.state);
+    const mission=data.setup?.mission;
+    if(mission){
+      const summary=panel("Mission",el("p",mission.objective),muted(mission.counts.accepted+"/"+mission.tasks.length+" accepted · "+mission.counts.review+" to review · "+mission.counts.waiting+" waiting for dependencies"));
+      const taskById=new Map(mission.tasks.map(t=>[t.id,t]));
+      const labels={ready:"Ready",waiting:"Waiting for dependencies",invited:"Invitation reserved",assigned:"Assigned",claimed:"Claimed",blocked:"Blocked",review:"Review required",accepted:"Accepted",invalidated:"Invalidated"};
+      for(const task of mission.tasks)summary.append(item(row(group(el("strong",task.title),muted(task.waitingFor.map(id=>taskById.get(id)?.title||id).join(", "))),muted(labels[task.state]||task.state))));
+      if(mission.state==="ready"&&capable&&!queueOpen){
+        const next=btn("Launch next wave ("+mission.nextTaskIds.length+")",()=>launchBatch([],"send",null,true),"primary");
+        next.disabled=writing||launching;summary.append(next);
+      }else if(mission.state==="complete")summary.append(muted("All mission tasks accepted."));
+      else if(mission.state==="needs_repair")summary.append(muted("An accepted prerequisite was invalidated. Resolve it before continuing the mission."));
+      else if(mission.state==="review")summary.append(btn("Review results",()=>go("review"),"primary"));
+      summary.append(muted("Next tasks are calculated on the server. Launching requires your click; submitted reports require review."));
+      n.append(summary);
+    }
     const eligible=data.tasks.filter(launchEligible);
     for(const id of [...launchSelection])if(!eligible.some(t=>t.id===id))launchSelection.delete(id);
     if(capable&&eligible.length&&!queueOpen){

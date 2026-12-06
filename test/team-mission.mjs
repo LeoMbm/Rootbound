@@ -1,0 +1,75 @@
+import assert from "node:assert/strict";
+import {mkdtemp,rm} from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import {openTeamStore} from "../src/team-store.mjs";
+const dir=await mkdtemp(path.join(os.tmpdir(),"rootbound-mission-"));
+const file=path.join(dir,"teams.sqlite");
+const lead={scope:"scope",session:"lead"},worker=n=>({scope:"scope",session:"worker"+n});
+let store;
+try{
+  store=openTeamStore(file);
+  const team=store.create(lead,{name:"Mission",projectRef:"main",memberName:"Lead"}).team.id;
+  const spec=(key,deps=[],priority=0)=>({key,title:key,brief:"Read only",mode:"readonly",deps,priority,criteria:["Evidence"]});
+  const plan={objective:"Research then synthesize",parallelism:2,tasks:[spec("synthesis",["a","b","c"],100),spec("a",[],20),spec("b",[],10),spec("c")]};
+  assert.throws(()=>store.createMission(lead,team,{...plan,tasks:[spec("x",["y"]),spec("y",["x"])]}),/cyclic/i);
+  assert.throws(()=>store.createMission(lead,team,{...plan,tasks:[spec("x",["missing"])]}),/missing/i);
+  assert.equal(store.dashboard(lead,team).tasks.length,0);
+  const mission=store.createMission(lead,team,plan);
+  const ids=Object.fromEntries(mission.tasks.map(t=>[t.key,t.id]));
+  assert.deepEqual(mission.nextTaskIds,[ids.a,ids.b]);
+  assert.deepEqual(store.createMission(lead,team,plan).tasks.map(t=>t.id),mission.tasks.map(t=>t.id));
+  assert.throws(()=>store.createMission(lead,team,{...plan,objective:"different"}),/already exists/i);
+  store.join(worker(0),team,"Other");
+  assert.throws(()=>store.createMission(worker(0),team,plan),/leader/i);
+  assert.throws(()=>store.prepareLaunch(lead,team,ids.synthesis,"send"),/dependencies/i);
+  const queue=store.startLaunchBatch(lead,team,null,"send");
+  assert.deepEqual(queue.items.map(t=>t.taskId),[ids.a,ids.b]);
+  assert.throws(()=>store.startLaunchBatch(lead,team,null,"send"),/no mission tasks ready/i);
+  const first=store.nextLaunchBatch(lead,team,queue.id,0);
+  const launch=first.prepared.launch.id;
+  store.close();store=openTeamStore(file);
+  assert.equal(store.mission(lead,team).state,"reconcile");
+  assert.equal(store.launchBatch(lead,team).nextIndex,1);
+  assert.throws(()=>store.nextLaunchBatch(lead,team,queue.id,0),/changed/i);
+  assert.throws(()=>store.startLaunchBatch(lead,team,null,"send"),/no mission tasks ready/i);
+  store.joinLaunch(worker(1),team,ids.a,launch);
+  store.claim(worker(1),team,ids.a,"main");
+  const second=store.nextLaunchBatch(lead,team,queue.id,1);
+  store.joinLaunch(worker(2),team,ids.b,second.prepared.launch.id);
+  store.claim(worker(2),team,ids.b,"main");
+  assert.equal(store.mission(lead,team).occupied,2);
+  assert.deepEqual(store.mission(lead,team).nextTaskIds,[]);
+  function submit(w,id){
+    const c=store.detail(w,team,id).criteria[0];
+    store.submit(w,team,id,"Observed result",null,null,[{criterionId:c.id,note:"Read evidence"}]);
+    return c.id;
+  }
+  function accept(id,c){
+    store.criterion(lead,team,id,c,"verify","Checked");
+    store.review(lead,team,id,true,"Accepted");
+  }
+  const ca=submit(worker(1),ids.a),cb=submit(worker(2),ids.b);
+  assert.equal(store.mission(lead,team).counts.review,2);
+  assert.deepEqual(store.mission(lead,team).nextTaskIds,[ids.c]);
+  accept(ids.a,ca);accept(ids.b,cb);
+  const wave=store.startLaunchBatch(lead,team,null,"send");
+  const third=store.nextLaunchBatch(lead,team,wave.id,0);
+  store.joinLaunch(worker(3),team,ids.c,third.prepared.launch.id);
+  store.claim(worker(3),team,ids.c,"main");
+  const cc=submit(worker(3),ids.c);
+  assert.equal(store.mission(lead,team).tasks.find(t=>t.key==="synthesis").state,"waiting");
+  accept(ids.c,cc);
+  assert.deepEqual(store.mission(lead,team).nextTaskIds,[ids.synthesis]);
+  const final=store.startLaunchBatch(lead,team,null,"send");
+  const last=store.nextLaunchBatch(lead,team,final.id,0);
+  assert.ok(last.prepared.prompt.includes("team.inspect"));
+  store.joinLaunch(worker(4),team,ids.synthesis,last.prepared.launch.id);
+  store.claim(worker(4),team,ids.synthesis,"main");
+  assert.deepEqual(new Set(store.detail(worker(4),team,ids.synthesis).deps),new Set([ids.a,ids.b,ids.c]));
+  accept(ids.synthesis,submit(worker(4),ids.synthesis));
+  assert.equal(store.mission(lead,team).state,"complete");
+  assert.equal(store.mission(lead,team).modelTurnStarted,false);
+  assert.throws(()=>store.startLaunchBatch(lead,team,null,"send"),/no mission tasks ready/i);
+  console.log("team-mission: ok (atomic DAG, priority, review gates, persistent dispatch, replay and completion)");
+}finally{store?.close();await rm(dir,{recursive:true,force:true});}

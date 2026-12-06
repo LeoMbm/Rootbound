@@ -37,6 +37,8 @@ const workflow=Object.freeze({
     search_batch:"teamId, taskId, queries: [{query, glob?, maxResults?}] (1–5, read-only)",
     publish_batch:"teamId, notes: [text], batchId (stable unique retry key)",
     submit_bundle:"teamId, taskId, result, evidence: [{criterionId,note}]",
+    mission_plan:"teamId, objective, parallelism (1–4), tasks (1–16; each key, title, brief, mode, criteria, deps by key, priority 0–100); use a new empty team",
+    mission_status:"teamId; reports ready tasks, review and waiting; no execution",
     performance:"teamId (leader only)",
     providers:"teamId (read provider catalogue)",
     provider_call:"teamId, taskId, provider (auto/codegraph/rtk), operation, query? (auto: structural symbol/context/impact/callers; rtk: explicitly lossy Git summary)",
@@ -51,6 +53,8 @@ function workflowFor(){return {...workflow,contextAvailability:contextAvailabili
 const versionHash=z.string().regex(/^[a-f0-9]{64}$/);
 const knownVersions=z.object({sections:z.record(z.enum(["team","members","setup","capacity","detail","modelTurnStarted"]),versionHash),tasks:z.record(ref,versionHash).refine(v=>Object.keys(v).length<=256)}).strict();
 const taskSpec=z.object({title:label,brief:body,mode:z.enum(["readonly","write"]),criteria:z.array(z.string().min(1).max(240)).max(24).default([])}).strict();
+const missionKey=z.string().regex(/^[a-zA-Z0-9_-]{1,48}$/);
+const missionSpec=taskSpec.extend({key:missionKey,deps:z.array(missionKey).max(15).default([]),priority:z.number().int().min(0).max(100).default(0)}).strict();
 export const TEAM_TOOL_NAMES=Object.freeze(["team.create","team.join","team.status","team.tasks","team.claim","team.submit","team.review","team.memory","team.messages","team.dashboard","team.control","team.inspect","team.scan","team.integrate","team.performance","team.launch","team.library"]);
 const uri="ui://rootbound/teams-v2.html";
 const widgetMeta={ui:{resourceUri:uri,visibility:["model","app"]},"openai/outputTemplate":uri};
@@ -139,7 +143,7 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
     const policy=teams.workspacePolicy(current.connectionId,data.team.projectRef);
     const launchQueue=data.team.role==="leader"?teams.launchBatch(who,teamId):null;
     const lab=teams.labInfo(who,teamId);
-    return {...data,setup:{launchQueue,lab,contextProviders:contextAvailability(),automatic:policy?.enabled===true,allowCopy:policy?.allowCopy===true,autoClean:policy?.autoClean===true,exclude:policy?.limits?.exclude??[],allowUiExclusions:policy?.allowUiExclusions===true},capacity:{configured:maxConcurrent,buffered:commandCapacity(),provisioning:managedWorkspaces?.provisioningCapacity?.()??null,activeTeamCommands:teams.unsettledCommandIds().filter(id=>activeStatuses.has(store.getCommand(id)?.status)).length}};
+    return {...data,setup:{launchQueue,lab,mission:teams.mission(who,teamId),contextProviders:contextAvailability(),automatic:policy?.enabled===true,allowCopy:policy?.allowCopy===true,autoClean:policy?.autoClean===true,exclude:policy?.limits?.exclude??[],allowUiExclusions:policy?.allowUiExclusions===true},capacity:{configured:maxConcurrent,buffered:commandCapacity(),provisioning:managedWorkspaces?.provisioningCapacity?.()??null,activeTeamCommands:teams.unsettledCommandIds().filter(id=>activeStatuses.has(store.getCommand(id)?.status)).length}};
   }
   async function gitRaw(workspace,...args) {
     const result=await authorityExecutor.exec({command:[await resolveGitExecutable(),"--no-optional-locks",...args],cwd:workspace.root,access:"readOnly",timeoutMs:15000});
@@ -446,6 +450,7 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
       obj({...teamField,action:z.literal("prepare"),taskId:ref,mode:z.enum(["send","draft"]),confirmed:z.literal(true)}),
       obj({...teamField,action:z.literal("receipt"),taskId:ref,launchId:ref,outcome:z.enum(["sent","draft","uncertain"]),diagnostic:z.enum(["timeout","rejected","invalid_response","interrupted"]).optional()}),
       obj({...teamField,action:z.literal("batch_start"),taskIds:z.array(ref).min(1).max(4),mode:z.enum(["send","draft"]),confirmed:z.literal(true)}),
+      obj({...teamField,action:z.literal("mission_batch_start"),confirmed:z.literal(true)}),
       obj({...teamField,action:z.literal("batch_next"),batchId:ref,index:z.number().int().min(0).max(3),confirmed:z.literal(true)}),
       obj({...teamField,action:z.literal("batch_stop"),batchId:ref,confirmed:z.literal(true)}),
       obj({...teamField,action:z.literal("lab_create"),size:z.union([z.literal(1),z.literal(4)]),confirmed:z.literal(true)}),
@@ -456,6 +461,7 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
       if(args.action==="invitation")return teams.launchInvitation(who,args.teamId,args.taskId,args.launchId);
       if(args.action==="receipt")return teams.launchReceipt(who,args.teamId,args.taskId,args.launchId,args.outcome,args.diagnostic??null);
       if(args.action==="batch_start")return teams.startLaunchBatch(who,args.teamId,args.taskIds,args.mode);
+      if(args.action==="mission_batch_start")return teams.startLaunchBatch(who,args.teamId,null,"send");
       if(args.action==="batch_next")return teams.nextLaunchBatch(who,args.teamId,args.batchId,args.index,id=>busy.has(id));
       if(args.action==="batch_stop")return teams.stopLaunchBatch(who,args.teamId,args.batchId);
       if(args.action==="lab_create"){
@@ -564,7 +570,9 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
           incomplete:items.length<tasks.length||items.some(x=>x.error||x.truncated||x.storage?.truncated)||overlaps.length>200,modelTurnStarted:false};
       }finally{scans.delete(teamId);}
     },true,interactiveMeta);
-    tool("team.control","Teams workflow and compatibility actions: request_resume (teamId; requires local CLI approval), resume (teamId, requestId), rename (teamId, name; coordinator only), join_claim (teamId, taskId, memberName, optional launchId for native invitations), search_batch (teamId, taskId, queries), publish_batch (teamId, notes, batchId), submit_bundle (teamId, taskId, result, evidence), performance (teamId), providers (teamId), provider_call (teamId, taskId, provider auto/codegraph/rtk, operation incl. symbol, query?), context_read (teamId, taskId, paths, queries, cursor?). Also report_batch/verify_batch/reopen_batch (entries), report, verify, reopen, blocker, transfer and exclude_future. No model turn or conversation launch.",z.discriminatedUnion("action",[
+    tool("team.control","Teams workflow and compatibility actions: request_resume (teamId; requires local CLI approval), resume (teamId, requestId), rename (teamId, name; coordinator only), join_claim (teamId, taskId, memberName, optional launchId for native invitations), search_batch (teamId, taskId, queries), publish_batch (teamId, notes, batchId), submit_bundle (teamId, taskId, result, evidence), performance (teamId), providers (teamId), provider_call (teamId, taskId, provider auto/codegraph/rtk, operation incl. symbol, query?), context_read (teamId, taskId, paths, queries, cursor?). Also mission_plan (objective, tasks with unique key, deps by key, priority, parallelism) on a new empty team; mission_status; report_batch/verify_batch/reopen_batch, report, verify, reopen, blocker, transfer and exclude_future. No model turn or conversation launch.",z.discriminatedUnion("action",[
+      obj({...teamField,action:z.literal("mission_plan"),objective:z.string().min(1).max(4000),parallelism:z.number().int().min(1).max(4).default(4),tasks:z.array(missionSpec).min(1).max(16)}),
+      obj({...teamField,action:z.literal("mission_status")}),
       obj({...teamField,action:z.literal("request_resume")}),
       obj({...teamField,action:z.literal("resume"),requestId:ref}),
       obj({...teamField,action:z.literal("rename"),name:label}),
@@ -583,6 +591,11 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
       obj({...teamField,taskId:ref,action:z.literal("exclude_future"),relative:z.string().min(1).max(4096),confirmed:z.literal(true)}),
     ]),async(who,args,ctx)=>{
       const currentAccess=await dashboardAccess(who,args.teamId);
+      if(args.action==="mission_plan"){
+        teams.createMission(who,args.teamId,args);
+        return {...await dashboard(who,args.teamId),workflow:workflowFor()};
+      }
+      if(args.action==="mission_status")return {mission:teams.mission(who,args.teamId),modelTurnStarted:false};
       if(args.action==="request_resume"){
         const request=teams.requestResume(who,args.teamId,currentAccess.connectionId);
         return {...request,...(request.requestId?{localApprovalCommand:"rootbound teams approve-resume "+request.requestId}:{})};
