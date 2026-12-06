@@ -1,0 +1,583 @@
+import { DatabaseSync } from "node:sqlite";
+import { randomUUID } from "node:crypto";
+import { teamTemplate } from "./team-templates.mjs";
+
+const fail = message => { throw new Error(message); };
+const id = () => randomUUID();
+const bounded = (value, max = 8000) => {
+  if (typeof value !== "string" || !value.trim() || value.length > max) fail("Invalid or oversized team text");
+  return value.trim();
+};
+
+export function openTeamStore(filename, { now = Date.now } = {}) {
+  const db = new DatabaseSync(filename);
+  db.exec(`
+    PRAGMA journal_mode=WAL;
+    PRAGMA foreign_keys=ON;
+    PRAGMA busy_timeout=5000;
+    CREATE TABLE IF NOT EXISTS teams (
+      id TEXT PRIMARY KEY, scope TEXT NOT NULL, name TEXT NOT NULL, project_ref TEXT NOT NULL,
+      leader TEXT NOT NULL, created INTEGER NOT NULL, UNIQUE(scope,name)
+    );
+    CREATE TABLE IF NOT EXISTS members (
+      team TEXT NOT NULL REFERENCES teams(id), session TEXT NOT NULL, name TEXT NOT NULL, seen INTEGER NOT NULL, left_at INTEGER,
+      PRIMARY KEY(team,session)
+    );
+    CREATE TABLE IF NOT EXISTS tasks (
+      id TEXT PRIMARY KEY, team TEXT NOT NULL REFERENCES teams(id), title TEXT NOT NULL, brief TEXT NOT NULL,
+      mode TEXT NOT NULL CHECK(mode IN ('readonly','write')), deps TEXT NOT NULL,
+      state TEXT NOT NULL CHECK(state IN ('pending','claimed','submitted','accepted')),
+      owner TEXT, workspace TEXT, base_sha TEXT, branch TEXT, result TEXT, commit_sha TEXT, review TEXT, created INTEGER NOT NULL
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS team_one_workspace ON tasks(workspace) WHERE mode='write' AND state IN ('claimed','submitted');
+    CREATE TABLE IF NOT EXISTS team_criteria (
+      id TEXT PRIMARY KEY, task TEXT NOT NULL REFERENCES tasks(id), title TEXT NOT NULL,
+      position INTEGER NOT NULL, state TEXT NOT NULL CHECK(state IN ('pending','reported','verified')),
+      evidence TEXT, review TEXT
+    );
+    CREATE TABLE IF NOT EXISTS team_blockers (
+      task TEXT PRIMARY KEY REFERENCES tasks(id), reason TEXT NOT NULL, created INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS team_workspace_policies (
+      connection TEXT NOT NULL, project_ref TEXT NOT NULL, policy TEXT NOT NULL,
+      PRIMARY KEY(connection,project_ref)
+    );
+    CREATE TABLE IF NOT EXISTS team_managed_workspaces (
+      task TEXT PRIMARY KEY REFERENCES tasks(id), connection TEXT NOT NULL,
+      project_ref TEXT NOT NULL, workspace_ref TEXT NOT NULL UNIQUE,
+      record TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS team_managed_workspace_meta (
+      task TEXT PRIMARY KEY REFERENCES team_managed_workspaces(task) ON DELETE CASCADE,
+      connection TEXT NOT NULL, project_ref TEXT NOT NULL, workspace_ref TEXT NOT NULL, meta TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS team_managed_meta_project ON team_managed_workspace_meta(connection,project_ref);
+    CREATE TABLE IF NOT EXISTS team_provisioning (
+      task TEXT PRIMARY KEY REFERENCES tasks(id), state TEXT NOT NULL, detail TEXT NOT NULL,
+      updated INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS team_cleanup_locks (
+      workspace TEXT PRIMARY KEY
+    );
+    CREATE TABLE IF NOT EXISTS team_commands (
+      command_id TEXT PRIMARY KEY, task TEXT NOT NULL REFERENCES tasks(id), session TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS team_events (
+      seq INTEGER PRIMARY KEY AUTOINCREMENT, team TEXT NOT NULL REFERENCES teams(id), actor TEXT NOT NULL,
+      kind TEXT NOT NULL, body TEXT NOT NULL, created INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS team_events_cursor ON team_events(team,seq);
+    CREATE TABLE IF NOT EXISTS team_memory_batches (team TEXT NOT NULL REFERENCES teams(id), actor TEXT NOT NULL, batch_id TEXT NOT NULL, notes TEXT NOT NULL, PRIMARY KEY(team,actor,batch_id));
+  `);
+  const query = (sql, ...args) => db.prepare(sql).get(...args);
+  const all = (sql, ...args) => db.prepare(sql).all(...args);
+  const run = (sql, ...args) => db.prepare(sql).run(...args);
+  function tx(fn) {
+    db.exec("BEGIN IMMEDIATE");
+    try { const result = fn(); db.exec("COMMIT"); return result; }
+    catch (error) { db.exec("ROLLBACK"); throw error; }
+  }
+  tx(() => {
+    if (!all("PRAGMA table_info(tasks)").some(column => column.name === "assignee")) db.exec("ALTER TABLE tasks ADD COLUMN assignee TEXT");
+    if (!all("PRAGMA table_info(team_commands)").some(column => column.name === "last_status")) db.exec("ALTER TABLE team_commands ADD COLUMN last_status TEXT");
+    // Separate physical table, not a trailing column in a huge SQLite row.
+    // Backfill only records absent from the metadata table.
+    db.exec(`INSERT OR IGNORE INTO team_managed_workspace_meta(task,connection,project_ref,workspace_ref,meta)
+      SELECT task,connection,project_ref,workspace_ref,json_object(
+        'source',json_extract(record,'$.source'),'root',json_extract(record,'$.root'),
+        'rootIdentity',json_extract(record,'$.rootIdentity'),'status',json_extract(record,'$.status'),
+        'mode',json_extract(record,'$.mode'),'baselineBytes',json_extract(record,'$.baseline.bytes'),
+        'skipped',coalesce(json_array_length(record,'$.baseline.skipped'),0),
+        'reservationBytes',json_extract(record,'$.snapshotLimits.maxBytes'),
+        'integrationStatus',json_extract(record,'$.integration.status'))
+      FROM team_managed_workspaces w WHERE NOT EXISTS(SELECT 1 FROM team_managed_workspace_meta m WHERE m.task=w.task)`);
+    db.exec("CREATE INDEX IF NOT EXISTS team_commands_task ON team_commands(task)");
+    const columns=all("PRAGMA table_info(tasks)");
+    if(!columns.some(c=>c.name==="workspace_kind"))db.exec("ALTER TABLE tasks ADD COLUMN workspace_kind TEXT");
+    if(!columns.some(c=>c.name==="submission_digest"))db.exec("ALTER TABLE tasks ADD COLUMN submission_digest TEXT");
+    if(!columns.some(c=>c.name==="invalidated_at"))db.exec("ALTER TABLE tasks ADD COLUMN invalidated_at INTEGER");
+    // A submitted read-only report awaits review, not execution. Keep write
+    // submissions reserved until review/integration. Migrate the old index in
+    // the same transaction, without rewriting historical tasks or evidence.
+    db.exec("CREATE UNIQUE INDEX IF NOT EXISTS team_one_active_v2 ON tasks(owner) WHERE state='claimed' OR (state='submitted' AND mode='write')");
+    db.exec("DROP INDEX IF EXISTS team_one_active");
+  });
+  function team(identity, ref) {
+    return query("SELECT * FROM teams WHERE id=? AND scope=?", ref, identity.scope) ?? fail("Team not found on this connection");
+  }
+  function member(identity, ref, leader = false, touch = true) {
+    const t = team(identity, ref);
+    if (!query("SELECT 1 FROM members WHERE team=? AND session=? AND left_at IS NULL", ref, identity.session)) fail("Join the team first");
+    if (leader && t.leader !== identity.session) fail("Only the team leader can perform this operation");
+    if (touch) run("UPDATE members SET seen=? WHERE team=? AND session=?", now(), ref, identity.session);
+    return t;
+  }
+  function task(ref, taskId) {
+    return query("SELECT * FROM tasks WHERE id=? AND team=?", taskId, ref) ?? fail("Task not found");
+  }
+  function event(identity, ref, kind, body) {
+    run("INSERT INTO team_events(team,actor,kind,body,created) VALUES(?,?,?,?,?)", ref, identity.session, kind, JSON.stringify(body), now());
+  }
+  function dependencyAccepted(ref,taskId){const item=task(ref,taskId);return item.state==="accepted"&&!item.invalidated_at;}
+  function publicTask(t) {
+    const { owner, assignee, ...rest } = t;
+    const person = owner ? query("SELECT name FROM members WHERE team=? AND session=?", t.team, owner) : null;
+    const assigned = assignee ? query("SELECT name FROM members WHERE team=? AND session=?", t.team, assignee) : null;
+    return { ...rest, state:t.invalidated_at?"invalidated":t.state, owner: person?.name ?? null, assignee: assigned?.name ?? null, deps: JSON.parse(t.deps) };
+  }
+  function snapshot(identity, ref, touch = true) {
+    const t = member(identity, ref, false, touch);
+    return {
+      team: { id: t.id, name: t.name, projectRef: t.project_ref, role: t.leader === identity.session ? "leader" : "worker" },
+      members: all("SELECT name,seen,session=? AS self,session=? AS leader FROM members WHERE team=? AND left_at IS NULL ORDER BY seen DESC", identity.session, t.leader, ref),
+      tasks: all("SELECT * FROM tasks WHERE team=? ORDER BY created,id", ref).map(publicTask),
+      modelTurnStarted: false,
+    };
+  }
+  function insertTask(identity, ref, { title, brief, mode, deps = [], criteria = [] }) {
+    member(identity, ref, true);
+    if (!["readonly","write"].includes(mode) || !Array.isArray(deps) || deps.length > 32 || new Set(deps).size !== deps.length) fail("Invalid task mode or dependencies");
+    if (query("SELECT count(*) AS n FROM tasks WHERE team=?",ref).n >= 256) fail("Team task limit reached");
+    for (const dep of deps) task(ref, dep);
+    if (!Array.isArray(criteria) || criteria.length > 24) fail("At most 24 criteria per task");
+    const titles = criteria.map(value => bounded(value,240));
+    if (new Set(titles).size !== titles.length) fail("Duplicate criteria");
+    const taskId = id();
+    run("INSERT INTO tasks(id,team,title,brief,mode,deps,state,created) VALUES(?,?,?,?,?,?,?,?)", taskId,ref,bounded(title,200),bounded(brief),mode,JSON.stringify(deps),"pending",now());
+    titles.forEach((title,index) => run("INSERT INTO team_criteria(id,task,title,position,state) VALUES(?,?,?,?,?)",id(),taskId,title,index,"pending"));
+    event(identity,ref,"task_created",{taskId});
+    return publicTask(task(ref,taskId));
+  }
+  function updateCriterion(identity,ref,taskId,t,item,criterionId,action,note){
+    const c=query("SELECT * FROM team_criteria WHERE id=? AND task=?",criterionId,taskId);
+    if(!c)fail("Criterion not found");
+    const message=bounded(note);
+    if(action==="report"){
+      if(item.owner!==identity.session||item.state!=="claimed"||c.state==="verified")fail("Only the active worker can report an unverified criterion");
+      run("UPDATE team_criteria SET state='reported',evidence=?,review=NULL WHERE id=?",message,criterionId);
+    }else if(action==="verify"||action==="reopen"){
+      if(t.leader!==identity.session||!["claimed","submitted"].includes(item.state))fail("Only the leader can review an active criterion");
+      if(action==="verify"&&c.state!=="reported")fail("Criterion requires reported evidence");
+      if(action==="reopen"&&c.state==="pending")fail("Criterion is already pending");
+      run("UPDATE team_criteria SET state=?,review=? WHERE id=?",action==="verify"?"verified":"pending",message,criterionId);
+    }else fail("Unknown criterion action");
+    event(identity,ref,"criterion_"+action,{taskId,criterionId});
+  }
+  function updateCriteria(identity,ref,taskId,t,item,action,entries){
+    if(!Array.isArray(entries)||!entries.length||entries.length>24||new Set(entries.map(e=>e.criterionId)).size!==entries.length)fail("Batch requires 1–24 distinct criteria");
+    for(const entry of entries)updateCriterion(identity,ref,taskId,t,item,entry.criterionId,action,entry.note);
+  }
+  return {
+    close() { db.close(); },
+    // Local operator/service methods. These are never directly registered as
+    // remote tools; only the bounded provisioning service calls them.
+    setWorkspacePolicy(connection,projectRef,policy) {
+      return tx(()=>{
+        const old=this.workspacePolicy(connection,projectRef);
+        // Existing workspaces must retain the previous policy, not inherit new exclusions.
+        if(old?.limits)run("UPDATE team_managed_workspaces SET record=json_set(record,'$.snapshotLimits',json(?)) WHERE connection=? AND project_ref=? AND json_type(record,'$.baseline')='object' AND json_type(record,'$.snapshotLimits') IS NULL",JSON.stringify(old.limits),connection,projectRef);
+        run("INSERT INTO team_workspace_policies VALUES(?,?,?) ON CONFLICT(connection,project_ref) DO UPDATE SET policy=excluded.policy",connection,projectRef,JSON.stringify(policy));
+      });
+    },
+    provisioning(taskId) {
+      const row=query("SELECT state,detail,updated FROM team_provisioning WHERE task=?",taskId);
+      return row?{...JSON.parse(row.detail),state:row.state,updated:row.updated}:null;
+    },
+    provisioningStatus(identity,ref,taskId,state,detail={}) {
+      return tx(()=>{
+      member(identity,ref,false,false);task(ref,taskId);
+      if(!["queued","provisioning","retrying","failed","ready"].includes(state))fail("Invalid provisioning state");
+      const actor=query("SELECT name FROM members WHERE team=? AND session=?",ref,identity.session)?.name;
+      const data={...detail,worker:actor};
+      run("INSERT INTO team_provisioning VALUES(?,?,?,?) ON CONFLICT(task) DO UPDATE SET state=excluded.state,detail=excluded.detail,updated=excluded.updated",taskId,state,JSON.stringify(data),now());
+      if(["queued","retrying","failed","ready"].includes(state))event(identity,ref,"provisioning_"+state,{taskId,...data});
+      });
+    },
+    workspacePolicy(connection,projectRef) {
+      const row=query("SELECT policy FROM team_workspace_policies WHERE connection=? AND project_ref=?",connection,projectRef);
+      return row?JSON.parse(row.policy):null;
+    },
+    workspacePolicies(connection) {
+      return all("SELECT project_ref,policy FROM team_workspace_policies WHERE connection=?",connection).map(r=>({projectRef:r.project_ref,...JSON.parse(r.policy)}));
+    },
+    hasWorkspacePolicies() {return !!query("SELECT 1 FROM team_workspace_policies WHERE json_extract(policy,'$.enabled')=1 LIMIT 1");},
+    managedWorkspace(taskId) {
+      const row=query("SELECT * FROM team_managed_workspaces WHERE task=?",taskId);
+      return row?{...JSON.parse(row.record),taskId:row.task,connection:row.connection,projectRef:row.project_ref,workspaceRef:row.workspace_ref}:null;
+    },
+    managedWorkspaceMeta(taskId) {
+      const row=query("SELECT task,connection,project_ref,workspace_ref,meta FROM team_managed_workspace_meta WHERE task=?",taskId);
+      return row?{...JSON.parse(row.meta),taskId:row.task,connection:row.connection,projectRef:row.project_ref,workspaceRef:row.workspace_ref}:null;
+    },
+    managedWorkspaceMetas(connection,projectRef) {
+      return all("SELECT task,connection,project_ref,workspace_ref,meta FROM team_managed_workspace_meta WHERE connection=? AND project_ref=?",connection,projectRef)
+        .map(row=>({...JSON.parse(row.meta),taskId:row.task,connection:row.connection,projectRef:row.project_ref,workspaceRef:row.workspace_ref}));
+    },
+    managedWorkspaces(connection,projectRef) {
+      return all("SELECT task FROM team_managed_workspaces WHERE connection=? AND project_ref=?",connection,projectRef).map(r=>this.managedWorkspace(r.task));
+    },
+    managedByRef(workspaceRef) {
+      const row=query("SELECT task FROM team_managed_workspaces WHERE workspace_ref=?",workspaceRef);
+      return row?this.managedWorkspace(row.task):null;
+    },
+    saveManagedWorkspace({taskId,connection,projectRef,workspaceRef,...record}) {
+      const old=this.managedWorkspaceMeta(taskId);
+      if(old&&(old.connection!==connection||old.projectRef!==projectRef||old.workspaceRef!==workspaceRef))fail("Managed workspace identity cannot change");
+      const meta={source:record.source,root:record.root,rootIdentity:record.rootIdentity,status:record.status,mode:record.mode,
+        baselineBytes:record.baseline?.bytes??null,skipped:record.baseline?.skipped?.length??0,
+        reservationBytes:record.snapshotLimits?.maxBytes??null,integrationStatus:record.integration?.status??null};
+      return tx(()=>{
+        run("INSERT INTO team_managed_workspaces(task,connection,project_ref,workspace_ref,record) VALUES(?,?,?,?,?) ON CONFLICT(task) DO UPDATE SET record=excluded.record",taskId,connection,projectRef,workspaceRef,JSON.stringify(record));
+        run("INSERT INTO team_managed_workspace_meta(task,connection,project_ref,workspace_ref,meta) VALUES(?,?,?,?,?) ON CONFLICT(task) DO UPDATE SET meta=excluded.meta",taskId,connection,projectRef,workspaceRef,JSON.stringify(meta));
+      });
+    },
+    forgetManagedReservation(taskId,workspaceRef) {
+      const record=this.managedWorkspaceMeta(taskId);
+      if(record?.workspaceRef===workspaceRef&&record.status==="provisioning")run("DELETE FROM team_managed_workspaces WHERE task=?",taskId);
+    },
+    localTask(taskId) {const row=query("SELECT * FROM tasks WHERE id=?",taskId);return row?publicTask(row):null;},
+    invalidateAcceptedForRollback(taskId) {
+      return tx(()=>{
+        const item=query("SELECT * FROM tasks WHERE id=?",taskId);
+        if(!item||item.state!=="accepted")fail("Only accepted tasks can be invalidated");
+        if(item.invalidated_at)return;
+        const downstream=all("SELECT id,state,deps FROM tasks WHERE team=? AND id<>?",item.team,taskId).filter(t=>JSON.parse(t.deps).includes(taskId)&&t.state!=="pending");
+        if(downstream.length)fail("Dependent work has already started; resolve it before rolling back accepted work");
+        const t=query("SELECT * FROM teams WHERE id=?",item.team);
+        run("UPDATE tasks SET invalidated_at=?,review=? WHERE id=?",now(),"Invalidated by explicit local rollback; create a replacement task and resolve its dependents.",taskId);
+        event({session:t.leader},item.team,"acceptance_invalidated",{taskId});
+      });
+    },
+    assertLeader(identity,ref) {member(identity,ref,true,false);},
+    taskForClaim(identity,ref,taskId) {
+      const t=member(identity,ref,false,false),item=task(ref,taskId);
+      if(t.leader===identity.session)fail("Leader cannot claim tasks");
+      if(item.state!=="pending"||(item.assignee&&item.assignee!==identity.session))fail("Task is not available to this worker");
+      if(JSON.parse(item.deps).some(dep=>!dependencyAccepted(ref,dep)))fail("Task dependencies are not accepted");
+      if(this.active(identity))fail("Finish the current task before claiming another");
+      return publicTask(item);
+    },
+    assertReviewReady(identity,ref,taskId) {
+      member(identity,ref,true,false);
+      const item=task(ref,taskId);
+      if(item.state!=="submitted")fail("Task must be submitted");
+      if(query("SELECT 1 FROM team_criteria WHERE task=? AND state<>'verified'",taskId))fail("Verify every criterion before integration");
+      return publicTask(item);
+    },
+    coordinationEvent(identity,ref,kind,body) {member(identity,ref,false,false);event(identity,ref,kind,body);},
+    addTasks(identity,ref,specs) {
+      return tx(()=>{
+        if(!Array.isArray(specs)||!specs.length||specs.length>16)fail("Batch requires 1–16 tasks");
+        return {tasks:specs.map(spec=>insertTask(identity,ref,spec))};
+      });
+    },
+    detailAccess(identity,ref){member(identity,ref,false,false);},
+    lookup(identity, ref) { const t = team(identity, ref); return { projectRef: t.project_ref }; },
+    list(identity) { return all("SELECT id,name,project_ref AS projectRef FROM teams WHERE scope=? ORDER BY created DESC LIMIT 100", identity.scope); },
+    create(identity, { name, projectRef, memberName, tasks = [] }) {
+      return tx(() => {
+        const existing=query("SELECT * FROM teams WHERE scope=? AND name=?",identity.scope,bounded(name,120));
+        if(existing){if(existing.leader!==identity.session||existing.project_ref!==projectRef)fail("Team name already exists");return snapshot(identity,existing.id);}
+        const ref = id();
+        run("INSERT INTO teams VALUES(?,?,?,?,?,?)", ref, identity.scope, bounded(name,120), projectRef, identity.session, now());
+        run("INSERT INTO members(team,session,name,seen) VALUES(?,?,?,?)", ref, identity.session, bounded(memberName,80), now());
+        event(identity, ref, "created", {});
+        if(!Array.isArray(tasks)||tasks.length>16)fail("At most 16 initial tasks");
+        for(const spec of tasks)insertTask(identity,ref,spec);
+        return snapshot(identity, ref);
+      });
+    },
+    join(identity, ref, name, claimTaskId = null) {
+      return tx(() => {
+        const t=team(identity, ref);
+        // Reject deterministic claim conflicts before reserving a member name.
+        // Provisioning/authority failures after a valid join remain retryable
+        // by the original member; no session can take over another membership.
+        if(claimTaskId){
+          const item=task(ref,claimTaskId),current=this.active(identity);
+          if(t.leader===identity.session)fail("Leader cannot claim tasks");
+          const sameClaim=item.state==="claimed"&&item.owner===identity.session&&current?.id===item.id;
+          if(!sameClaim){
+            if(current)fail("Finish the current task before claiming another");
+            if(item.state!=="pending"||(item.assignee&&item.assignee!==identity.session))fail("Task is not available to this worker");
+            if(JSON.parse(item.deps).some(dep=>!dependencyAccepted(ref,dep)))fail("Task dependencies are not accepted");
+          }
+        }
+        const existing = query("SELECT 1 FROM members WHERE team=? AND session=? AND left_at IS NULL", ref, identity.session);
+        if (!existing && query("SELECT count(*) AS n FROM members WHERE team=? AND left_at IS NULL", ref).n >= 32) fail("Team member limit reached");
+        if (!existing) {
+          if (query("SELECT 1 FROM members WHERE team=? AND name=? AND left_at IS NULL",ref,bounded(name,80))) fail("Member name already in use by another conversation. Reuse that conversation or choose a distinct member name; ownership is not transferred.");
+          run("INSERT INTO members(team,session,name,seen) VALUES(?,?,?,?) ON CONFLICT(team,session) DO UPDATE SET name=excluded.name,seen=excluded.seen,left_at=NULL", ref, identity.session, bounded(name,80), now());
+          event(identity,ref,"joined",{});
+        }
+        return snapshot(identity, ref);
+      });
+    },
+    status(identity, ref) { return snapshot(identity, ref); },
+    isWorker(identity) {
+      return !!query("SELECT 1 FROM members JOIN teams ON teams.id=members.team WHERE teams.scope=? AND members.session=? AND members.left_at IS NULL AND teams.leader<>members.session",identity.scope,identity.session);
+    },
+    leave(identity,ref) {
+      return tx(()=>{
+        const t=member(identity,ref);
+        if(t.leader===identity.session)fail("Leader cannot leave its team");
+        if(this.active(identity)?.team===ref)fail("Release or finish the active task first");
+        run("UPDATE tasks SET assignee=NULL WHERE team=? AND assignee=? AND state='pending'",ref,identity.session);
+        run("UPDATE members SET left_at=? WHERE team=? AND session=?",now(),ref,identity.session);
+        event(identity,ref,"left",{});
+        return {left:true};
+      });
+    },
+    addTask(identity, ref, spec) { return tx(()=>insertTask(identity,ref,spec)); },
+    addTemplate(identity,ref,name,brief) {
+      return tx(()=>{
+        member(identity,ref,true);
+        const context=bounded(brief,6000);
+        const created=[];
+        for(const entry of teamTemplate(name)){
+          const {deps,...spec}=entry;
+          created.push(insertTask(identity,ref,{...spec,brief:context+"\n\nTask: "+entry.title,
+            deps:deps.map(index=>created[index].id)}));
+        }
+        event(identity,ref,"template_added",{name,taskIds:created.map(t=>t.id)});
+        return {tasks:created,template:name};
+      });
+    },
+    assign(identity, ref, taskId, name) {
+      return tx(() => {
+        const t=member(identity,ref,true);
+        const item=task(ref,taskId);
+        if(item.state!=="pending")fail("Only pending tasks can be assigned");
+        const target=name===null?null:query("SELECT session FROM members WHERE team=? AND name=? AND left_at IS NULL",ref,bounded(name,80));
+        if(name!==null&&(!target||target.session===t.leader))fail("Choose an existing worker");
+        run("UPDATE tasks SET assignee=? WHERE id=?",target?.session??null,taskId);
+        event(identity,ref,"assigned",{taskId,name});
+        return publicTask(task(ref,taskId));
+      });
+    },
+    available(identity,ref) {
+      member(identity,ref);
+      return all("SELECT * FROM tasks WHERE team=? AND state='pending' AND (assignee IS NULL OR assignee=?) ORDER BY created,id",ref,identity.session)
+        .filter(item=>JSON.parse(item.deps).every(dep=>dependencyAccepted(ref,dep))).map(publicTask);
+    },
+    touch(identity,ref) { member(identity,ref); },
+    inspectTask(identity, ref, taskId) { member(identity,ref); return publicTask(task(ref,taskId)); },
+    detail(identity, ref, taskId) {
+      member(identity,ref,false,false);
+      return { ...publicTask(task(ref,taskId)),
+        criteria: all("SELECT * FROM team_criteria WHERE task=? ORDER BY position",taskId),
+        blocker: query("SELECT reason,created FROM team_blockers WHERE task=?",taskId) ?? null };
+    },
+    dashboard(identity,ref,{after=null,taskId=null}={}) {
+      const state=snapshot(identity,ref,false);
+      const criteria=all("SELECT c.task,c.state FROM team_criteria c JOIN tasks t ON t.id=c.task WHERE t.team=? ORDER BY c.position",ref);
+      const blockers=new Map(all("SELECT b.* FROM team_blockers b JOIN tasks t ON t.id=b.task WHERE t.team=?",ref).map(b=>[b.task,b]));
+      const states=new Map(state.tasks.map(t=>[t.id,t.state]));
+      const byTask=new Map();
+      for(const c of criteria) {
+        if(!byTask.has(c.task))byTask.set(c.task,[]);
+        byTask.get(c.task).push(c);
+      }
+      const tasks=state.tasks.map(t=>{
+        const list=byTask.get(t.id)??[];
+        const {brief,result,review,...summary}=t;
+        return {...summary,waitingFor:t.deps.filter(dep=>states.get(dep)!=="accepted"),
+          progress:{total:list.length,reported:list.filter(c=>c.state==="reported").length,verified:list.filter(c=>c.state==="verified").length},
+          blocker:blockers.get(t.id)?.reason??null};
+      });
+      const sql="SELECT e.seq,e.kind,e.body,e.created,m.name FROM team_events e JOIN members m ON m.team=e.team AND m.session=e.actor WHERE e.team=?";
+      const raw=after===null?all(sql+" ORDER BY e.seq DESC LIMIT 50",ref).reverse():all(sql+" AND e.seq>? ORDER BY e.seq LIMIT 101",ref,after);
+      const rows=raw.slice(0,100);
+      return {team:state.team,members:state.members,tasks,events:rows.map(e=>({...e,body:JSON.parse(e.body)})),
+        nextCursor:rows.at(-1)?.seq??after??0,hasMore:raw.length>100,at:now(),detail:taskId?this.detail(identity,ref,taskId):null,modelTurnStarted:false};
+    },
+    criterion(identity,ref,taskId,criterionId,action,note) {
+      return tx(()=>{
+        const t=member(identity,ref),item=task(ref,taskId);
+        updateCriterion(identity,ref,taskId,t,item,criterionId,action,note);
+        return this.detail(identity,ref,taskId);
+      });
+    },
+    criterionBatch(identity,ref,taskId,action,entries){
+      return tx(()=>{
+        const t=member(identity,ref),item=task(ref,taskId);
+        updateCriteria(identity,ref,taskId,t,item,action,entries);
+        return this.detail(identity,ref,taskId);
+      });
+    },
+    blocker(identity,ref,taskId,reason) {
+      return tx(()=>{
+        const t=member(identity,ref),item=task(ref,taskId);
+        if(item.state!=="claimed"||(item.owner!==identity.session&&t.leader!==identity.session))fail("Only the active worker or leader can update a blocker");
+        if(reason===null)run("DELETE FROM team_blockers WHERE task=?",taskId);
+        else run("INSERT INTO team_blockers VALUES(?,?,?) ON CONFLICT(task) DO UPDATE SET reason=excluded.reason,created=excluded.created",taskId,bounded(reason,1000),now());
+        event(identity,ref,reason===null?"blocker_resolved":"blocked",{taskId});
+        return this.detail(identity,ref,taskId);
+      });
+    },
+    transfer(identity,ref,taskId,memberName,note) {
+      return tx(()=>{
+        const t=member(identity,ref,true),item=task(ref,taskId);
+        if(item.state!=="claimed")fail("Only claimed tasks can be transferred");
+        const target=query("SELECT session FROM members WHERE team=? AND name=? AND left_at IS NULL",ref,bounded(memberName,80));
+        if(!target||target.session===t.leader||target.session===item.owner)fail("Choose a different joined worker");
+        if(this.active({scope:identity.scope,session:target.session}))fail("Target worker already has an active task");
+        run("UPDATE tasks SET owner=?,assignee=? WHERE id=?",target.session,target.session,taskId);
+        event(identity,ref,"transferred",{taskId,to:memberName,note:bounded(note)});
+        return this.detail(identity,ref,taskId);
+      });
+    },
+    recordOperation(identity,taskId,{tool,outcome,durationMs,commandId=null,exitCode=null,label=null,file=null,requestId=null,phase=null,queueMs=null,guardMs=null,executionMs=null,requestedOperations=null}) {
+      const current=this.active(identity);
+      if(!current||current.id!==taskId)return;
+      if(!/^(?:codex|local_mcp|studio)\.[a-z_]+$/.test(tool)||!["ok","failed","started"].includes(outcome))fail("Invalid operation event");
+      event(identity,current.team,"operation",{taskId,tool,outcome,durationMs:Math.max(0,Math.round(durationMs)),commandId,exitCode,
+        ...(label?{label:bounded(label,100)}:{}),...(file?{file:bounded(file,4096)}:{}),
+        ...(requestId?{requestId,phase,queueMs,guardMs,executionMs}:{}),...(requestedOperations!==null?{requestedOperations}:{})});
+    },
+    operationSummary(identity,ref) {
+      member(identity,ref,true,false);
+      const rows=all("SELECT e.body,m.name FROM team_events e JOIN members m ON m.team=e.team AND m.session=e.actor WHERE e.team=? AND e.kind='operation' ORDER BY e.seq DESC LIMIT 1001",ref);
+      const groups=new Map(),byTool=new Map();
+      for(const row of rows.slice(0,1000)){
+        const e=JSON.parse(row.body),key=JSON.stringify([e.taskId,row.name]);
+        const g=groups.get(key)??{taskId:e.taskId,agent:row.name,count:0,failed:0,totalDurationMs:0,stageSamples:0,queueMs:0,guardMs:0,executionMs:0};
+        g.count++;if(e.outcome==="failed")g.failed++;g.totalDurationMs+=e.durationMs;
+        if(e.requestId){g.stageSamples++;g.queueMs+=e.queueMs??0;g.guardMs+=e.guardMs??0;g.executionMs+=e.executionMs??0;}
+        groups.set(key,g);
+        const tool=byTool.get(e.tool)??{tool:e.tool,count:0,failed:0,totalDurationMs:0};tool.count++;tool.failed+=Number(e.outcome==="failed");tool.totalDurationMs+=e.durationMs;byTool.set(e.tool,tool);
+      }
+      return {scope:"latest 1000 recorded project operations in this team; excludes client/model latency",truncated:rows.length>1000,agents:[...groups.values()],byTool:[...byTool.values()].sort((a,b)=>a.tool.localeCompare(b.tool))};
+    },
+    active(identity) {
+      const row = query("SELECT tasks.* FROM tasks JOIN teams ON teams.id=tasks.team WHERE teams.scope=? AND owner=? AND (state='claimed' OR (state='submitted' AND mode='write'))", identity.scope,identity.session);
+      return row ?? null;
+    },
+    submittedByOwner(identity,ref,taskId) {
+      member(identity,ref,false,false);
+      const item=task(ref,taskId);
+      return item.state==="submitted"&&item.owner===identity.session?item:null;
+    },
+    claim(identity, ref, taskId, workspace, { baseSha = null, branch = null, workspaceKind = null } = {}) {
+      return tx(() => {
+        const t = member(identity,ref);
+        const item = task(ref,taskId);
+        if (t.leader === identity.session) fail("The leader coordinates and reviews; use a worker conversation to claim tasks");
+        if (item.state === "claimed" && item.owner === identity.session && item.workspace === workspace) return publicTask(item);
+        if (item.state !== "pending" || (item.assignee && item.assignee!==identity.session)) fail("Task is not available to this worker");
+        if (JSON.parse(item.deps).some(dep => !dependencyAccepted(ref,dep))) fail("Task dependencies are not accepted");
+        if (this.active(identity)) fail("Finish the current task before claiming another");
+        if (item.mode === "readonly" ? workspace !== t.project_ref : workspace === t.project_ref) fail("Task requires its designated workspace mode");
+        if (query("SELECT 1 FROM team_cleanup_locks WHERE workspace=?",workspace)) fail("Workspace already reserved for cleanup");
+        if (item.mode === "write" && query("SELECT 1 FROM tasks WHERE workspace=? AND mode='write' AND state IN ('claimed','submitted')",workspace)) fail("Workspace already reserved");
+        run("UPDATE tasks SET state='claimed',owner=?,workspace=?,base_sha=?,branch=?,workspace_kind=? WHERE id=?",identity.session,workspace,baseSha,branch,workspaceKind,taskId);
+        event(identity,ref,"claimed",{taskId});
+        return publicTask(task(ref,taskId));
+      });
+    },
+    reserveCleanup(workspace) {
+      return tx(()=>{
+        if(query("SELECT 1 FROM tasks WHERE workspace=? AND state IN ('claimed','submitted')",workspace))fail("Workspace has an active Teams task");
+        if(query("SELECT 1 FROM team_cleanup_locks WHERE workspace=?",workspace))fail("Workspace cleanup already reserved");
+        run("INSERT INTO team_cleanup_locks VALUES(?)",workspace);
+      });
+    },
+    releaseCleanup(workspace) { run("DELETE FROM team_cleanup_locks WHERE workspace=?",workspace); },
+    recordCommand(identity, taskId, commandId) {
+      const current = this.active(identity);
+      if (!current || current.id !== taskId || current.state !== "claimed") fail("No matching active task");
+      run("INSERT INTO team_commands(command_id,task,session) VALUES(?,?,?)",commandId,taskId,identity.session);
+    },
+    observeCommand(identity,commandId,status,exitCode=null) {
+      return tx(()=>{
+        const row=this.commandOwner(commandId),current=this.active(identity);
+        if(!row||row.session!==identity.session||current?.id!==row.task)return;
+        if(typeof status!=="string"||!status||status.length>32||row.last_status===status)return;
+        run("UPDATE team_commands SET last_status=? WHERE command_id=?",status,commandId);
+        event(identity,current.team,"command_state",{taskId:row.task,commandId,status,exitCode});
+      });
+    },
+    commandOwner(commandId) { return query("SELECT * FROM team_commands WHERE command_id=?", commandId) ?? null; },
+    commandIds() { return all("SELECT command_id FROM team_commands").map(row=>row.command_id); },
+    commands(taskId) { return all("SELECT command_id FROM team_commands WHERE task=? ORDER BY rowid",taskId).map(row=>row.command_id); },
+    recentCommands(taskId,limit=12) {return all("SELECT command_id FROM team_commands WHERE task=? ORDER BY rowid DESC LIMIT ?",taskId,limit).reverse().map(row=>row.command_id);},
+    unsettledCommandIds(taskId=null){return (taskId?all("SELECT command_id FROM team_commands WHERE task=? AND (last_status IS NULL OR last_status IN ('starting','running','stopping'))",taskId):all("SELECT command_id FROM team_commands WHERE last_status IS NULL OR last_status IN ('starting','running','stopping')")).map(r=>r.command_id);},
+    release(identity,ref,taskId,note) {
+      return tx(() => {
+        const t = member(identity,ref);
+        const item = task(ref,taskId);
+        if (item.state !== "claimed" || (item.owner !== identity.session && t.leader !== identity.session)) fail("Release requires the task owner or leader and a claimed task");
+        run("UPDATE tasks SET state='pending',owner=NULL,workspace=NULL,base_sha=NULL,branch=NULL,result=NULL,commit_sha=NULL,review=NULL,workspace_kind=NULL,submission_digest=NULL WHERE id=?",taskId);
+        run("UPDATE team_criteria SET state='pending',evidence=NULL,review=NULL WHERE task=?",taskId);
+        run("DELETE FROM team_blockers WHERE task=?",taskId);
+        event(identity,ref,"released",{taskId,note:bounded(note)});
+        return publicTask(task(ref,taskId));
+      });
+    },
+    submit(identity,ref,taskId,result,commitSha,submissionDigest=null,evidence=[]) {
+      return tx(() => {
+        const t=member(identity,ref);
+        const item = task(ref,taskId);
+        if (item.owner !== identity.session || item.state !== "claimed") fail("Only the active task owner can submit");
+        if(evidence.length)updateCriteria(identity,ref,taskId,t,item,"report",evidence);
+        if(item.mode==="write"&&item.workspace_kind==="files"){
+          if(!/^[a-f0-9]{64}$/.test(submissionDigest??""))fail("File task requires a verified manifest digest");
+        }else if (item.mode === "write" && !/^[0-9a-f]{40,64}$/.test(commitSha ?? "")) fail("Write task requires a commit");
+        if(query("SELECT 1 FROM team_blockers WHERE task=?",taskId))fail("Resolve the blocker before submission");
+        if(query("SELECT 1 FROM team_criteria WHERE task=? AND state='pending'",taskId))fail("Report evidence for every criterion before submission");
+        run("UPDATE tasks SET state='submitted',result=?,commit_sha=?,submission_digest=? WHERE id=?",bounded(result),commitSha ?? null,submissionDigest,taskId);
+        // A write task is reviewed against its final submitted commit, not a
+        // previous working-tree observation. Preserve evidence for rechecking.
+        if(item.mode==="write")run("UPDATE team_criteria SET state='reported',review=NULL WHERE task=? AND state='verified'",taskId);
+        event(identity,ref,"submitted",{taskId,commitSha:commitSha??null,submissionDigest});
+        return publicTask(task(ref,taskId));
+      });
+    },
+    review(identity,ref,taskId,accept,note) {
+      return tx(() => {
+        member(identity,ref,true);
+        const item = task(ref,taskId);
+        if (item.state !== "submitted" || item.owner === identity.session) fail("Review requires another member's submitted task");
+        if(accept&&query("SELECT 1 FROM team_criteria WHERE task=? AND state<>'verified'",taskId))fail("Verify every criterion before acceptance");
+        if(!accept&&item.mode==="readonly"){
+          if(!query("SELECT 1 FROM members WHERE team=? AND session=? AND left_at IS NULL",ref,item.owner))fail("The previous worker left this team. Ask that worker to rejoin before requesting changes.");
+          const current=this.active({scope:identity.scope,session:item.owner});
+          if(current&&current.id!==item.id)fail("The worker has another active task. Keep this submission pending review until the worker is available.");
+        }
+        run("UPDATE tasks SET state=?,review=? WHERE id=?",accept?"accepted":"claimed",bounded(note),taskId);
+        if(!accept)run("UPDATE team_criteria SET state='reported',review=NULL WHERE task=? AND state='verified'",taskId);
+        event(identity,ref,accept?"accepted":"changes_requested",{taskId});
+        return publicTask(task(ref,taskId));
+      });
+    },
+    publishBatch(identity,ref,notes,batchId) {
+      return tx(()=>{
+        member(identity,ref);
+        const key=bounded(batchId,120);
+        if(!Array.isArray(notes)||notes.length<1||notes.length>8)fail("Invalid memory batch");
+        const texts=notes.map(note=>bounded(note,4000));
+        if(texts.reduce((n,note)=>n+note.length,0)>16000)fail("Oversized memory batch");
+        const payload=JSON.stringify(texts);
+        const previous=query("SELECT notes FROM team_memory_batches WHERE team=? AND actor=? AND batch_id=?",ref,identity.session,key);
+        if(previous){if(previous.notes!==payload)fail("Batch key already used with different notes");return {published:true,count:texts.length,replayed:true};}
+        run("INSERT INTO team_memory_batches VALUES(?,?,?,?)",ref,identity.session,key,payload);
+        for(const text of texts)event(identity,ref,"memory",{text,batchId:key});
+        return {published:true,count:texts.length,replayed:false};
+      });
+    },
+    publish(identity,ref,kind,body,to=null) {
+      return tx(() => {
+        member(identity,ref);
+        if (!["memory","message","blocker"].includes(kind)) fail("Invalid team event");
+        if(to!==null&&!query("SELECT 1 FROM members WHERE team=? AND name=? AND left_at IS NULL",ref,bounded(to,80)))fail("Recipient is not a joined member");
+        event(identity,ref,kind,{text:bounded(body),...(to?{to}:{})});
+        return { published:true };
+      });
+    },
+    events(identity,ref,after=0) {
+      member(identity,ref);
+      const events = all("SELECT e.seq,e.kind,e.body,e.created,m.name FROM team_events e JOIN members m ON m.team=e.team AND m.session=e.actor WHERE e.team=? AND e.seq>? ORDER BY e.seq LIMIT 101",ref,after);
+      return { events: events.slice(0,100).map(e=>({...e,body:JSON.parse(e.body)})), nextCursor: events.length ? events[Math.min(events.length,100)-1].seq : after, hasMore:events.length>100 };
+    },
+  };
+}

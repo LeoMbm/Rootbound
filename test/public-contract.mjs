@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { createRequire } from "node:module";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -171,9 +172,14 @@ if (process.env.ROOTBOUND_TEST_SKIP_HTTP === "1") {
     try { await httpClient.connect(httpTransport); await assertPublicSurface(httpClient); }
     finally { await httpClient.close().catch(() => {}); }
   } finally {
-    if (httpChild.exitCode === null) httpChild.kill("SIGTERM");
+    if (httpChild.exitCode === null && httpChild.signalCode === null) {
+      const stopped = once(httpChild, "close");
+      httpChild.kill("SIGTERM");
+      const deadline = setTimeout(() => httpChild.kill("SIGKILL"), 5000);
+      try { await stopped; } finally { clearTimeout(deadline); }
+    }
   }
 }
 
-await rm(stateHome, { recursive: true, force: true });
+await rm(stateHome, { recursive: true, force: true, maxRetries: 8, retryDelay: 200 });
 console.log("ChatGPT-only public contract PASS");

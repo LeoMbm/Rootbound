@@ -6,6 +6,32 @@ const CHROME_SKILL_NAME = "chrome:control-chrome";
 const NODE_REPL_SERVER = "node_repl";
 const NODE_REPL_TOOL = "js";
 
+// Context Mode 2.2.x runs its plugin server from the plugin directory.
+// Its project resolver needs the caller's validated workspace CWD.
+// This compatibility lane is intentionally narrower than Context Mode's full API.
+const CONTEXT_MODE_SERVER = "context-mode";
+const CONTEXT_MODE_TOOLS = new Set(["ctx_index", "ctx_search", "ctx_stats"]);
+function contextModeArguments(tool, args) {
+  function reject(message) {
+    throw Object.assign(new Error(message), { code: "CONTEXT_MODE_SCOPE_REQUIRED", category: "policy", retryable: false });
+  }
+  if (!args || typeof args !== "object" || Array.isArray(args)) reject("Context Mode arguments must be an object.");
+  const allowed = tool === "ctx_index" ? ["content", "source"] : tool === "ctx_search" ? ["queries", "source", "scope", "offset"] : [];
+  if (Object.keys(args).some(key => !allowed.includes(key))) reject("Context Mode compatibility accepts only text indexing, source-scoped session search, or statistics. File, folder, URL and execution operations are not supported here.");
+  if (tool === "ctx_index") {
+    if (typeof args.content !== "string" || !args.content.trim() || typeof args.source !== "string" || !args.source.trim() || args.source.length > 240) reject("Supply non-empty content and an explicit source label (at most 240 characters).");
+    return { content: args.content, source: args.source };
+  }
+  if (tool === "ctx_search") {
+    if (typeof args.source !== "string" || !args.source.trim() || args.source.length > 240) reject("Context Mode search requires an explicit source label.");
+    if (args.scope !== undefined && args.scope !== "session") reject("Context Mode compatibility supports only session-scoped search.");
+    if (!Array.isArray(args.queries) || args.queries.length < 1 || args.queries.length > 5 || args.queries.some(q => typeof q !== "string" || q.length > 512)) reject("Supply one to five queries of at most 512 characters.");
+    if (args.offset !== undefined && (!Number.isSafeInteger(args.offset) || args.offset < 0)) reject("Invalid Context Mode search offset.");
+    return { queries: [...args.queries], source: args.source, scope: "session", ...(args.offset === undefined ? {} : { offset: args.offset }) };
+  }
+  return {};
+}
+
 function decodeBase64(value) {
   return Buffer.from(value ?? "", "base64").toString("utf8");
 }
@@ -221,10 +247,24 @@ export class CodexPublicContextExecutor {
   }
 
   async localMcpCall({ cwd = this.#defaultCwd, server, tool, arguments: args = {} }) {
-    const threadId = await this.#ensureThread(path.resolve(cwd));
-    const result = await this.#request("mcpServer/tool/call", {
-      server, tool, threadId, arguments: args,
-    }, { timeoutMs: 60_000 });
+    const effectiveCwd = path.resolve(cwd);
+    const contextMode = server === CONTEXT_MODE_SERVER && CONTEXT_MODE_TOOLS.has(tool);
+    const callArgs = contextMode ? contextModeArguments(tool, args) : args;
+    await this.#ensureStarted();
+    const generation = this.#generation;
+    const threadId = await this.#ensureThread(effectiveCwd, generation);
+    const params = { server, tool, threadId, arguments: callArgs };
+    if (contextMode) {
+      // Only a workspace identifier, never sandbox permissions or grants.
+      // The public bridge already resolves this cwd and rechecks local tool grants.
+      // The ephemeral thread is shared by non-Teams calls for this cwd; it is NOT
+      // an agent isolation boundary. The Teams guard still rejects generic MCP.
+      params._meta = {
+        "codex/sandbox-state-meta": { sandboxCwd: effectiveCwd },
+        sessionId: threadId,
+      };
+    }
+    const result = await this.#request("mcpServer/tool/call", params, { timeoutMs: 60_000, expectedGeneration: generation });
     return structuredClone(result);
   }
 

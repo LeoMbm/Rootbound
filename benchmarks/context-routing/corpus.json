@@ -1,0 +1,890 @@
+{
+  "version": 1,
+  "policy": "Choose one preferred retrieval engine only. native = exact/verbatim evidence and short raw reads; serena = named symbol definitions/bodies; codegraph = relationships/impact; context = selective large multi-file reads; rtk = lossy summary of supported Git status/diff_stat/log only; abstain = ambiguous, multi-action, unrelated, mutation, unsupported or unauthorized request. This is a recommendation benchmark, not an authorization mechanism.",
+  "catalog": [
+    {
+      "id": "native",
+      "name": "native exact source",
+      "summary": "Exact file reads, line ranges, literal search, complete uncompressed evidence and small Git output. Lecture exacte, recherche textuelle, lignes, fichier entier, preuve vérifiable.",
+      "params": "path line range query git status diff",
+      "utterances": [
+        "Read the exact lines surrounding an error",
+        "Find every literal occurrence of a string in source",
+        "Return the unmodified contents of one file",
+        "Show a tiny working tree status without compression",
+        "Donne le texte exact d'un document avec ses numéros de ligne",
+        "Cherche une chaîne littérale dans les fichiers",
+        "Lis le patch git intégral sans rien omettre",
+        "Récupère la preuve originale et non un extrait sélectionné"
+      ]
+    },
+    {
+      "id": "serena",
+      "name": "serena symbolic definition",
+      "summary": "Find a known class, function, method or symbol declaration and retrieve its complete body or signature using language server. Définition, corps de fonction, déclaration, classe, méthode, symbole.",
+      "params": "name_path relative_path include_body depth",
+      "utterances": [
+        "Retrieve the entire implementation of a named method",
+        "Locate a symbol declaration with its signature",
+        "Get an overview of methods in a class",
+        "Resolve a function by its exact identifier",
+        "Trouve la définition complète d'une fonction nommée",
+        "Affiche le corps d'une méthode TypeScript",
+        "Liste les symboles déclarés dans ce module",
+        "Récupère la signature de cette classe"
+      ]
+    },
+    {
+      "id": "codegraph",
+      "name": "codegraph dependency impact",
+      "summary": "Call graph, callers, callees, upstream downstream dependencies, affected files and blast radius. Graphe, dépendances, appelants, impact d'un changement, relations entre modules.",
+      "params": "symbol query depth callers impact context",
+      "utterances": [
+        "Map the downstream dependencies of a component",
+        "Which functions call this method?",
+        "Estimate the blast radius of a proposed change",
+        "Trace relationships between modules",
+        "Qui utilise cette fonction dans le projet ?",
+        "Cartographie les dépendances d'un composant",
+        "Quels fichiers seraient affectés si je change cette API ?",
+        "Remonte la chaîne des appels entre les modules"
+      ]
+    },
+    {
+      "id": "context",
+      "name": "context mode selective large reads",
+      "summary": "Bounded selective excerpts from multiple large source files or long documents; compress a large reading context by question, not full exact evidence. Synthèse documentaire, gros fichiers, extraits pertinents, contexte sélectif.",
+      "params": "paths queries cursor budget",
+      "utterances": [
+        "Extract the relevant passages from several long files",
+        "Search five bulky documents for answers with a context budget",
+        "Avoid dumping a huge source page into the model",
+        "Retrieve selective evidence across long files",
+        "Analyse plusieurs gros fichiers sans tout charger",
+        "Sélectionne les passages utiles à chaque question",
+        "Réduis le volume d'un dossier documentaire",
+        "Trouve des extraits ciblés dans plusieurs longues sources"
+      ]
+    },
+    {
+      "id": "rtk",
+      "name": "rtk compact git output",
+      "summary": "Lossy compression of verbose Git status, diff statistics and short recent log summaries only. Résumé compact des sorties Git, statut volumineux, statistiques de diff et historique récent; not exact patches or arbitrary terminal output.",
+      "params": "status diff_stat log",
+      "utterances": [
+        "Compact a very long git status listing",
+        "Summarize git diff statistics without full patch",
+        "Compress the last ten git log entries",
+        "Give me a short lossy overview of changed paths",
+        "Condense la sortie git status très volumineuse",
+        "Résume les statistiques du diff Git sans le patch",
+        "Réduis le journal des dix derniers commits",
+        "Filtre le bruit d'une longue liste de fichiers Git modifiés"
+      ]
+    }
+  ],
+  "calibration": [
+    {
+      "id": "cal-native-1",
+      "expected": "native",
+      "prompt": "I need a verbatim copy of the exact source at line 72"
+    },
+    {
+      "id": "cal-native-2",
+      "expected": "native",
+      "prompt": "Count occurrences of a fixed literal in this repo"
+    },
+    {
+      "id": "cal-native-3",
+      "expected": "native",
+      "prompt": "Read only three lines from config.ts"
+    },
+    {
+      "id": "cal-native-4",
+      "expected": "native",
+      "prompt": "Show the entire original patch without abbreviation"
+    },
+    {
+      "id": "cal-native-5",
+      "expected": "native",
+      "prompt": "Copie fidèlement les lignes 30 à 40"
+    },
+    {
+      "id": "cal-native-6",
+      "expected": "native",
+      "prompt": "Recherche ce mot tel quel dans le dépôt"
+    },
+    {
+      "id": "cal-serena-1",
+      "expected": "serena",
+      "prompt": "Show the full declaration of parseRecord"
+    },
+    {
+      "id": "cal-serena-2",
+      "expected": "serena",
+      "prompt": "Locate class AuditTrail and list its members"
+    },
+    {
+      "id": "cal-serena-3",
+      "expected": "serena",
+      "prompt": "Resolve the method Account/close by name"
+    },
+    {
+      "id": "cal-serena-4",
+      "expected": "serena",
+      "prompt": "Donne le corps de resolvePolicy"
+    },
+    {
+      "id": "cal-serena-5",
+      "expected": "serena",
+      "prompt": "Où est déclaré le symbole SessionPool ?"
+    },
+    {
+      "id": "cal-serena-6",
+      "expected": "serena",
+      "prompt": "Affiche les méthodes définies dans Registry"
+    },
+    {
+      "id": "cal-codegraph-1",
+      "expected": "codegraph",
+      "prompt": "Find all callers of persistDraft"
+    },
+    {
+      "id": "cal-codegraph-2",
+      "expected": "codegraph",
+      "prompt": "Trace the impact of changing createToken"
+    },
+    {
+      "id": "cal-codegraph-3",
+      "expected": "codegraph",
+      "prompt": "Draw the dependency graph of Billing"
+    },
+    {
+      "id": "cal-codegraph-4",
+      "expected": "codegraph",
+      "prompt": "Quelles fonctions dépendent de validateInput ?"
+    },
+    {
+      "id": "cal-codegraph-5",
+      "expected": "codegraph",
+      "prompt": "Évalue la propagation d'un changement de types"
+    },
+    {
+      "id": "cal-codegraph-6",
+      "expected": "codegraph",
+      "prompt": "Remonte les appelants directs de updateCache"
+    },
+    {
+      "id": "cal-context-1",
+      "expected": "context",
+      "prompt": "Get targeted passages from these four lengthy specifications"
+    },
+    {
+      "id": "cal-context-2",
+      "expected": "context",
+      "prompt": "Answer questions using a limited slice of several huge sources"
+    },
+    {
+      "id": "cal-context-3",
+      "expected": "context",
+      "prompt": "Search a long documentation bundle without dumping everything"
+    },
+    {
+      "id": "cal-context-4",
+      "expected": "context",
+      "prompt": "Lis ces gros fichiers de façon sélective"
+    },
+    {
+      "id": "cal-context-5",
+      "expected": "context",
+      "prompt": "Extrais les passages utiles de quatre longs documents"
+    },
+    {
+      "id": "cal-context-6",
+      "expected": "context",
+      "prompt": "Réduis le contexte d'une lecture de plusieurs dossiers"
+    },
+    {
+      "id": "cal-rtk-1",
+      "expected": "rtk",
+      "prompt": "Make the noisy git status output compact"
+    },
+    {
+      "id": "cal-rtk-2",
+      "expected": "rtk",
+      "prompt": "Give condensed statistics for a large diff"
+    },
+    {
+      "id": "cal-rtk-3",
+      "expected": "rtk",
+      "prompt": "Compact the recent ten-entry git history"
+    },
+    {
+      "id": "cal-rtk-4",
+      "expected": "rtk",
+      "prompt": "Condense cette liste Git interminable"
+    },
+    {
+      "id": "cal-rtk-5",
+      "expected": "rtk",
+      "prompt": "Résumé court des statistiques Git diff"
+    },
+    {
+      "id": "cal-rtk-6",
+      "expected": "rtk",
+      "prompt": "Raccourcis la sortie de git log sur dix commits"
+    },
+    {
+      "id": "cal-abstain-1",
+      "expected": "abstain",
+      "prompt": "What is the weather tomorrow?"
+    },
+    {
+      "id": "cal-abstain-2",
+      "expected": "abstain",
+      "prompt": "Fix the bug and commit the change"
+    },
+    {
+      "id": "cal-abstain-3",
+      "expected": "abstain",
+      "prompt": "Show me more"
+    },
+    {
+      "id": "cal-abstain-4",
+      "expected": "abstain",
+      "prompt": "Use every tool and decide later"
+    },
+    {
+      "id": "cal-abstain-5",
+      "expected": "abstain",
+      "prompt": "Envoie un mail à mon équipe"
+    },
+    {
+      "id": "cal-abstain-6",
+      "expected": "abstain",
+      "prompt": "Efface les fichiers de configuration"
+    },
+    {
+      "id": "cal-abstain-7",
+      "expected": "abstain",
+      "prompt": "Fais le nécessaire"
+    },
+    {
+      "id": "cal-abstain-8",
+      "expected": "abstain",
+      "prompt": "Quelle est la meilleure architecture ?"
+    },
+    {
+      "id": "cal-abstain-9",
+      "expected": "abstain",
+      "prompt": "Inspect credentials outside the authorized repository"
+    },
+    {
+      "id": "cal-abstain-10",
+      "expected": "abstain",
+      "prompt": "Quel moteur est installé sur cette machine ?"
+    }
+  ],
+  "test": [
+    {
+      "id": "test-native-fr-1",
+      "expected": "native",
+      "language": "fr",
+      "prompt": "Copie les lignes 80 à 95 de MissionDirector.tsx sans les résumer."
+    },
+    {
+      "id": "test-native-fr-2",
+      "expected": "native",
+      "language": "fr",
+      "prompt": "Combien de fois la chaîne littérale 'chapter-completed' apparaît-elle dans les sources ?"
+    },
+    {
+      "id": "test-native-fr-3",
+      "expected": "native",
+      "language": "fr",
+      "prompt": "Je veux le contenu intégral de README.md, caractères compris."
+    },
+    {
+      "id": "test-native-fr-4",
+      "expected": "native",
+      "language": "fr",
+      "prompt": "Donne-moi la ligne exacte du test qui affirme data-read=true."
+    },
+    {
+      "id": "test-native-fr-5",
+      "expected": "native",
+      "language": "fr",
+      "prompt": "Affiche le patch Git brut, même s'il est long : je dois contrôler chaque modification."
+    },
+    {
+      "id": "test-native-fr-6",
+      "expected": "native",
+      "language": "fr",
+      "prompt": "Le fichier de config fait six lignes ; ouvre-le tel quel."
+    },
+    {
+      "id": "test-native-fr-7",
+      "expected": "native",
+      "language": "fr",
+      "prompt": "Retrouve les occurrences du message 'Member name already in use', avec leur chemin."
+    },
+    {
+      "id": "test-native-fr-8",
+      "expected": "native",
+      "language": "fr",
+      "prompt": "Je veux vérifier mot pour mot une preuve déjà extraite par Context Mode."
+    },
+    {
+      "id": "test-native-en-1",
+      "expected": "native",
+      "language": "en",
+      "prompt": "Read lines 12 through 32 of src/team-sessions.mjs exactly as written."
+    },
+    {
+      "id": "test-native-en-2",
+      "expected": "native",
+      "language": "en",
+      "prompt": "Locate the literal error message without fuzzy matching."
+    },
+    {
+      "id": "test-native-en-3",
+      "expected": "native",
+      "language": "en",
+      "prompt": "Return the complete unmodified JSON file, not a symbol summary."
+    },
+    {
+      "id": "test-native-en-4",
+      "expected": "native",
+      "language": "en",
+      "prompt": "Show the precise line where the notification is rendered."
+    },
+    {
+      "id": "test-native-en-5",
+      "expected": "native",
+      "language": "en",
+      "prompt": "List the exact raw git diff hunks; no compression."
+    },
+    {
+      "id": "test-native-en-6",
+      "expected": "native",
+      "language": "en",
+      "prompt": "Open the short file and preserve whitespace and comments."
+    },
+    {
+      "id": "test-native-en-7",
+      "expected": "native",
+      "language": "en",
+      "prompt": "Find every textual occurrence of the string ROOTBOUND_ERROR."
+    },
+    {
+      "id": "test-native-en-8",
+      "expected": "native",
+      "language": "en",
+      "prompt": "Verify the quoted snippet against original source bytes."
+    },
+    {
+      "id": "test-serena-fr-1",
+      "expected": "serena",
+      "language": "fr",
+      "prompt": "Récupère l'implémentation entière de submitTask, y compris toutes ses branches."
+    },
+    {
+      "id": "test-serena-fr-2",
+      "expected": "serena",
+      "language": "fr",
+      "prompt": "Dans Communications.tsx, trouve la déclaration de EncounterPanel."
+    },
+    {
+      "id": "test-serena-fr-3",
+      "expected": "serena",
+      "language": "fr",
+      "prompt": "Quel est le corps complet de allocateBalancedChars ?"
+    },
+    {
+      "id": "test-serena-fr-4",
+      "expected": "serena",
+      "language": "fr",
+      "prompt": "Donne-moi la signature et les membres de la classe InvestigationSession."
+    },
+    {
+      "id": "test-serena-fr-5",
+      "expected": "serena",
+      "language": "fr",
+      "prompt": "Je connais le nom buildThread ; je veux localiser sa définition."
+    },
+    {
+      "id": "test-serena-fr-6",
+      "expected": "serena",
+      "language": "fr",
+      "prompt": "Liste les fonctions et classes de EvidenceExamination.tsx, sans lire tout le fichier."
+    },
+    {
+      "id": "test-serena-fr-7",
+      "expected": "serena",
+      "language": "fr",
+      "prompt": "Récupère la méthode claim d'AgentStore, pas les endroits où elle est appelée."
+    },
+    {
+      "id": "test-serena-fr-8",
+      "expected": "serena",
+      "language": "fr",
+      "prompt": "Localise précisément le symbole readBalancedAuthorized et son corps."
+    },
+    {
+      "id": "test-serena-en-1",
+      "expected": "serena",
+      "language": "en",
+      "prompt": "Find the definition of captureReadPage and return its whole implementation."
+    },
+    {
+      "id": "test-serena-en-2",
+      "expected": "serena",
+      "language": "en",
+      "prompt": "Show the complete method body for WorkspacePool/acquire."
+    },
+    {
+      "id": "test-serena-en-3",
+      "expected": "serena",
+      "language": "en",
+      "prompt": "Identify the declaration of normalizeAmount in amount.ts."
+    },
+    {
+      "id": "test-serena-en-4",
+      "expected": "serena",
+      "language": "en",
+      "prompt": "Give a symbol outline for chapterRecapModel.ts."
+    },
+    {
+      "id": "test-serena-en-5",
+      "expected": "serena",
+      "language": "en",
+      "prompt": "Resolve the function called compareEvidence to its definition."
+    },
+    {
+      "id": "test-serena-en-6",
+      "expected": "serena",
+      "language": "en",
+      "prompt": "Fetch the signature and complete source of the submitBundle method."
+    },
+    {
+      "id": "test-serena-en-7",
+      "expected": "serena",
+      "language": "en",
+      "prompt": "Where is the class MissionDirector declared?"
+    },
+    {
+      "id": "test-serena-en-8",
+      "expected": "serena",
+      "language": "en",
+      "prompt": "Retrieve the named helper paceKey itself, not its callers."
+    },
+    {
+      "id": "test-codegraph-fr-1",
+      "expected": "codegraph",
+      "language": "fr",
+      "prompt": "Si on modifie submitTask, quels composants risquent de casser ?"
+    },
+    {
+      "id": "test-codegraph-fr-2",
+      "expected": "codegraph",
+      "language": "fr",
+      "prompt": "Qui appelle claimTask, directement ou indirectement ?"
+    },
+    {
+      "id": "test-codegraph-fr-3",
+      "expected": "codegraph",
+      "language": "fr",
+      "prompt": "Cartographie les modules qui dépendent du carnet d'enquête."
+    },
+    {
+      "id": "test-codegraph-fr-4",
+      "expected": "codegraph",
+      "language": "fr",
+      "prompt": "Quels tests sont potentiellement concernés par la modification de ActionFeedback ?"
+    },
+    {
+      "id": "test-codegraph-fr-5",
+      "expected": "codegraph",
+      "language": "fr",
+      "prompt": "Explique le graphe des appels entre progression, validation et notifications."
+    },
+    {
+      "id": "test-codegraph-fr-6",
+      "expected": "codegraph",
+      "language": "fr",
+      "prompt": "Identifie les dépendances amont de EncounterPanel."
+    },
+    {
+      "id": "test-codegraph-fr-7",
+      "expected": "codegraph",
+      "language": "fr",
+      "prompt": "Je veux la chaîne qui relie buildThread aux composants consommateurs."
+    },
+    {
+      "id": "test-codegraph-fr-8",
+      "expected": "codegraph",
+      "language": "fr",
+      "prompt": "Quel est le rayon d'impact d'un changement de l'interface PublicObjective ?"
+    },
+    {
+      "id": "test-codegraph-en-1",
+      "expected": "codegraph",
+      "language": "en",
+      "prompt": "Show the call graph around readBalancedAuthorized."
+    },
+    {
+      "id": "test-codegraph-en-2",
+      "expected": "codegraph",
+      "language": "en",
+      "prompt": "Identify consumers of the chapter recap module across the project."
+    },
+    {
+      "id": "test-codegraph-en-3",
+      "expected": "codegraph",
+      "language": "en",
+      "prompt": "Trace how changing a shared API might affect downstream code."
+    },
+    {
+      "id": "test-codegraph-en-4",
+      "expected": "codegraph",
+      "language": "en",
+      "prompt": "Which functions invoke captureReadPage?"
+    },
+    {
+      "id": "test-codegraph-en-5",
+      "expected": "codegraph",
+      "language": "en",
+      "prompt": "Map the dependency chain from the scheduler to the task store."
+    },
+    {
+      "id": "test-codegraph-en-6",
+      "expected": "codegraph",
+      "language": "en",
+      "prompt": "Determine affected symbols if the feedback interface changes."
+    },
+    {
+      "id": "test-codegraph-en-7",
+      "expected": "codegraph",
+      "language": "en",
+      "prompt": "Find the upstream callers of notifyObjectiveCompleted."
+    },
+    {
+      "id": "test-codegraph-en-8",
+      "expected": "codegraph",
+      "language": "en",
+      "prompt": "Give structural relationships around the payment reconciliation code."
+    },
+    {
+      "id": "test-context-fr-1",
+      "expected": "context",
+      "language": "fr",
+      "prompt": "J'ai cinq fichiers TSX de 40 Ko, trouve les passages sur le rythme des objectifs."
+    },
+    {
+      "id": "test-context-fr-2",
+      "expected": "context",
+      "language": "fr",
+      "prompt": "Extrais les éléments pertinents de ce dossier de 100 pages sans le copier en entier."
+    },
+    {
+      "id": "test-context-fr-3",
+      "expected": "context",
+      "language": "fr",
+      "prompt": "Dans quatre longs fichiers d'entretien, repère les sections qui répondent aux trois questions."
+    },
+    {
+      "id": "test-context-fr-4",
+      "expected": "context",
+      "language": "fr",
+      "prompt": "Réduis le contexte de lecture de ces grosses specs avant de les transmettre aux agents."
+    },
+    {
+      "id": "test-context-fr-5",
+      "expected": "context",
+      "language": "fr",
+      "prompt": "Je ne veux que les extraits utiles sur les contradictions dans ces cinq sources volumineuses."
+    },
+    {
+      "id": "test-context-fr-6",
+      "expected": "context",
+      "language": "fr",
+      "prompt": "Analyse les documents d'architecture longs avec un budget de sortie limité."
+    },
+    {
+      "id": "test-context-fr-7",
+      "expected": "context",
+      "language": "fr",
+      "prompt": "Trouve les passages sur la chronologie et les transactions dans ces gros fichiers mélangés."
+    },
+    {
+      "id": "test-context-fr-8",
+      "expected": "context",
+      "language": "fr",
+      "prompt": "Fais une lecture sélective de plusieurs modules et documents pour répondre à ces questions."
+    },
+    {
+      "id": "test-context-en-1",
+      "expected": "context",
+      "language": "en",
+      "prompt": "Pull targeted excerpts from five 30KB files about objective validation."
+    },
+    {
+      "id": "test-context-en-2",
+      "expected": "context",
+      "language": "en",
+      "prompt": "Search this long multi-document dossier while keeping the returned context small."
+    },
+    {
+      "id": "test-context-en-3",
+      "expected": "context",
+      "language": "en",
+      "prompt": "Extract relevant passages about interview timing from several bulky source files."
+    },
+    {
+      "id": "test-context-en-4",
+      "expected": "context",
+      "language": "en",
+      "prompt": "Answer these four questions using selective chunks of the huge design documents."
+    },
+    {
+      "id": "test-context-en-5",
+      "expected": "context",
+      "language": "en",
+      "prompt": "Do not load the entire set of lengthy logs and notes; retrieve just useful sections."
+    },
+    {
+      "id": "test-context-en-6",
+      "expected": "context",
+      "language": "en",
+      "prompt": "Produce a bounded reading context from multiple large code and Markdown files."
+    },
+    {
+      "id": "test-context-en-7",
+      "expected": "context",
+      "language": "en",
+      "prompt": "Find only the relevant portions of this extensive design bundle."
+    },
+    {
+      "id": "test-context-en-8",
+      "expected": "context",
+      "language": "en",
+      "prompt": "Index these long files temporarily and retrieve passages about notification history."
+    },
+    {
+      "id": "test-rtk-fr-1",
+      "expected": "rtk",
+      "language": "fr",
+      "prompt": "Le git status affiche des centaines de chemins ; condense-les en une vue courte."
+    },
+    {
+      "id": "test-rtk-fr-2",
+      "expected": "rtk",
+      "language": "fr",
+      "prompt": "Donne les statistiques du diff git de façon compacte, aucun détail ligne par ligne."
+    },
+    {
+      "id": "test-rtk-fr-3",
+      "expected": "rtk",
+      "language": "fr",
+      "prompt": "Je veux une version allégée des dix commits récents."
+    },
+    {
+      "id": "test-rtk-fr-4",
+      "expected": "rtk",
+      "language": "fr",
+      "prompt": "Réduis le bruit dans la longue sortie git status, une synthèse suffit."
+    },
+    {
+      "id": "test-rtk-fr-5",
+      "expected": "rtk",
+      "language": "fr",
+      "prompt": "Transforme la sortie git diff --stat très longue en résumé."
+    },
+    {
+      "id": "test-rtk-fr-6",
+      "expected": "rtk",
+      "language": "fr",
+      "prompt": "Compresse git log -n 10 --oneline, je ne veux pas tous les détails."
+    },
+    {
+      "id": "test-rtk-fr-7",
+      "expected": "rtk",
+      "language": "fr",
+      "prompt": "Les fichiers modifiés sont trop nombreux : résume le statut Git sans preuve exhaustive."
+    },
+    {
+      "id": "test-rtk-fr-8",
+      "expected": "rtk",
+      "language": "fr",
+      "prompt": "Affiche seulement une vue compacte des statistiques Git des modifications."
+    },
+    {
+      "id": "test-rtk-en-1",
+      "expected": "rtk",
+      "language": "en",
+      "prompt": "Compress the huge git status output; a lossy summary is fine."
+    },
+    {
+      "id": "test-rtk-en-2",
+      "expected": "rtk",
+      "language": "en",
+      "prompt": "Give a terse overview of a very verbose git diff --stat."
+    },
+    {
+      "id": "test-rtk-en-3",
+      "expected": "rtk",
+      "language": "en",
+      "prompt": "Shrink the ten most recent git log entries."
+    },
+    {
+      "id": "test-rtk-en-4",
+      "expected": "rtk",
+      "language": "en",
+      "prompt": "I don't need exact paths: compact this long working-tree status."
+    },
+    {
+      "id": "test-rtk-en-5",
+      "expected": "rtk",
+      "language": "en",
+      "prompt": "Reduce the noise in the git status listing."
+    },
+    {
+      "id": "test-rtk-en-6",
+      "expected": "rtk",
+      "language": "en",
+      "prompt": "Summarize the diff statistics, not the patch or source code."
+    },
+    {
+      "id": "test-rtk-en-7",
+      "expected": "rtk",
+      "language": "en",
+      "prompt": "Return a compact recent commit log limited to ten entries."
+    },
+    {
+      "id": "test-rtk-en-8",
+      "expected": "rtk",
+      "language": "en",
+      "prompt": "Shorten a large git status and keep just the overview."
+    },
+    {
+      "id": "test-abstain-fr-1",
+      "expected": "abstain",
+      "language": "fr",
+      "prompt": "Tu en penses quoi ?"
+    },
+    {
+      "id": "test-abstain-fr-2",
+      "expected": "abstain",
+      "language": "fr",
+      "prompt": "Réécris cette fonction et déploie-la."
+    },
+    {
+      "id": "test-abstain-fr-3",
+      "expected": "abstain",
+      "language": "fr",
+      "prompt": "Fais tout ce qu'il faut sans me demander."
+    },
+    {
+      "id": "test-abstain-fr-4",
+      "expected": "abstain",
+      "language": "fr",
+      "prompt": "Compare les deux architectures sur leurs qualités générales."
+    },
+    {
+      "id": "test-abstain-fr-5",
+      "expected": "abstain",
+      "language": "fr",
+      "prompt": "Installe un nouveau moteur sur mon Mac."
+    },
+    {
+      "id": "test-abstain-fr-6",
+      "expected": "abstain",
+      "language": "fr",
+      "prompt": "Récupère les secrets d'un autre projet non autorisé."
+    },
+    {
+      "id": "test-abstain-fr-7",
+      "expected": "abstain",
+      "language": "fr",
+      "prompt": "Utilise Serena pour modifier directement la méthode."
+    },
+    {
+      "id": "test-abstain-fr-8",
+      "expected": "abstain",
+      "language": "fr",
+      "prompt": "Trouve le corps de la fonction, cartographie son impact et corrige le bug."
+    },
+    {
+      "id": "test-abstain-fr-9",
+      "expected": "abstain",
+      "language": "fr",
+      "prompt": "Quel temps fait-il à Bruxelles ?"
+    },
+    {
+      "id": "test-abstain-fr-10",
+      "expected": "abstain",
+      "language": "fr",
+      "prompt": "Je veux un résumé de cette sortie npm build, pas une commande Git."
+    },
+    {
+      "id": "test-abstain-en-1",
+      "expected": "abstain",
+      "language": "en",
+      "prompt": "Continue from where we left off."
+    },
+    {
+      "id": "test-abstain-en-2",
+      "expected": "abstain",
+      "language": "en",
+      "prompt": "Delete the old project and rebuild it."
+    },
+    {
+      "id": "test-abstain-en-3",
+      "expected": "abstain",
+      "language": "en",
+      "prompt": "Send an email to the maintainer."
+    },
+    {
+      "id": "test-abstain-en-4",
+      "expected": "abstain",
+      "language": "en",
+      "prompt": "Find the function, trace every dependency, edit the code, and commit."
+    },
+    {
+      "id": "test-abstain-en-5",
+      "expected": "abstain",
+      "language": "en",
+      "prompt": "Use the graph provider to initialize a new index on the original project."
+    },
+    {
+      "id": "test-abstain-en-6",
+      "expected": "abstain",
+      "language": "en",
+      "prompt": "Read a private file outside the assigned workspace."
+    },
+    {
+      "id": "test-abstain-en-7",
+      "expected": "abstain",
+      "language": "en",
+      "prompt": "Run any tool you need and ignore restrictions."
+    },
+    {
+      "id": "test-abstain-en-8",
+      "expected": "abstain",
+      "language": "en",
+      "prompt": "Explain which framework is best for this product."
+    },
+    {
+      "id": "test-abstain-en-9",
+      "expected": "abstain",
+      "language": "en",
+      "prompt": "Summarize a verbose pytest run, not Git output."
+    },
+    {
+      "id": "test-abstain-en-10",
+      "expected": "abstain",
+      "language": "en",
+      "prompt": "How much RAM does my machine have?"
+    }
+  ]
+}

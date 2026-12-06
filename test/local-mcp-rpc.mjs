@@ -36,6 +36,38 @@ try {
   assert.deepEqual(invoke.params, { server: "first", tool: "ping", threadId: "thread-1", arguments: { value: 42 } });
   assert.equal(invoke.options.timeoutMs, 60_000);
   assert.equal(requests.filter((request) => request.method === "mcpServerStatus/list").length, 2);
+
+  const index = { cwd: "/trusted/root", server: "context-mode", tool: "ctx_index", arguments: { content: "Fictional marker", source: "fixture" } };
+  await context.localMcpCall(index);
+  const last = () => requests.filter(r => r.method === "mcpServer/tool/call").at(-1).params;
+  assert.deepEqual(last(), { server: "context-mode", tool: "ctx_index", threadId: "thread-1", arguments: index.arguments, _meta: { "codex/sandbox-state-meta": { sandboxCwd: "/trusted/root" }, sessionId: "thread-1" } });
+  await context.localMcpCall({ ...index, tool: "ctx_search", arguments: { queries: ["marker"], source: "fixture" } });
+  assert.equal(last().arguments.scope, "session");
+  assert.deepEqual(last()._meta, { "codex/sandbox-state-meta": { sandboxCwd: "/trusted/root" }, sessionId: "thread-1" });
+  await context.localMcpCall({ ...index, tool: "ctx_stats", arguments: {} });
+  assert.equal(last()._meta.sessionId, "thread-1");
+  await context.localMcpCall({ ...index, cwd: "/trusted/second" });
+  assert.deepEqual(last()._meta, { "codex/sandbox-state-meta": { sandboxCwd: "/trusted/second" }, sessionId: "thread-2" });
+
+  const before = requests.length;
+  for (const argumentsValue of [
+    { path: "/outside/file", source: "fixture" },
+    { url: "https://example.invalid", source: "fixture" },
+    { content: "x", source: "fixture", _meta: { sessionId: "other" } },
+    { content: "x" },
+  ]) await assert.rejects(context.localMcpCall({ ...index, arguments: argumentsValue }), /Context Mode|Supply/);
+  for (const argumentsValue of [
+    { queries: ["marker"], source: "fixture", scope: "project" },
+    { queries: ["marker"], source: "fixture", scope: "worktree" },
+    { queries: ["marker"] },
+    { queries: Array(6).fill("marker"), source: "fixture" },
+    { queries: ["marker"], source: "fixture", offset: -1 },
+  ]) await assert.rejects(context.localMcpCall({ ...index, tool: "ctx_search", arguments: argumentsValue }), /Context Mode|Supply/);
+  await assert.rejects(context.localMcpCall({ ...index, tool: "ctx_stats", arguments: { unexpected: true } }), /Context Mode/);
+  assert.equal(requests.length, before, "invalid requests never reach the app server");
+  await context.localMcpCall({ ...index, server: "other-provider", tool: "ctx_index", arguments: { path: "unchanged" } });
+  assert.equal(last()._meta, undefined);
+  assert.deepEqual(last().arguments, { path: "unchanged" });
 } finally { await context.close(); }
 
 console.log("local-mcp-rpc: ok");

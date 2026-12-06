@@ -101,7 +101,7 @@ try {
 } finally {
   await client.close().catch(() => {});
   await transport.close().catch(() => {});
-  await rm(temp, { recursive: true, force: true });
+  await rm(temp, { recursive: true, force: true, maxRetries: 8, retryDelay: 200 });
 }
 
 console.log("public-multiproject-scope-v6: ok");

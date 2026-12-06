@@ -1,0 +1,13 @@
+import assert from "node:assert/strict";
+import {parseArgs,indexDecision} from "../scripts/start-teams-context.mjs";
+assert.equal(parseArgs(["--help"]),null);
+assert.throws(()=>parseArgs(["relative"]),/absolute/);
+assert.throws(()=>parseArgs(["/project","--unknown"]),/Unknown/);
+assert.throws(()=>parseArgs(["/project","--context-mode-server","relative"]),/absolute/);
+assert.deepEqual(parseArgs(["/project","--upgrade","--prepare-index","--context-mode-server","/approved/server.mjs"]),{project:"/project",upgrade:true,prepareIndex:true,contextModeServer:"/approved/server.mjs"});
+assert.equal(indexDecision({exists:true,fresh:true,prepareIndex:true}),"reuse");
+assert.equal(indexDecision({exists:true,fresh:false,prepareIndex:true}),"sync");
+assert.equal(indexDecision({exists:false,prepareIndex:true}),"init");
+assert.equal(indexDecision({exists:false,prepareIndex:false}),"disabled");
+assert.equal(indexDecision({exists:true,fresh:false,prepareIndex:false}),"disabled");
+console.log("start-teams-context: ok");
