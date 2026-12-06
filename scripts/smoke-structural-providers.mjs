@@ -63,9 +63,21 @@ export function checkBody(value){
 }
 export function checkReferences(value){
   const all=rows(value);
+  // Serena's tools interface may group references by relative path, then
+  // symbol kind; the path is no longer repeated in each row. Expand only
+  // the documented grouping at known fixture file keys, never free text.
+  if(value&&!Array.isArray(value)&&typeof value==="object"){
+    for(const file of ["src/amount.ts","src/invoice.ts","src/preview.ts","src/unrelated.ts"]){
+      if(!Object.hasOwn(value,file))continue;
+      for(const row of rows(value[file]))all.push({...row,relative_path:file});
+      if(file==="src/unrelated.ts"&&Object.keys(value[file]??{}).length)all.push({relative_path:file});
+    }
+  }
   // Import references may legitimately accompany call sites; the decoy file
   // must not be reported as a referencing symbol or definition.
-  return checkSymbol(value,"createInvoice","src/invoice.ts")&&checkSymbol(value,"previewInvoice","src/preview.ts")&&!all.some(r=>fileOf(r,"src/unrelated.ts"));
+  return all.some(r=>exactSymbol(r,"createInvoice")&&fileOf(r,"src/invoice.ts"))
+    &&all.some(r=>exactSymbol(r,"previewInvoice")&&fileOf(r,"src/preview.ts"))
+    &&!all.some(r=>fileOf(r,"src/unrelated.ts"));
 }
 export function graphCheck(value,operation){
   if(operation==="callers")return checkReferences(value);

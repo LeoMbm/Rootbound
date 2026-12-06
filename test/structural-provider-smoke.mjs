@@ -7,6 +7,10 @@ assert.equal(checkSymbol({nodes:[symbol]},"normalizeAmount","src/amount.ts"),tru
 assert.equal(checkSymbol([{name:"normalizeAmount",file:"src/unrelated.ts"}],"normalizeAmount","src/amount.ts"),false);
 const refs=[{symbol:{name_path:"createInvoice",relative_path:"src/invoice.ts"}},{name:"previewInvoice",filePath:"src/preview.ts"}];
 assert.equal(checkReferences(refs),true);
+const grouped={"src/invoice.ts":{Function:[{name_path:"createInvoice",content_around_reference:"normalizeAmount(amount)"}]},"src/preview.ts":{Function:[{name_path:"previewInvoice",content_around_reference:"normalizeAmount(amount)"}]}};
+assert.equal(checkReferences(grouped),true);
+assert.equal(checkReferences({...grouped,"src/unrelated.ts":{Function:[{name_path:"unrelatedAmount"}]}}),false);
+assert.equal(checkReferences({"src/invoice.ts":{Function:[{content_around_reference:"createInvoice"}]},"src/preview.ts":{Function:[{name_path:"previewInvoice"}]}}),false);
 assert.equal(checkReferences([...refs,{name:"unrelatedAmount",file:"src/unrelated.ts"}]),false);
 assert.equal(checkReferences([{query:"createInvoice previewInvoice",file:"src/invoice.ts"}]),false);
 assert.equal(graphCheck({nodes:[symbol]},"context"),true);
