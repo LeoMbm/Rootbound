@@ -1,6 +1,6 @@
 # Rootbound Teams (experimental, opt-in)
 
-Teams coordinates separate ChatGPT conversations. It never creates or wakes a conversation, calls a Codex model, or uses an OpenAI API key. Model inference remains in ChatGPT. Existing Rootbound exact-root trust and connection project grants still apply. The session and subject metadata correlate tool calls; they are not authentication credentials and do not widen local access.
+Teams coordinates separate ChatGPT conversations. The Rootbound runtime does not call a Codex model or directly start/wake ChatGPT conversations. On supported hosts, the optional [native launcher](teams-native-launcher.md) requests conversation delivery after an explicit user action; the actual claim confirms the worker. Tunnel credentials are separate from model execution. Model inference remains in ChatGPT. Existing Rootbound exact-root trust and connection project grants still apply. The session and subject metadata correlate tool calls; they are not authentication credentials and do not widen local access.
 
 ## Enable (recommended automatic workflow)
 

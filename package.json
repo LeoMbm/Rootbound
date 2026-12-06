@@ -94,6 +94,9 @@
     "docs/teams-control-center.md",
     "docs/teams-automation.md",
     "docs/teams-performance.md",
-    "docs/teams-native-launcher.md"
+    "docs/teams-native-launcher.md",
+    "docs/operator-reference.md",
+    "docs/preview-history.md",
+    "docs/teams-trials.md"
   ]
 }

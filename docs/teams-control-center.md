@@ -1,12 +1,14 @@
 # Rootbound Teams Control Center
 
-The Control Center is the interactive MCP resource attached to `team.create` and `team.status`. It is available when Teams is enabled and does not require the separate Rootbound Studio companion. Standard Rootbound remains unchanged with Teams disabled.
+The Control Center is the interactive MCP resource attached to `team.create` and `team.status`.
+
+> On the Studio Lab branch, the current navigation is Agents, Inbox, Review and Library, with additional views under More. Open Agents → Workbench for the live task-tab and comparison view. See [the current design and launcher guide](teams-native-launcher.md#live-workbench-first-integration); the workflow descriptions below include earlier layouts. It is available when Teams is enabled and does not require the separate Rootbound Studio companion. Standard Rootbound remains unchanged with Teams disabled.
 
 ## Getting started
 
 Install the Teams branch using the documented staged upgrade. For automatic write work, follow [automatic workspace setup](teams-automation.md); the persistent local policy enables Teams on the next start. The environment opt-in remains available for read-only/manual Git workflows. Refresh the ChatGPT plugin's tool list. Start with a read-only research team on an authorized project. Ask the leader to define a clear brief and explicit acceptance criteria per task, then ask it to open the Control Center. Open additional ChatGPT conversations yourself; each calls `team.join` and `team.claim`, then `team.inspect` to read its assignment.
 
-Use the dashboard Refresh button or ask ChatGPT for `team.status` if direct widget calls are unavailable. A live tunnel smoke test must confirm both `openai/session` and `openai/subject` metadata on model-originated **and widget-originated** calls before treating the feature as ready for daily use. There is no fallback to invented identities, no automatic conversation launch, and no new authority grant.
+Use the dashboard Refresh button or ask ChatGPT for `team.status` if direct widget calls are unavailable. A live tunnel smoke test must confirm both `openai/session` and `openai/subject` metadata on model-originated **and widget-originated** calls before treating the feature as ready for daily use. There is no fallback to invented identities and no new authority grant. Native launching is a user-initiated host request, not an autonomous runtime.
 
 ## Views
 
