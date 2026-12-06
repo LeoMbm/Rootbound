@@ -7,3 +7,7 @@ V2 focuses on one approved direction instead of three competing designs: persist
 ## V2.1 — interaction continuity
 
 Unsent team-note drafts are kept per agent in the in-memory fixture, with disabled empty submission and Ctrl/Cmd+Enter. Each agent/view has independent reading scroll state; matching controls regain focus after a rerender. Quick actions now search workspaces and commands, with Arrow Up/Down and Enter navigation. Timing and focus treatments are shared and reduced motion remains supported. All state remains local to the current demo session; refreshing/resetting does not save it to disk or send it to any agent. No runtime or production changes.
+
+## V2.2 — Unslop polish
+
+Method credit: Damir Sokolovsky (@heydamir), [unslop](https://github.com/heydamir/unslop), CC BY 4.0. Direction: a coordination workbench for developers; exact, quiet, accountable; graphite instrument panel; the agent report and evidence verification carry meaning; the three-state verified/reported/pending evidence indicator is the signature. Light polish rather than wholesale redesign: normalize the spacing rhythm, increase metadata legibility, flatten repeated boxes and shadows, standardize controls, simplify redundant chrome and distinguish reported evidence from coordinator verification. No generated artwork, new features, or production changes. The prototype remains a simulation.

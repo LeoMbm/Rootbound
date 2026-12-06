@@ -17,6 +17,11 @@ const b=name=>page.getByRole("button",{name,exact:true});
 const shot=async n=>page.screenshot({path:path.join(out,"v2-"+n+".png"),animations:"disabled"});
 await page.goto(pathToFileURL(path.resolve("design-lab/agent-ide-v2.html")).href);
 await page.locator(".v2 .reading").waitFor();
+await page.locator(".verification-key").waitFor();
+assert.match(await page.locator(".verification-key").innerText(),/0 verified/);
+assert.match(await page.locator(".verification-key").innerText(),/1 reported/);
+assert.match(await page.locator(".verification-key").innerText(),/2 pending/);
+assert.ok(await page.getByText("Reported · not verified",{exact:true}).isVisible());
 await shot("01-dark-workbench");
 const metrics=await page.evaluate(()=>{
 const style=sel=>getComputedStyle(document.querySelector(sel));
