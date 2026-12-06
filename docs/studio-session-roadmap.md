@@ -31,3 +31,7 @@ Already present as a separate companion (docs/rootbound-studio.md): local Playwr
 Existing team.inspect(gitEvidence) and managed workspace preview are the source of truth. No fabricated file edits or diffs. Next visual increment: inline per-file diff and changed-files tab; test actual modified fixture, revocation and no-Git snapshot. Next navigation increment: project/mission/member tree with persisted tabs and split panes. Full Orca-style Studio is not complete.
 
 References: https://github.com/stablyai/orca/tree/main/src/renderer/src/components/native-chat ; https://github.com/stablyai/orca/tree/main/src/shared/orchestration ; https://github.com/stablyai/orca/tree/main/src/main/browser . Independently implement the interactions; no wholesale copy of code.
+
+## Local sign-in and session proof
+
+An isolated macOS-only text lab is now available in [labs/studio-session-proof](../labs/studio-session-proof/README.md). It uses the official DevKit with OS credential encryption. Live inference is not yet validated. The proof checks new app-owned sessions, targeted messages, streamed response chunks and persisted completed history, without any production runtime change. It is not the proposed Codex App Server adapter, and does not provide project tools or access to existing ChatGPT conversations.

@@ -1,0 +1,6 @@
+{
+  "name": "rootbound-studio-session-proof",
+  "version": "0.1.0",
+  "private": true,
+  "main": "main.cjs"
+}
