@@ -80,6 +80,12 @@ try{
   const gitEvidence=await ok("leader","team.inspect",{teamId,taskId,gitEvidence:true});
   assert.deepEqual(gitEvidence.git.changedPaths,["a.txt"]);
   assert.match(gitEvidence.git.diff,/changed/);
+  const individual=await ok("leader","team.inspect",{teamId,taskId,file:"a.txt",gitEvidence:true,expectedHead:gitEvidence.git.head});
+  assert.equal(individual.gitFile.file,"a.txt");
+  assert.match(individual.gitFile.diff,/changed/);
+  await bad("leader","team.inspect",{teamId,taskId,file:"../a.txt",gitEvidence:true,expectedHead:gitEvidence.git.head});
+  await bad("leader","team.inspect",{teamId,taskId,file:":(glob)*",gitEvidence:true,expectedHead:gitEvidence.git.head});
+  await bad("leader","team.inspect",{teamId,taskId,file:"a.txt",gitEvidence:true,expectedHead:"0".repeat(40)});
   const secondId=(await ok("leader","team.tasks",{teamId,action:"add",title:"Other write",brief:"Change a.txt independently",mode:"write"})).id;
   await ok("worker5","team.claim",{teamId,taskId:secondId,workspaceRef:workRef2});
   await writeFile(path.join(work2,"a.txt"),"other change");

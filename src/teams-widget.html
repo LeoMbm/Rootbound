@@ -518,6 +518,34 @@ body[data-studio=true] #more summary{padding:4px 6px;font-size:11px}
 .studio-mail .markdown{margin:0}
 .studio-mail button,.studio-mailbox>button{justify-self:start}
 .studio-mail-summary{border-bottom:1px solid var(--line);padding:6px 0 12px;margin-bottom:12px}
+
+.studio-files{display:grid;gap:8px;min-width:0;max-width:none!important}
+.studio-files h3{font-size:12px}
+.studio-change-list{border:1px solid var(--line);border-radius:5px;max-height:180px;overflow:auto}
+.studio-change-row{display:flex;width:100%;text-align:left;justify-content:flex-start;gap:8px;background:transparent;border:0;border-bottom:1px solid var(--line);border-radius:0;padding:5px 8px;min-height:27px;font-size:11px;overflow:hidden}
+.studio-change-row:last-child{border-bottom:0}
+.studio-change-row[aria-pressed=true]{background:var(--hover)}
+.studio-change-row .grow{min-width:0;overflow:hidden}
+.studio-change-row strong,.studio-change-row .muted{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.diff-file-status{width:12px;flex:none;font:11px ui-monospace,monospace}
+.diff-file-status.added,.diff-add-count{color:#23864c}
+.diff-file-status.deleted,.diff-del-count{color:#c04444}
+:root[data-theme=dark] .diff-file-status.added,:root[data-theme=dark] .diff-add-count{color:#78c795}
+:root[data-theme=dark] .diff-file-status.deleted,:root[data-theme=dark] .diff-del-count{color:#f18a86}
+.diff-file-status.modified{color:var(--muted)}
+.studio-diff-path{overflow-wrap:anywhere;margin-top:8px}
+.studio-diff-output{min-width:0}
+.studio-diff-output>.row{font-size:11px;padding:4px 0;justify-content:flex-start;gap:8px}
+.studio-diff-code{border:1px solid var(--line);border-radius:5px;overflow:auto;max-height:480px;min-width:0;font:11px/1.65 ui-monospace,SFMono-Regular,Menlo,monospace;tab-size:4}
+.studio-diff-line{display:grid;grid-template-columns:34px 34px 16px minmax(max-content,1fr);width:max-content;min-width:100%;align-items:baseline}
+.studio-diff-line code{white-space:pre;padding-right:12px;font:inherit;color:inherit}
+.diff-number{color:var(--muted);text-align:right;padding-right:5px;user-select:none;font-size:10px}
+.diff-sign{user-select:none;text-align:center}
+.diff-add{background:#d9f2df;color:#174e2d}
+.diff-del{background:#fde1e0;color:#7e2522}
+.diff-meta{background:var(--subtle);color:var(--muted)}
+:root[data-theme=dark] .diff-add{background:#213c29;color:#c0e8cb}
+:root[data-theme=dark] .diff-del{background:#492b2b;color:#f4c2c0}
 </style>
 </head>
 <body>

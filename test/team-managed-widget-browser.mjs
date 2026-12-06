@@ -72,6 +72,15 @@ try{
   store.submit(worker,teamId,taskId,"Ready",null,plan.digest);
   store.criterion(leader,teamId,taskId,criterion,"verify","Checked");
   await ui.getByRole("button",{name:"Refresh",exact:true}).click();
+  // Inspect real fixture changes in the central editor before integration.
+  await page.evaluate(state=>document.getElementById("app").contentWindow.postMessage({jsonrpc:"2.0",method:"ui/notifications/tool-result",params:{structuredContent:state}},"*"),{...snapshot(),studioHome:true,studioCatalog:[{id:teamId,name:"File research",projectRef:"main",projectName:"Fixture",role:"leader"}]});
+  await ui.locator(".studio-workspace").waitFor();
+  await ui.getByRole("button",{name:"Changes",exact:true}).click();
+  await ui.getByRole("button",{name:"Load changes",exact:true}).click();
+  await ui.getByRole("button",{name:"View diff for a.md",exact:true}).click();
+  await ui.getByLabel("Read-only line diff").waitFor();
+  assert.match(await ui.locator(".studio-diff-line.diff-del").innerText(),/Original document/);
+  assert.match(await ui.locator(".studio-diff-line.diff-add").innerText(),/Proposed document/);
   await ui.getByRole("button",{name:"Review",exact:true}).click();
   await ui.getByRole("button",{name:"Research",exact:true}).click();
   await ui.getByRole("button",{name:"Inspect file changes",exact:true}).click();

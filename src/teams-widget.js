@@ -365,6 +365,7 @@
   // Live Workbench: uses the same authoritative dashboard, task detail,
   // review actions and message transport as the existing Control Center.
   function resetWorkbench(){
+    studioDiffRequest=null;studioDiffBusy=false;studioDiffError="";
     wbEpoch++;workbench=null;wbTabs=[];wbDrafts.clear();wbViews.clear();wbScroll.clear();wbSplit=false;wbInspector=false;wbSide="overview";wbQuery="";wbSecond=null;wbSecondary=null;wbSecondaryRequest=null;
   }
   function wbTask(id){return data?.tasks.find(t=>t.id===id);}
@@ -373,7 +374,7 @@
     if(!wbTask(id))return;
     if(!wbTabs.includes(id))wbTabs.push(id);
     if(studioMode&&matchMedia("(max-width:519px)").matches&&workbench){studioSidebarOpen=false;workbench.root.dataset.sidebar="closed";workbench.root.querySelector(".studio-sidebar-toggle")?.setAttribute("aria-expanded","false");}
-    if(selected!==id){selected=id;detail=null;gitInfo=null;filePreview=null;form=null;wbSide="overview";}
+    if(selected!==id){studioDiffRequest=null;studioDiffBusy=false;studioDiffError="";selected=id;detail=null;gitInfo=null;filePreview=null;form=null;wbSide="overview";}
     paintWorkbench(true);void refresh(true);
   }
   function wbClose(id){
@@ -568,6 +569,118 @@
     }
     return box("wb-review-actions",row(group(el("h3","Review"),muted(description)),el("span",(d.criteria||[]).filter(c=>c.state==="verified").length+"/"+(d.criteria||[]).length,"muted")),checks,actions);
   }
+  // Read-only, bounded text renderer. Source contents are always text nodes.
+  let studioDiffRequest=null,studioDiffError="",studioDiffBusy=false;
+  function diffRow(kind,oldNo,newNo,text){return {kind,oldNo,newNo,text};}
+  function gitRows(patch){
+    const rows=[];let oldNo=0,newNo=0,inHunk=false;
+    for(const line of patch.split("\n")){
+      const m=/^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
+      if(m){oldNo=Number(m[1]);newNo=Number(m[2]);inHunk=true;rows.push(diffRow("meta",null,null,line));continue;}
+      if(inHunk&&line.startsWith("+"))rows.push(diffRow("add",null,newNo++,line.slice(1)));
+      else if(inHunk&&line.startsWith("-"))rows.push(diffRow("del",oldNo++,null,line.slice(1)));
+      else if(inHunk&&line.startsWith(" "))rows.push(diffRow("same",oldNo++,newNo++,line.slice(1)));
+      else if(line)rows.push(diffRow("meta",null,null,line));
+    }
+    return rows;
+  }
+  function snapshotRows(preview){
+    const a=preview.original,b=preview.proposed;
+    if(a.binary||b.binary||a.truncated||b.truncated||a.unavailable||b.unavailable)return null;
+    const lines=v=>(v??"").match(/[^\n]*\n|[^\n]+$/g)||[];
+    const x=lines(a.text),y=lines(b.text);
+    if(x.length>800||y.length>800)return null;
+    const stride=y.length+1,dp=new Uint16Array((x.length+1)*stride);
+    for(let i=x.length-1;i>=0;i--)for(let j=y.length-1;j>=0;j--)
+      dp[i*stride+j]=x[i]===y[j]?1+dp[(i+1)*stride+j+1]:Math.max(dp[(i+1)*stride+j],dp[i*stride+j+1]);
+    let i=0,j=0;const rows=[];
+    const visible=s=>s.replace(/\r\n$/," ␍").replace(/\n$/,"")+(!s.endsWith("\n")?" [no newline at EOF]":"");
+    while(i<x.length||j<y.length){
+      if(i<x.length&&j<y.length&&x[i]===y[j]){rows.push(diffRow("same",i+1,j+1,visible(x[i])));i++;j++;}
+      else if(i<x.length&&(j===y.length||dp[(i+1)*stride+j]>=dp[i*stride+j+1])){rows.push(diffRow("del",i+1,null,visible(x[i])));i++;}
+      else{rows.push(diffRow("add",null,j+1,visible(y[j])));j++;}
+    }
+    return rows;
+  }
+  function studioDiffRows(rows,{truncated=false}={}){
+    const wrap=box("studio-diff-output");
+    if(!rows.length){wrap.append(empty("No text changes in this preview."));return wrap;}
+    const shown=rows.slice(0,1800);
+    wrap.append(row(el("span",(truncated||shown.length<rows.length?"Visible excerpt":"Text diff"),"muted"),el("span","+"+shown.filter(r=>r.kind==="add").length,"diff-add-count"),el("span","−"+shown.filter(r=>r.kind==="del").length,"diff-del-count")));
+    const code=box("studio-diff-code");code.setAttribute("aria-label","Read-only line diff");code.tabIndex=0;
+    for(const r of shown)code.append(box("studio-diff-line diff-"+r.kind,el("span",r.oldNo??"","diff-number"),el("span",r.newNo??"","diff-number"),el("span",r.kind==="add"?"+":r.kind==="del"?"−":"","diff-sign"),el("code",r.text)));
+    wrap.append(code);
+    if(truncated||rows.length>1800)wrap.append(muted("Preview truncated. Counts describe visible lines only."));
+    return wrap;
+  }
+  async function loadStudioDiff(t,file=null){
+    if(!wbAllowed(t.id)||selected!==t.id||studioDiffBusy)return;
+    const token={},teamId=data.team.id,epoch=wbEpoch,id=t.id,plan=gitInfo;
+    const valid=()=>studioDiffRequest===token&&data?.team?.id===teamId&&wbEpoch===epoch&&selected===id&&wbAllowed(id)&&wbTask(id)?.workspace===t.workspace&&wbTask(id)?.owner===t.owner;
+    studioDiffRequest=token;studioDiffBusy=true;studioDiffError="";filePreview=null;
+    if(!file)gitInfo=null;
+    paintWorkbench(true);
+    try{
+      const answer=await call("team.inspect",{teamId,taskId:id,...(file?{file,...(plan?.git?{gitEvidence:true,expectedHead:plan.git.head}:{})}:{gitEvidence:true})});
+      if(!valid())return;
+      if(answer?.id!==id)throw new Error("Unexpected task response");
+      if(file){
+        if(plan!==gitInfo)throw new Error("Change list changed");
+        if(plan.git){
+          if(answer.gitFile?.file!==file||answer.gitFile.head!==plan.git.head)throw new Error("File comparison changed");
+          filePreview={file,gitFile:answer.gitFile};
+        }else{
+          const entry=plan.files.changes.find(c=>c.file===file);
+          if(answer.preview?.file!==file||!entry||JSON.stringify(answer.preview.before)!==JSON.stringify(entry.before)||JSON.stringify(answer.preview.after)!==JSON.stringify(entry.after))throw new Error("File changed; refresh the list");
+          filePreview=answer.preview;
+        }
+      }else if(answer.files||answer.git)gitInfo=answer;
+      else throw new Error("No inspectable changes in this workspace");
+    }catch(error){if(valid()){studioDiffError=error.message;if(file)filePreview=null;else gitInfo=null;}}
+    finally{if(studioDiffRequest===token){studioDiffBusy=false;studioDiffRequest=null;if(workbench?.root.isConnected)paintWorkbench(true);}}
+  }
+  function studioFileView(t,d,secondary){
+    const root=box("wb-reading studio-files");
+    if(secondary){root.append(btn("Open as active",()=>wbOpen(t.id)));return root;}
+    if(t.mode==="readonly"||!t.workspace||t.managed?.status==="cleaned"){root.append(empty("No isolated editable workspace to inspect."));return root;}
+    const info=gitInfo?.id===t.id?gitInfo:null;
+    const refresh=btn(info?"Refresh changes":"Load changes",()=>loadStudioDiff(t),"ghost");refresh.disabled=studioDiffBusy;
+    root.append(row(group(el("h3",info?.git?"Committed changes":info?.files?"Snapshot changes":"Changes"),muted("Read-only comparison")),refresh));
+    if(studioDiffBusy)root.append(muted("Inspecting workspace…"));
+    if(studioDiffError)root.append(el("p",studioDiffError,"amber"));
+    if(!info)return root;
+    const list=box("studio-change-list"),entries=info.files?info.files.changes:info.git.changedPaths.map(file=>({file}));
+    root.append(muted((info.files?.totalChanges??info.git?.totalPaths??entries.length)+" changed files"));
+    if(info.git){
+      root.append(muted("Base → committed HEAD "+info.git.head.slice(0,12)));
+      if(info.git.dirty)root.append(el("p","Uncommitted changes exist and are not included.","amber"));
+    }
+    if(info.files?.conflicts?.length)root.append(el("p","Original changed: "+info.files.conflicts.join(", "),"amber"));
+    if(info.files?.truncated||info.git?.pathsTruncated)root.append(muted("File list truncated at 200 entries."));
+    for(const entry of entries){
+      const parts=entry.file.split("/"),name=parts.pop(),parent=parts.join("/");
+      const b=btn("",()=>loadStudioDiff(t,entry.file),"studio-change-row");
+      b.append(el("span",entry.kind==="added"?"A":entry.kind==="deleted"?"D":entry.kind==="modified"?"M":"", "diff-file-status "+(entry.kind||"")),group(el("strong",name),...(parent?[muted(parent)]:[])));
+      b.setAttribute("aria-label","View diff for "+entry.file);b.setAttribute("aria-pressed",String(filePreview?.file===entry.file));b.title=entry.file;b.disabled=studioDiffBusy;
+      list.append(b);
+    }
+    if(!entries.length)list.append(empty("No changes detected."));
+    root.append(list);
+    if(filePreview&&entries.some(e=>e.file===filePreview.file)){
+      root.append(el("h3",filePreview.file,"studio-diff-path"));
+      if(filePreview.gitFile)root.append(studioDiffRows(gitRows(filePreview.gitFile.diff),{truncated:filePreview.gitFile.truncated}));
+      else{
+        const rows=snapshotRows(filePreview);
+        if(rows)root.append(studioDiffRows(rows));
+        else{
+          root.append(muted("Complete text diff unavailable (large, binary, truncated or changed original). Showing available excerpts only."));
+          for(const [label,part] of [["Original",filePreview.original],["Proposed",filePreview.proposed]])root.append(el("h3",label),el("pre",part.text??part.unavailable??(part.binary?"Binary file":"Not present"),"scrolltext"));
+        }
+      }
+    }
+    if(info.files)root.append(btn("Review integration",()=>{wbInspector=true;wbSide="changes";paintWorkbench(true);},"ghost"));
+    return root;
+  }
   function wbReading(t,d,view,secondary=false){
     const reading=box("wb-reading");
     if(t.workspaceAuthorized===false){reading.append(empty("Workspace access revoked."));return reading;}
@@ -578,6 +691,7 @@
     const report=box("wb-report");
     if(d.result)report.append(markdown(d.result,{legacy:true}));else report.append(empty("No result yet."));
     if(view==="result"){reading.append(report);if(d.review)reading.append(box("wb-review",el("h3","Review note"),markdown(d.review)));if(t.state==="submitted"&&data.team.role==="leader")reading.append(wbReviewActions(t,d,secondary));return reading;}
+    if(view==="files"&&studioMode)return studioFileView(t,d,secondary);
     if(view==="files"){
       reading.append(el("h3","Files"),muted("View file changes for this task, if available."));
       if(secondary)reading.append(btn("Open as active",()=>wbOpen(t.id)));
@@ -647,9 +761,9 @@
     if(cell.id!==id){cell.id=id;cell.input.value=wbDrafts.get(id)||"";cell.key=null;}
     const headKey=JSON.stringify([id,t.title,t.owner,t.assignee,t.mode,compactState(t),t.chatLink,t.workspaceAuthorized,data.team.role]);
     if(cell.headKey!==headKey){cell.headKey=headKey;cell.head.replaceChildren(group(el("h2",t.title),muted([t.owner&&t.owner!==t.title&&!t.owner.startsWith(t.title+" ")?(studioMode?studioAgentLabel(t.owner):t.owner):t.assignee&&t.assignee!==t.title&&!t.assignee.startsWith(t.title+" ")?(studioMode?studioAgentLabel(t.assignee):t.assignee):null,t.mode==="readonly"?"Read-only task":"Isolated workspace"].filter(Boolean).join(" · "))),box("studio-head-actions",el("span",compactState(t)[0],"status "+compactState(t)[1]),wbChatActions(t)));}
-    if(cell.tabKey!==id+":"+view){cell.tabKey=id+":"+view;cell.tabs.replaceChildren(...[["session","Session"],["mailbox","Instructions"],["result","Result"],["activity","Activity"],["files","Files"],["notes","Notes"]].map(([key,label])=>{const b=btn(label,()=>wbView(id,key),"ghost");b.setAttribute("aria-pressed",String(key===view));return b;}));}
+    if(cell.tabKey!==id+":"+view){cell.tabKey=id+":"+view;cell.tabs.replaceChildren(...[["session","Session"],["mailbox","Instructions"],["result","Result"],["activity","Activity"],["files",studioMode?"Changes":"Files"],["notes","Notes"]].map(([key,label])=>{const b=btn(label,()=>wbView(id,key),"ghost");b.setAttribute("aria-pressed",String(key===view));return b;}));}
     const relevant=events.filter(e=>e.body?.taskId===id||["message","memory"].includes(e.kind)).map(e=>e.seq);
-    const key=JSON.stringify([id,view,d,t.state,t.blocker,t.workspaceAuthorized,t.managed?.integrated,t.operation,t.chatLink,data.team.role,threadTaskId,nativeMessage,relevant,secondary?wbSecondary?.error:null]);
+    const key=JSON.stringify([id,view,d,t.state,t.blocker,t.workspaceAuthorized,t.managed?.integrated,t.operation,t.chatLink,data.team.role,threadTaskId,nativeMessage,view==="files"?[gitInfo,filePreview,studioDiffBusy,studioDiffError]:null,relevant,secondary?wbSecondary?.error:null]);
     if(cell.key!==key){const same=cell.scrollKey===scrollKey;const top=same?cell.body.scrollTop:(wbScroll.get(scrollKey)||0);cell.body.replaceChildren(wbReading(t,d,view,secondary));cell.body.scrollTop=top;cell.key=key;cell.scrollKey=scrollKey;}
     if(!wbAllowed(id))cell.input.value="";
     show(cell.composer,wbAllowed(id)&&view==="notes");cell.input.disabled=!wbAllowed(id);cell.send.disabled=!cell.input.value.trim()||cell.sending||writing||!(ready||legacy)||!wbAllowed(id);
@@ -896,7 +1010,7 @@
       for(const change of plan.changes)review.append(row(group(btn(change.file,async()=>{
         try{const id=t.id,teamId=data.team.id,result=await call("team.inspect",{teamId,taskId:id,file:change.file});if(data?.team?.id===teamId&&selected===id&&data.tasks.find(x=>x.id===id)?.workspaceAuthorized!==false){filePreview=result.preview;render(true);}}catch(e){notice(e.message);}
       },"link mono")),el("span",change.kind,"status "+(change.kind==="deleted"?"amber":"blue"))));
-      if(filePreview&&plan.changes.some(c=>c.file===filePreview.file)){
+      if(filePreview?.original&&filePreview?.proposed&&plan.changes.some(c=>c.file===filePreview.file)){
         const view=panel(filePreview.file);
         for(const [label,part] of [["Original",filePreview.original],["Proposed",filePreview.proposed]]){
           view.append(el("h3",label),el("pre",part.text??part.unavailable??(part.binary?"Binary file · "+part.size+" bytes":"Not present"),"scrolltext"));

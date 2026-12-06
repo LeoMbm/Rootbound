@@ -525,13 +525,14 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
       return dashboard(who,created.team.id);
     },false,interactiveMeta);
     tool("team.dashboard","Refresh the Teams widget from coordination state only. Does not launch model or authority processes.",obj({...teamField,after:z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),taskId:ref.optional(),known:knownVersions.optional()}),async(who,{teamId,after,taskId,known})=>dashboardDelta(await dashboard(who,teamId,{after:after??null,taskId:taskId??null}),known),true,appMeta);
-    tool("team.inspect","Read task brief, criteria, evidence, blockers and submission. Optionally inspect actual Git changes in the authorized worker workspace. No merge or write.",obj({...teamField,taskId:ref,gitEvidence:z.boolean().default(false),file:z.string().min(1).max(4096).optional()}),async(who,{teamId,taskId,gitEvidence,file})=>{
+    tool("team.inspect","Read task brief, criteria, evidence, blockers and submission. Optionally inspect actual Git changes in the authorized worker workspace. No merge or write.",obj({...teamField,taskId:ref,gitEvidence:z.boolean().default(false),file:z.string().min(1).max(4096).optional(),expectedHead:z.string().regex(/^[0-9a-f]{40,64}$/).optional()}),async(who,{teamId,taskId,gitEvidence,file,expectedHead})=>{
       await dashboardAccess(who,teamId);
       const item=teams.detail(who,teamId,taskId);
       if(item.workspace&&!(await access()).projectRefs.includes(item.workspace))throw new Error("Task workspace is no longer authorized");
       if(!file&&!gitEvidence)return item;
       const main=await authorizedTeam(who,teamId);
-      if(file&&item.workspace_kind!=="files")throw new Error("File preview requires a managed snapshot");
+      if(file&&item.workspace_kind!=="files"&&(!gitEvidence||!expectedHead||item.mode!=="write"||!item.workspace||!item.base_sha))throw new Error("Committed file diff requires an inspected Git HEAD");
+      if(expectedHead&&(!file||item.workspace_kind==="files"))throw new Error("Expected HEAD is only used for committed Git file diffs");
       if(item.workspace_kind==="files"&&file){
         if(!managedWorkspaces)throw new Error("Managed workspace service unavailable");
         await project(item.workspace);
@@ -548,13 +549,24 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
       if(branch!==item.branch)throw new Error("Workspace branch changed");
       const head=await git(candidate,"rev-parse","HEAD");
       await git(candidate,"merge-base","--is-ancestor",item.base_sha,head);
-      const changed=await gitRaw(candidate,"diff","--name-only","-z",item.base_sha,head,"--");
+      if(expectedHead&&expectedHead!==head)throw new Error("Git HEAD changed; refresh the change list");
+      const changed=await gitRaw(candidate,"diff","--no-renames","--name-only","-z",item.base_sha,head,"--");
+      const changedPaths=changed.split("\0").filter(Boolean);
+      if(file){
+        if(!changedPaths.includes(file))throw new Error("File is not in the committed change list");
+        const result=await authorityExecutor.exec({command:[await resolveGitExecutable(),"--no-optional-locks","--literal-pathspecs","diff","--no-renames","--no-ext-diff","--no-textconv","--no-color","--unified=3",item.base_sha,head,"--",file],cwd:candidate.root,access:"readOnly",timeoutMs:15000});
+        if(result.exitCode!==0)throw new Error("Git file diff inspection failed");
+        const diff=result.stdout.slice(0,24000);
+        const current=await dashboardAccess(who,teamId),latest=teams.detail(who,teamId,taskId);
+        if(!current.projectRefs.includes(item.workspace)||latest.workspace!==item.workspace||latest.owner!==item.owner||latest.base_sha!==item.base_sha)throw new Error("Task or workspace changed; refresh the change list");
+        return {id:item.id,gitFile:{file,head,diff,truncated:!!result.stdoutTruncated||result.stdout.length>diff.length}};
+      }
       const stats=await git(candidate,"diff","--no-ext-diff","--no-textconv","--stat",item.base_sha,head,"--");
       const diffResult=await authorityExecutor.exec({command:[await resolveGitExecutable(),"--no-optional-locks","diff","--no-ext-diff","--no-textconv","--no-color","--unified=3",item.base_sha,head,"--"],cwd:candidate.root,access:"readOnly",timeoutMs:15000});
       if(diffResult.exitCode!==0)throw new Error("Git diff inspection failed");
       const diff=diffResult.stdout.slice(0,24000);
       const dirty=!!await git(candidate,"status","--porcelain=v1","--untracked-files=all");
-      return {...item,git:{head,changedPaths:changed.split("\0").filter(Boolean),stats,diff,diffTruncated:!!diffResult.stdoutTruncated||diffResult.stdout.length>diff.length,dirty,committedOnly:true}};
+      return {...item,git:{head,changedPaths:changedPaths.slice(0,200),totalPaths:changedPaths.length,pathsTruncated:changedPaths.length>200,stats,diff,diffTruncated:!!diffResult.stdoutTruncated||diffResult.stdout.length>diff.length,dirty,committedOnly:true}};
     },true,interactiveMeta);
     tool("team.scan","Explicitly inspect authorized team workspaces for potentially overlapping changes or logical/allocated storage. Bounded read-only scan; never performs a merge, copy or cleanup.",obj({...teamField,kind:z.enum(["conflicts","storage"])}),async(who,{teamId,kind})=>{
       const main=await authorizedTeam(who,teamId);
