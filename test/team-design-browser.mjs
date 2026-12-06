@@ -32,6 +32,7 @@ for(let i=1;i<=3;i++){
     if(i===3){for(const c of criteria)store.criterion(leader,teamId,tasks[i].id,c.id,"verify","Verified evidence.");store.review(leader,teamId,tasks[i].id,true,"Accepted.");}
   }
 }
+store.linkChat(leader,teamId,tasks[1].id,"Morgan","https://chatgpt.com/c/11111111-1111-4111-8111-111111111111");
 let revoked=new Set(),viewer=leader,resumeRequest=null;
 const snapshot=args=>{
   const data=store.dashboard(viewer,teamId,args??{});
@@ -73,6 +74,7 @@ try{
       if(m.method==="ui/initialize")send(e.source,{id:m.id,result:{hostCapabilities:{experimental:{"openai/message":{}},message:{text:{}}},hostContext:{theme:"light",displayMode:"inline",availableDisplayModes:["inline","fullscreen","pip"]}}});
       else if(m.method==="ui/notifications/initialized")send(e.source,{method:"ui/notifications/tool-result",params:{structuredContent:initial}});
       else if(m.method==="tools/call")send(e.source,{id:m.id,result:await window.designCall(m.params.name,m.params.arguments)});
+      else if(m.method==="ui/open-link"){window.lastOpenedChat=m.params.url;send(e.source,{id:m.id,result:{}});}
       else if(m.method==="ui/request-display-mode")send(e.source,{id:m.id,result:{mode:m.params.mode}});
     });
     f.srcdoc=html;
@@ -99,6 +101,12 @@ try{
   assert.equal(await wb.locator(".wb-list button").count(),1);
   await wb.locator(".wb-list button").click();
   await first.getByText(specs[1][1],{exact:true}).waitFor();
+  await first.getByRole("button",{name:"Open chat",exact:true}).click();
+  await page.waitForFunction(()=>window.lastOpenedChat==="https://chatgpt.com/c/11111111-1111-4111-8111-111111111111");
+  await first.getByRole("button",{name:"Session",exact:true}).click();
+  await first.getByText("Read files",{exact:true}).waitFor();
+  await first.getByRole("button",{name:"Copy resume instruction",exact:true}).waitFor();
+  await capture("15-studio-session");
   await search.fill("");
   await first.getByRole("button",{name:"Notes",exact:true}).click();
   const draft=ui.getByLabel("Team note",{exact:true});

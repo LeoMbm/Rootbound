@@ -70,6 +70,12 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
       mode TEXT NOT NULL, items TEXT NOT NULL, next_index INTEGER NOT NULL,
       stopped INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL
     );
+    -- User-supplied navigation links, never session credentials or authority.
+    CREATE TABLE IF NOT EXISTS team_member_chat_links (
+      team TEXT NOT NULL, session TEXT NOT NULL, url TEXT NOT NULL, updated INTEGER NOT NULL,
+      PRIMARY KEY(team,session), UNIQUE(team,url),
+      FOREIGN KEY(team,session) REFERENCES members(team,session)
+    );
     CREATE TABLE IF NOT EXISTS team_missions (
       team TEXT PRIMARY KEY REFERENCES teams(id),
       objective TEXT NOT NULL, plan TEXT NOT NULL, task_ids TEXT NOT NULL,
@@ -771,6 +777,27 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
       });
     },
     mission(identity,ref){member(identity,ref,false,false);return missionFor(ref);},
+    linkChat(identity,ref,taskId,expectedOwner,url){
+      return tx(()=>{
+        member(identity,ref,true,false);
+        const item=task(ref,taskId);
+        const owner=item.owner?query("SELECT session,name FROM members WHERE team=? AND session=? AND left_at IS NULL",ref,item.owner):null;
+        if(!owner||owner.name!==expectedOwner)fail("Task owner changed or is no longer a member; refresh before linking");
+        if(url===null){
+          run("DELETE FROM team_member_chat_links WHERE team=? AND session=?",ref,owner.session);
+          event(identity,ref,"chat_link_removed",{taskId});
+          return {linked:false};
+        }
+        // Only a private ChatGPT conversation permalink, not arbitrary URLs,
+        // share links, credentials, query strings or user-provided redirects.
+        if(typeof url!=="string"||!/^https:\/\/chatgpt\.com\/c\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\/?$/i.test(url))fail("Use a ChatGPT conversation URL: https://chatgpt.com/c/...");
+        const canonical=new URL(url).href.replace(/\/$/,"").toLowerCase();
+        if(query("SELECT 1 FROM team_member_chat_links WHERE team=? AND url=? AND session<>?",ref,canonical,owner.session))fail("This conversation is already linked to another member");
+        run("INSERT INTO team_member_chat_links VALUES(?,?,?,?) ON CONFLICT(team,session) DO UPDATE SET url=excluded.url,updated=excluded.updated",ref,owner.session,canonical,now());
+        event(identity,ref,"chat_link_saved",{taskId});
+        return {linked:true};
+      });
+    },
     addTask(identity, ref, spec) { return tx(()=>insertTask(identity,ref,spec)); },
     addTemplate(identity,ref,name,brief) {
       return tx(()=>{
@@ -827,7 +854,10 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
         const list=byTask.get(t.id)??[];
         const {brief,result,review,agentProfile,...summary}=t;
         const last=activity.get(t.id);
-        return {...summary,agentProfile:agentProfile?{id:agentProfile.id,name:agentProfile.name,version:agentProfile.version}:null,lastActivity:last?{kind:last.kind,at:last.at,label:last.label}:null,waitingFor:t.deps.filter(dep=>states.get(dep)!=="accepted"),
+        // Link follows the current owner, not the original task or invitation.
+        // Never expose another user's link in worker dashboards.
+        const chatLink=state.team.role==="leader"&&t.owner?query("SELECT l.url,l.updated FROM team_member_chat_links l JOIN members m ON m.team=l.team AND m.session=l.session JOIN tasks x ON x.team=m.team AND x.owner=m.session WHERE x.id=? AND x.team=? AND m.left_at IS NULL",t.id,ref)??null:null;
+        return {...summary,chatLink,agentProfile:agentProfile?{id:agentProfile.id,name:agentProfile.name,version:agentProfile.version}:null,lastActivity:last?{kind:last.kind,at:last.at,label:last.label}:null,waitingFor:t.deps.filter(dep=>states.get(dep)!=="accepted"),
           progress:{total:list.length,reported:list.filter(c=>c.state==="reported").length,verified:list.filter(c=>c.state==="verified").length},
           blocker:blockers.get(t.id)?.reason??null};
       });

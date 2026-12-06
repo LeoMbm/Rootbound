@@ -410,6 +410,27 @@ body[data-mode=pip] .agent-row{cursor:default}
 @media(min-width:1200px){#shell[data-view=workbench] .wb-layout{grid-template-columns:246px minmax(0,1fr)}#shell[data-view=workbench] .wb-layout[data-inspector=true]{grid-template-columns:246px minmax(0,1fr) 324px}}
 @media(max-width:1199px){#shell[data-view=workbench] .wb-rail{position:static}}
 @media(max-width:760px){#shell[data-view=workbench] .wb-shelf{position:static;border-right:0;padding:4px 0 12px}#shell[data-view=workbench] .wb-cell-head{padding:14px 12px 10px}#shell[data-view=workbench] .wb-cell-head h2{font-size:18px}#shell[data-view=workbench] .wb-cell-tabs{padding:0 12px;gap:15px}#shell[data-view=workbench] .wb-cell-body{padding:16px 12px}#shell[data-view=workbench] .wb-composer{margin:0 12px 12px}.markdown{font-size:14px}}
+
+/* Studio session: compact, source-backed event journal. */
+.studio-project{padding:10px 8px 6px;min-width:0}
+.studio-project strong{display:block;font-size:12px;line-height:1.4;overflow-wrap:anywhere}
+.studio-project .muted{font-size:10px;letter-spacing:.06em;margin-bottom:5px}
+.studio-head-actions{display:flex;flex-direction:column;align-items:flex-end;gap:6px;min-width:0}
+.studio-chat-actions{display:flex;justify-content:flex-end;flex-wrap:wrap;gap:4px}
+.studio-chat-actions button{font-size:11px;min-height:26px;padding:4px 8px}
+.studio-session>.muted{margin-bottom:20px;font-size:12px}
+.studio-prompt{margin:0 0 24px auto;max-width:90%;background:var(--subtle);border:1px solid var(--line);border-radius:8px;padding:14px 16px}
+.studio-prompt>.muted,.studio-journal>.muted,.studio-session .wb-report>.muted{font-size:11px;margin-bottom:8px}
+.studio-journal{margin:0 0 24px}
+.studio-event{grid-template-columns:58px minmax(0,1fr) auto;align-items:start;gap:8px;padding:9px 0}
+.studio-event .muted{overflow-wrap:anywhere}
+.studio-outcome{font-size:11px;color:var(--muted)}
+.studio-failed{color:var(--amber)}
+.studio-live{border-top:1px solid var(--line);padding:10px 0;font-size:12px}
+.studio-followup{border-top:1px solid var(--line);padding:12px 0;display:grid;gap:8px}
+.studio-followup textarea{width:100%;font-size:12px}
+.studio-followup .row{flex-wrap:wrap}
+@media(max-width:600px){.studio-head-actions{align-items:flex-start}.studio-chat-actions{justify-content:flex-start}.studio-event{grid-template-columns:1fr auto}.studio-event time{grid-column:1/-1}.studio-prompt{max-width:100%}#shell[data-view=workbench] .wb-cell-tabs{gap:10px;flex-wrap:wrap}}
 </style>
 </head>
 <body>

@@ -39,6 +39,7 @@ const workflow=Object.freeze({
     submit_bundle:"teamId, taskId, result, evidence: [{criterionId,note}]",
     mission_plan:"teamId, objective, parallelism (1–4), tasks (1–16; each key, title, brief, mode, criteria, deps by key, priority 0–100); use a new empty team",
     mission_status:"teamId; reports ready tasks, review and waiting; no execution",
+    link_chat:"teamId, taskId, memberName (current owner), url (user-supplied ChatGPT conversation permalink or null), confirmed:true; navigation only, no send",
     performance:"teamId (leader only)",
     providers:"teamId (read provider catalogue)",
     provider_call:"teamId, taskId, provider (auto/codegraph/rtk), operation, query? (auto: structural symbol/context/impact/callers; rtk: explicitly lossy Git summary)",
@@ -136,6 +137,7 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
       if(task.state==="pending"&&["queued","provisioning","retrying"].includes(task.provisioning?.state)&&!busy.has(task.id))task.provisioning={...task.provisioning,state:"failed",code:"PROVISIONING_INTERRUPTED",message:"Previous provisioning is no longer active. Ask the same worker to retry; interrupted files are retained for local recovery."};
       task.managed=managed?{mode:managed.mode,status:managed.status,integrated:managed.integrationStatus==="applied",skipped:managed.skipped}:null;
       task.workspaceAuthorized=!task.workspace||current.projectRefs.includes(task.workspace)||managed?.status==="cleaned";
+      if(!task.workspaceAuthorized)task.chatLink=null;
       task.commands=task.workspaceAuthorized?teams.recentCommands(task.id).map(id=>store.getCommand(id)).filter(Boolean)
         .map(c=>({id:c.commandId,status:c.status,exitCode:c.exitCode??null,startedAt:c.startedAt,finishedAt:c.finishedAt??null})):[];
     }
@@ -570,9 +572,10 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
           incomplete:items.length<tasks.length||items.some(x=>x.error||x.truncated||x.storage?.truncated)||overlaps.length>200,modelTurnStarted:false};
       }finally{scans.delete(teamId);}
     },true,interactiveMeta);
-    tool("team.control","Teams workflow and compatibility actions: request_resume (teamId; requires local CLI approval), resume (teamId, requestId), rename (teamId, name; coordinator only), join_claim (teamId, taskId, memberName, optional launchId for native invitations), search_batch (teamId, taskId, queries), publish_batch (teamId, notes, batchId), submit_bundle (teamId, taskId, result, evidence), performance (teamId), providers (teamId), provider_call (teamId, taskId, provider auto/codegraph/rtk, operation incl. symbol, query?), context_read (teamId, taskId, paths, queries, cursor?). Also mission_plan (objective, tasks with unique key, deps by key, priority, parallelism) on a new empty team; mission_status; report_batch/verify_batch/reopen_batch, report, verify, reopen, blocker, transfer and exclude_future. No model turn or conversation launch.",z.discriminatedUnion("action",[
+    tool("team.control","Teams workflow and compatibility actions: request_resume (teamId; requires local CLI approval), resume (teamId, requestId), rename (teamId, name; coordinator only), join_claim (teamId, taskId, memberName, optional launchId for native invitations), search_batch (teamId, taskId, queries), publish_batch (teamId, notes, batchId), submit_bundle (teamId, taskId, result, evidence), performance (teamId), providers (teamId), provider_call (teamId, taskId, provider auto/codegraph/rtk, operation incl. symbol, query?), context_read (teamId, taskId, paths, queries, cursor?). Also mission_plan (objective, tasks with unique key, deps by key, priority, parallelism) on a new empty team; mission_status; link_chat (current owner, user-supplied chat URL or null, confirmed); report_batch/verify_batch/reopen_batch, report, verify, reopen, blocker, transfer and exclude_future. No model turn or conversation launch.",z.discriminatedUnion("action",[
       obj({...teamField,action:z.literal("mission_plan"),objective:z.string().min(1).max(4000),parallelism:z.number().int().min(1).max(4).default(4),tasks:z.array(missionSpec).min(1).max(16)}),
       obj({...teamField,action:z.literal("mission_status")}),
+      obj({...teamField,action:z.literal("link_chat"),taskId:ref,memberName:label,url:z.string().max(128).nullable(),confirmed:z.literal(true)}),
       obj({...teamField,action:z.literal("request_resume")}),
       obj({...teamField,action:z.literal("resume"),requestId:ref}),
       obj({...teamField,action:z.literal("rename"),name:label}),
@@ -596,6 +599,12 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
         return {...await dashboard(who,args.teamId),workflow:workflowFor()};
       }
       if(args.action==="mission_status")return {mission:teams.mission(who,args.teamId),modelTurnStarted:false};
+      if(args.action==="link_chat"){
+        teams.assertLeader(who,args.teamId);
+        const item=teams.inspectTask(who,args.teamId,args.taskId);
+        if(item.workspace&&!currentAccess.projectRefs.includes(item.workspace)&&teams.managedWorkspaceMeta(item.id)?.status!=="cleaned")throw new Error("Task workspace is no longer authorized");
+        return teams.linkChat(who,args.teamId,args.taskId,args.memberName,args.url);
+      }
       if(args.action==="request_resume"){
         const request=teams.requestResume(who,args.teamId,currentAccess.connectionId);
         return {...request,...(request.requestId?{localApprovalCommand:"rootbound teams approve-resume "+request.requestId}:{})};

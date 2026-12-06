@@ -45,6 +45,7 @@
     "test:teams:launcher": "node test/team-native-launch.mjs",
     "test:teams:experience": "node test/team-agent-experience.mjs && node test/team-mission.mjs",
     "test:teams:mission": "node test/team-mission.mjs",
+    "test:teams:studio": "node test/team-studio-links.mjs",
     "bench:context-providers": "node scripts/benchmark-context-providers.mjs",
     "smoke:context-capture": "node scripts/smoke-context-capture.mjs",
     "smoke:structural-providers": "node scripts/smoke-structural-providers.mjs",

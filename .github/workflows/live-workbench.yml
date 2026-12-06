@@ -7,6 +7,7 @@ on:
       - "test/team-*-browser.mjs"
       - "test/team-tools.mjs"
       - "test/team-mission.mjs"
+      - "test/team-studio-links.mjs"
       - "package.json"
       - "npm-shrinkwrap.json"
       - ".github/workflows/live-workbench.yml"
@@ -31,6 +32,7 @@ jobs:
           node test/team-native-launch.mjs
           node test/team-agent-experience.mjs
           node test/team-mission.mjs
+          node test/team-studio-links.mjs
       - name: Install Chromium test runner
         run: |
           npm install --prefix "$RUNNER_TEMP/rootbound-ui" --no-save playwright@1.51.1
