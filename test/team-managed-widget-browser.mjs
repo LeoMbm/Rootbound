@@ -106,7 +106,24 @@ try{
   // Inspect real fixture changes in the central editor before integration.
   await page.evaluate(state=>document.getElementById("app").contentWindow.postMessage({jsonrpc:"2.0",method:"ui/notifications/tool-result",params:{structuredContent:state}},"*"),{...snapshot(),studioHome:true,studioCatalog:[{id:teamId,name:"File research",projectRef:"main",projectName:"Fixture",role:"leader"}]});
   await ui.locator(".studio-workspace").waitFor();
-  await ui.getByRole("button",{name:"Changes",exact:true}).click();
+  const taskViews=ui.getByRole("group",{name:"Task views",exact:true});
+  await taskViews.getByRole("button",{name:"Session",exact:true}).click();
+  await ui.locator(".studio-session").getByRole("heading",{name:"Task brief",exact:true}).waitFor();
+  await ui.locator(".studio-session").getByRole("heading",{name:"Recent activity",exact:true}).waitFor();
+  await taskViews.getByRole("button",{name:"Instructions",exact:true}).click();
+  await ui.getByRole("region",{name:"Instruction history",exact:true}).getByText("No instructions for this task.",{exact:true}).waitFor();
+  assert.equal(await ui.getByRole("button",{name:"Queue instruction",exact:true}).count(),1);
+  await taskViews.getByRole("button",{name:"Result",exact:true}).click();
+  await ui.getByRole("heading",{name:"Submitted result",exact:true}).waitFor();
+  await taskViews.getByRole("button",{name:"Notes",exact:true}).click();
+  await ui.getByRole("heading",{name:"Team notes",exact:true}).waitFor();
+  const search=ui.getByRole("searchbox",{name:"Find a task",exact:true});
+  await search.fill("no-match-123");
+  await ui.getByText("No matching agents or tasks.",{exact:true}).waitFor();
+  await search.fill("");
+  await taskViews.getByRole("button",{name:"Changes",exact:true}).focus();
+  await taskViews.getByRole("button",{name:"Changes",exact:true}).press("Enter");
+  assert.equal(await taskViews.getByRole("button",{name:"Changes",exact:true}).evaluate(node=>node===document.activeElement),true);
   assert.equal(await ui.getByRole("button",{name:"Working tree",exact:true}).count(),0);
   await ui.getByRole("button",{name:"Load changes",exact:true}).click();
   const changedFiles=ui.getByRole("region",{name:"Changed files",exact:true});

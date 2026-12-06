@@ -426,41 +426,46 @@
     }catch(error){notice("Draft not confirmed: "+error.message+". Check the composer before retrying.");}
     finally{threadDraftBusy=false;button.disabled=false;}
   }
+  function studioSection(title,detail){return box("studio-section-heading",el("h3",title),...(detail?[el("span",detail,"muted")]:[]));}
   function wbMailbox(t,d,secondary){
     const reading=box("wb-reading studio-mailbox");
     const messages=d.instructions||[],self=data.members.find(m=>m.self)?.name;
-    reading.append(row(group(el("h3","Instructions"),muted("Persistent task mailbox · no automatic wake-up")),el("span",messages.filter(m=>m.status==="queued").length+" queued","muted")));
-    if(!messages.length)reading.append(empty("No instructions for this task."));
+    const header=box("studio-mailbox-head",group(el("h3","Instructions"),muted("Messages are saved. They do not restart the agent.")),el("span",messages.filter(m=>m.status==="queued").length+" queued","muted"));
+    reading.append(header);
+    const list=box("studio-mail-list");list.setAttribute("role","region");list.setAttribute("aria-label","Instruction history");
+    if(!messages.length)list.append(empty("No instructions for this task."));
     for(const m of messages){
       const receipt=m.status==="acknowledged"?"Acknowledged":m.status==="closed"?"Closed · not acknowledged":"Queued · not acknowledged";
-      const card=box("studio-mail",row(group(el("strong",studioAgentLabel(m.sender)+" → "+studioAgentLabel(m.recipient)),muted(time(m.created))),el("span",receipt,"muted")));
+      const card=box("studio-mail",row(group(el("strong",studioAgentLabel(m.sender)+" → "+studioAgentLabel(m.recipient)),muted(time(m.created))),el("span",receipt,"studio-mail-state "+(m.status==="queued"?"amber":"muted"))));
       if(m.text!==null)card.append(markdown(m.text));
       if(m.acknowledgedAt!==null)card.append(muted("Receipt at "+time(m.acknowledgedAt)+" · not proof of completion"));
       if(m.actionable&&m.recipient===self&&!secondary)card.append(btn("Acknowledge receipt",async()=>{try{await mutate("team.control",{action:"mailbox_ack",taskId:t.id,instructionId:m.id});}catch{}}));
-      reading.append(card);
+      list.append(card);
     }
     if(!secondary&&data.team.role==="leader"&&t.state==="claimed"&&t.owner){
-      reading.append(btn("Queue instruction",()=>openForm({kind:"mailbox_send",taskId:t.id,owner:t.owner,requestKey:"instruction-"+Array.from(crypto.getRandomValues(new Uint32Array(4)),n=>n.toString(16).padStart(8,"0")).join(""),summary:"Queue an instruction for "+studioAgentLabel(t.owner)+". This does not open or wake their chat."}),"primary"));
-      if(t.chatLink?.url)reading.append(btn("Open native chat",()=>openLinkedChat(t),"ghost"));
+      const actions=box("studio-mail-actions");actions.append(btn("Queue instruction",()=>openForm({kind:"mailbox_send",taskId:t.id,owner:t.owner,requestKey:"instruction-"+Array.from(crypto.getRandomValues(new Uint32Array(4)),n=>n.toString(16).padStart(8,"0")).join(""),summary:"Queue an instruction for "+studioAgentLabel(t.owner)+". This does not open or wake their chat."}),"primary"));
+      if(t.chatLink?.url)actions.append(btn("Open native chat",()=>openLinkedChat(t),"ghost"));
+      reading.append(actions);
     }
+    reading.append(list);
     return reading;
   }
   function wbSession(t,d,secondary){
     const reading=box("wb-reading studio-session");
-    reading.append(muted("Recorded activity · native conversation stays in ChatGPT"));
-    const brief=box("studio-prompt",muted("Task from coordinator"),markdown(d.brief));reading.append(brief);
+    reading.append(muted("Task session · the full conversation stays in ChatGPT."));
+    if(t.blocker)reading.append(box("wb-attention",el("strong","Blocked"),el("p",t.blocker)));
+    const brief=box("studio-prompt",studioSection("Task brief","From coordinator"),markdown(d.brief));reading.append(brief);
     const waiting=(d.instructions||[]).filter(m=>m.status==="queued").length;
     if(waiting)reading.append(box("studio-mail-summary",row(group(el("strong",waiting+" queued instruction"+(waiting===1?"":"s")),muted("Awaiting explicit receipt")),btn("Instructions",()=>wbView(t.id,"mailbox"),"ghost"))));
     const taskEvents=events.filter(e=>e.body?.taskId===t.id).slice(-60);
-    const journal=box("studio-journal",muted("Recent activity ("+taskEvents.length+" events)"));
+    if(d.review)reading.append(box("wb-review",studioSection("Coordinator review"),markdown(d.review)));
+    if(d.result)reading.append(box("wb-report",studioSection("Latest submitted report"),markdown(d.result,{legacy:true})));
+    if(t.state==="submitted"&&data.team.role==="leader")reading.append(wbReviewActions(t,d,secondary));
+    const journal=box("studio-journal",studioSection("Recent activity",taskEvents.length+" events"));
+    if(t.operation)journal.append(box("studio-live",el("strong",t.operation.label||operationNames[t.operation.tool]||t.operation.tool),muted(t.operation.phase==="queued"?"Tool queued":"Tool executing")));
     for(const e of taskEvents)journal.append(wbEvent(e));
     if(!taskEvents.length)journal.append(empty("No recent task events."));
-    if(t.operation)journal.append(box("studio-live",el("strong",t.operation.label||operationNames[t.operation.tool]||t.operation.tool),muted(t.operation.phase==="queued"?"Tool queued":"Tool executing")));
     reading.append(journal);
-    if(t.blocker)reading.append(box("wb-attention",el("strong","Blocked"),el("p",t.blocker)));
-    if(d.review)reading.append(box("wb-review",muted("Coordinator review"),markdown(d.review)));
-    if(d.result)reading.append(box("wb-report",muted("Latest submitted report"),markdown(d.result,{legacy:true})));
-    if(t.state==="submitted"&&data.team.role==="leader")reading.append(wbReviewActions(t,d,secondary));
     if(!secondary&&threadTaskId===t.id&&threadTeamId===data.team.id&&t.owner===data.members.find(m=>m.self)?.name&&t.state==="claimed"){
       const draft=btn("Prepare resume in this chat",()=>draftThreadResume(t,draft),"primary");
       draft.disabled=!nativeMessage||!ready||threadDraftBusy;
@@ -820,7 +825,7 @@
     if(view==="mailbox")return wbMailbox(t,d,secondary);
     const report=box("wb-report");
     if(d.result)report.append(markdown(d.result,{legacy:true}));else report.append(empty("No result yet."));
-    if(view==="result"){reading.append(report);if(d.review)reading.append(box("wb-review",el("h3","Review note"),markdown(d.review)));if(t.state==="submitted"&&data.team.role==="leader")reading.append(wbReviewActions(t,d,secondary));return reading;}
+    if(view==="result"){if(studioMode)reading.append(studioSection("Submitted result"));reading.append(report);if(d.review)reading.append(box("wb-review",el("h3","Review note"),markdown(d.review)));if(t.state==="submitted"&&data.team.role==="leader")reading.append(wbReviewActions(t,d,secondary));return reading;}
     if(view==="files"&&studioMode)return studioFileView(t,d,secondary);
     if(view==="files"){
       reading.append(el("h3","Files"),muted("View file changes for this task, if available."));
@@ -842,7 +847,7 @@
   function wbNotes(t){
     const reading=box("wb-reading");
     const messages=events.filter(e=>["message","memory"].includes(e.kind)).slice(-40);
-    const shared=box("wb-notes",muted("Team-wide notes. Posting does not start an agent."));
+    const shared=box("wb-notes",...(studioMode?[studioSection("Team notes")]:[]),muted("Team-wide notes. Posting does not start an agent."));
     for(const e of messages)shared.append(box("wb-note",row(el("strong",e.name),muted(time(e.created))),markdown(e.body?.text||e.body?.note||"")));
     if(!messages.length)shared.append(empty("No recent team messages."));
     reading.append(shared);
@@ -863,6 +868,7 @@
   }
   function wbCell(secondary=false){
     const root=box("wb-cell"),head=box("wb-cell-head"),tabs=box("wb-cell-tabs"),body=box("wb-cell-body");
+    if(studioMode){tabs.setAttribute("role","group");tabs.setAttribute("aria-label",secondary?"Comparison task views":"Task views");}
     const composer=box("wb-composer"),input=el("textarea");input.rows=2;input.maxLength=7600;input.placeholder="Add a team note…";input.setAttribute("aria-label",secondary?"Comparison team note":"Team note");
     const send=btn("Post note",async()=>{
       const id=cell.id,teamId=data?.team?.id,epoch=wbEpoch,draft=input.value,task=wbTask(id);
@@ -891,7 +897,7 @@
     if(cell.id!==id){cell.id=id;cell.input.value=wbDrafts.get(id)||"";cell.key=null;}
     const headKey=JSON.stringify([id,t.title,t.owner,t.assignee,t.mode,compactState(t),t.chatLink,t.workspaceAuthorized,data.team.role]);
     if(cell.headKey!==headKey){cell.headKey=headKey;cell.head.replaceChildren(group(el("h2",t.title),muted([t.owner&&t.owner!==t.title&&!t.owner.startsWith(t.title+" ")?(studioMode?studioAgentLabel(t.owner):t.owner):t.assignee&&t.assignee!==t.title&&!t.assignee.startsWith(t.title+" ")?(studioMode?studioAgentLabel(t.assignee):t.assignee):null,t.mode==="readonly"?"Read-only task":"Isolated workspace"].filter(Boolean).join(" · "))),box("studio-head-actions",el("span",compactState(t)[0],"status "+compactState(t)[1]),wbChatActions(t)));}
-    if(cell.tabKey!==id+":"+view){cell.tabKey=id+":"+view;cell.tabs.replaceChildren(...[["session","Session"],["mailbox","Instructions"],["result","Result"],["activity","Activity"],["files",studioMode?"Changes":"Files"],["notes","Notes"]].map(([key,label])=>{const b=btn(label,()=>wbView(id,key),"ghost");b.setAttribute("aria-pressed",String(key===view));return b;}));}
+    if(cell.tabKey!==id+":"+view){const restoreFocus=studioMode&&cell.tabs.contains(document.activeElement);cell.tabKey=id+":"+view;cell.tabs.replaceChildren(...[["session","Session"],["mailbox","Instructions"],["result","Result"],["activity","Activity"],["files",studioMode?"Changes":"Files"],["notes","Notes"]].map(([key,label])=>{const b=btn(label,()=>wbView(id,key),"ghost");b.setAttribute("aria-pressed",String(key===view));return b;}));if(restoreFocus)cell.tabs.querySelector("[aria-pressed=true]")?.focus({preventScroll:true});}
     const relevant=events.filter(e=>e.body?.taskId===id||["message","memory"].includes(e.kind)).map(e=>e.seq);
     const key=JSON.stringify([id,view,d,t.state,t.blocker,t.workspaceAuthorized,t.managed?.integrated,t.operation,t.chatLink,data.team.role,threadTaskId,nativeMessage,view==="files"?[gitInfo,filePreview,studioDiffBusy,studioDiffError,studioDiffMode,studioLiveAuto,studioDiffAt,studioDiffLayout,t.owner,t.workspace_kind]:null,relevant,secondary?wbSecondary?.error:null]);
     if(cell.key!==key){const same=cell.scrollKey===scrollKey;const top=same?cell.body.scrollTop:(wbScroll.get(scrollKey)||0);cell.body.replaceChildren(wbReading(t,d,view,secondary));cell.body.scrollTop=top;cell.key=key;cell.scrollKey=scrollKey;}
@@ -940,13 +946,14 @@
     search.type="search";search.placeholder="Find a task";search.setAttribute("aria-label","Find a task");search.value=wbQuery;search.addEventListener("input",()=>{wbQuery=search.value;paintWorkbench();});search.addEventListener("keydown",e=>{if(e.key==="Enter"){e.preventDefault();uiFirstWorkspace();}});
     if(studioMode){
       root.classList.add("studio-workspace");
-      shelf.setAttribute("aria-label","Projects, missions and agents");
+      shelf.setAttribute("role","region");shelf.setAttribute("aria-label","Projects, missions and agents");
       search.placeholder="Find an agent or task";
       shelf.append(box("wb-shelf-heading",el("h3","Projects")),
         studioMissionTree(),box("studio-agent-heading",el("h3","Agents")),
         box("search-wrap",glyph("search"),search),list);
     }else shelf.append(box("wb-shelf-heading",el("h3","Tasks"),btn("List view",()=>go("overview"),"ghost")),box("studio-project",muted("CURRENT MISSION"),el("strong",data.team.name)),box("search-wrap",glyph("search"),search),list);
     const split=btn("Split view",()=>{wbSplit=!wbSplit;paintWorkbench(true);},"ghost"),inspect=btn("Details",()=>{wbInspector=!wbInspector;paintWorkbench(true);},"ghost");
+    split.title="Compare two task workspaces";inspect.title="Open task details and review";
     const sidebarToggle=btn("Projects",()=>{
       const open=root.dataset.sidebar==="open"||(root.dataset.sidebar==="auto"&&matchMedia("(min-width:520px)").matches);
       studioSidebarOpen=!open;root.dataset.sidebar=studioSidebarOpen?"open":"closed";sidebarToggle.setAttribute("aria-expanded",String(studioSidebarOpen));
@@ -995,10 +1002,10 @@
           const section=box("studio-agent-group");section.dataset.agentKey=key;
           const name=el("span",bucket.owner?studioAgentLabel(bucket.owner):"Unassigned","studio-agent-name");
           if(bucket.owner)name.title=studioAgentLabel(bucket.owner);
-          section.append(box("studio-agent-label",glyph(bucket.owner?"bot":"list"),name));
+          section.append(box("studio-agent-label",glyph(bucket.owner?"bot":"list"),name,el("span",bucket.tasks.length,"muted")));
           const children=box("studio-agent-tasks");children.append(...bucket.tasks.map(t=>ui.rows.get(t.id)));section.append(children);sections.push(section);
         }
-        ui.list.replaceChildren(...sections);
+        ui.list.replaceChildren(...(sections.length?sections:[empty(q?"No matching agents or tasks.":"No tasks yet.")]));
       }
     }else reconcileChildren(ui.list,visible.map(t=>ui.rows.get(t.id)));
     const tabKey=JSON.stringify(wbTabs.map(id=>[id,wbTask(id)?.title,compactState(wbTask(id)),id===selected]));

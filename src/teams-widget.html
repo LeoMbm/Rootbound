@@ -432,66 +432,102 @@ body[data-mode=pip] .agent-row{cursor:default}
 .studio-followup .row{flex-wrap:wrap}
 @media(max-width:600px){.studio-head-actions{align-items:flex-start}.studio-chat-actions{justify-content:flex-start}.studio-event{grid-template-columns:1fr auto}.studio-event time{grid-column:1/-1}.studio-prompt{max-width:100%}#shell[data-view=workbench] .wb-cell-tabs{gap:10px;flex-wrap:wrap}}
 
-/* Studio shell. Keep navigation subordinate to the workspace at host iframe widths. */
+/* Studio shell: use the same host theme and hierarchy across every task view. */
 body[data-studio=true] main{max-width:none;padding:0}
-body[data-studio=true] .brandbar{padding:7px 10px;gap:7px;background:var(--bg)}
-body[data-studio=true] .brandmark{width:24px;height:24px;border-radius:5px}
-body[data-studio=true] .brandmark svg{width:15px;height:15px}
-body[data-studio=true] .brandcopy h1{font-size:12px;letter-spacing:0;font-weight:600}
+body[data-studio=true] .brandbar{padding:9px 12px;gap:8px;background:var(--bg)}
+body[data-studio=true] .brandmark{width:26px;height:26px;border-radius:6px}
+body[data-studio=true] .brandmark svg{width:16px;height:16px}
+body[data-studio=true] .brandcopy h1{font-size:14px;letter-spacing:-.15px;font-weight:650}
 body[data-studio=true] .brandcopy .eyebrow{display:none}
-body[data-studio=true] #connection{font-size:10px;margin-top:1px}
-body[data-studio=true] .toolbar button{min-height:25px;padding:3px 7px;font-size:11px}
+body[data-studio=true] #connection{font-size:11px;margin-top:1px}
+body[data-studio=true] .toolbar button{min-height:30px;padding:4px 8px;font-size:12px}
 body[data-studio=true] #shell[data-view=workbench]{padding:0}
-body[data-studio=true] #shell[data-view=workbench] #navigation{margin:0;padding:2px 8px;gap:6px;border-bottom:1px solid var(--line)}
-body[data-studio=true] #navigation button{min-height:26px;font-size:11px;padding:3px 7px}
-body[data-studio=true] #more summary{padding:4px 6px;font-size:11px}
+body[data-studio=true] #shell[data-view=workbench] #navigation{margin:0;padding:4px 10px;gap:6px;border-bottom:1px solid var(--line)}
+body[data-studio=true] #navigation button{min-height:28px;font-size:12px;padding:4px 8px}
+body[data-studio=true] #more summary{padding:5px 8px;font-size:12px}
 #shell[data-view=workbench] .studio-workspace{grid-template-columns:clamp(170px,25%,240px) minmax(0,1fr);gap:0;min-height:360px;align-items:start;position:relative}
 #shell[data-view=workbench] .studio-workspace[data-inspector=true]{grid-template-columns:clamp(170px,25%,240px) minmax(0,1fr)}
-#shell[data-view=workbench] .studio-workspace .wb-shelf{background:var(--subtle);position:static;align-self:stretch;border-right:1px solid var(--line);border-bottom:0;padding:8px 5px;display:flex;flex-direction:column;min-width:0;width:auto;min-height:0;grid-column:1;grid-row:1/span 2;overflow:hidden}
+#shell[data-view=workbench] .studio-workspace .wb-shelf{background:var(--subtle);position:static;align-self:stretch;border-right:1px solid var(--line);border-bottom:0;padding:10px 8px;display:flex;flex-direction:column;min-width:0;width:auto;min-height:0;grid-column:1;grid-row:1/span 2;overflow:hidden}
 #shell[data-view=workbench] .studio-workspace .wb-center{grid-column:2;grid-row:1;min-width:0}
 #shell[data-view=workbench] .studio-workspace .wb-rail{grid-column:2;grid-row:2;position:static;min-width:0}
 .studio-workspace .wb-shelf-heading{padding:3px 6px}
-.studio-workspace .wb-shelf-heading h3,.studio-agent-heading h3{font-size:11px;font-weight:650;color:var(--muted)}
-.studio-mission-tree{padding:3px 0 7px;border-bottom:1px solid var(--line);max-height:160px;overflow:auto}
-.studio-project-group{padding:2px 0}
-.studio-project-group>.row{padding:3px 5px;gap:5px;flex-wrap:nowrap;font-size:11px}
-.studio-project-group>.row strong{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.studio-project-group .nav-icon{width:13px;height:13px}
-.studio-mission-row{display:block;width:100%;border:0;background:transparent;text-align:left;padding:4px 5px 4px 18px;font-size:11px;line-height:1.35;min-height:24px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.studio-mission-row[aria-current=true]{opacity:1;background:var(--hover);font-weight:600;cursor:default}
-.studio-agent-heading{padding:8px 6px 5px}
+.studio-workspace .wb-shelf-heading h3,.studio-agent-heading h3{font-size:12px;font-weight:650;color:var(--muted)}
+.studio-mission-tree{padding:3px 0 9px;border-bottom:1px solid var(--line);max-height:160px;overflow:auto;scrollbar-width:thin}
+.studio-project-group{padding:3px 0}
+.studio-project-group>.row{padding:4px 5px;gap:6px;flex-wrap:nowrap;font-size:12px}
+.studio-project-group>.row strong{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600}
+.studio-project-group .nav-icon{width:14px;height:14px;color:var(--muted)}
+.studio-mission-row{display:block;width:100%;border:0;background:transparent;text-align:left;padding:4px 6px 4px 22px;font-size:12px;line-height:1.4;min-height:28px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;border-radius:5px}
+.studio-mission-row[aria-current=true]{opacity:1;background:var(--surface);font-weight:600;cursor:default;box-shadow:inset 2px 0 var(--ink)}
+.studio-agent-heading{padding:12px 6px 6px;display:flex;align-items:center;justify-content:space-between}
+.studio-agent-heading .muted{font-size:11px;font-variant-numeric:tabular-nums}
 .studio-workspace .search-wrap{min-width:0;flex:0 0 auto;margin:0 3px}
-.studio-workspace .search-wrap input{height:28px;font-size:11px;padding-top:4px;padding-bottom:4px}
-.studio-workspace .wb-list{margin-top:5px;gap:6px;max-height:320px;overflow:auto;align-content:start}
-.studio-agent-label{display:flex;align-items:center;gap:5px;padding:3px 5px;font-size:11px;font-weight:600}
-.studio-agent-label .nav-icon{width:13px;height:13px;color:var(--muted)}
-.studio-agent-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.studio-workspace .search-wrap input{height:30px;font-size:12px;padding-top:4px;padding-bottom:4px}
+.studio-workspace .wb-list{margin-top:8px;gap:8px;max-height:320px;overflow:auto;align-content:start;scrollbar-width:thin}
+.studio-agent-label{display:flex;align-items:center;gap:6px;padding:4px 5px;font-size:12px;font-weight:600}
+.studio-agent-label .nav-icon{width:14px;height:14px;color:var(--muted)}
+.studio-agent-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1}
+.studio-agent-label .muted{font-size:11px;font-variant-numeric:tabular-nums}
 .studio-agent-tasks{padding-left:12px}
-#shell[data-view=workbench] .studio-workspace .wb-row{min-height:29px;padding:4px 5px;gap:5px;align-items:center}
-.studio-workspace .wb-row>.status{margin-top:0;width:6px}
-.studio-workspace .wb-row>.status:before{width:5px;height:5px}
+#shell[data-view=workbench] .studio-workspace .wb-row{min-height:34px;padding:5px 6px;gap:6px;align-items:center}
+#shell[data-view=workbench] .studio-workspace .wb-row[aria-pressed=true]{background:var(--surface);box-shadow:inset 2px 0 var(--ink)}
+.studio-workspace .wb-row:focus-visible,.studio-mission-row:focus-visible{outline-offset:-2px}
+.studio-workspace .wb-row>.status{margin-top:0;width:7px}
+.studio-workspace .wb-row>.status:before{width:6px;height:6px}
 .studio-workspace .wb-row .grow{min-width:0;overflow:hidden}
-.studio-workspace .wb-row-title{font-size:11px;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.studio-workspace .wb-row-state{font-size:10px;margin-top:1px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-#shell[data-view=workbench] .studio-workspace .wb-toolbar{padding:4px 7px;border-bottom:1px solid var(--line);min-height:34px;gap:4px;flex-wrap:wrap}
-#shell[data-view=workbench] .studio-workspace .wb-toolbar button{min-height:25px;font-size:11px;padding:3px 6px}
-.studio-sidebar-toggle .nav-icon{width:13px;height:13px}
-.studio-workspace .wb-tabbar{border-bottom:1px solid var(--line);padding:0 4px;gap:0;overflow-x:auto;flex-wrap:nowrap;min-width:0}
-.studio-workspace .wb-tab{border:0;border-right:1px solid var(--line);border-radius:0;flex:none;min-width:0}
-.studio-workspace .wb-tab button{font-size:11px;max-width:155px;min-height:28px;padding:4px 6px}
-#shell[data-view=workbench] .studio-workspace .wb-cell-head{padding:11px 12px 7px;gap:6px}
-#shell[data-view=workbench] .studio-workspace .wb-cell-head h2{font-size:14px;letter-spacing:0;line-height:1.35}
-.studio-workspace .wb-cell-head .muted{font-size:10px}
-#shell[data-view=workbench] .studio-workspace .wb-cell-tabs{padding:0 12px;gap:11px;flex-wrap:wrap}
-#shell[data-view=workbench] .studio-workspace .wb-cell-tabs button{font-size:11px;min-height:28px}
-#shell[data-view=workbench] .studio-workspace .wb-cell-body{padding:12px;min-width:0}
-.studio-workspace .studio-session>.muted{font-size:10px;margin-bottom:10px}
-.studio-workspace .studio-prompt{margin:0 0 14px auto;padding:10px;max-width:100%;border-radius:6px}
-.studio-workspace .markdown{font-size:12px;line-height:1.6}
-.studio-workspace .wb-event{border-left:0;margin:0;padding:6px 0;grid-template-columns:46px minmax(0,1fr) auto;font-size:11px}
-.studio-workspace .wb-event .muted,.studio-workspace .studio-outcome{font-size:10px}
-.studio-workspace .studio-journal{margin-bottom:14px}
-.studio-workspace .studio-chat-actions button{min-height:22px;font-size:10px;padding:2px 5px}
+.studio-workspace .wb-row-title{font-size:12px;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.studio-workspace .wb-row-state{font-size:11px;margin-top:1px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.studio-workspace .wb-list>.empty{padding:10px 5px;font-size:12px}
+#shell[data-view=workbench] .studio-workspace .wb-toolbar{padding:5px 9px;border-bottom:1px solid var(--line);min-height:38px;gap:4px;flex-wrap:wrap}
+#shell[data-view=workbench] .studio-workspace .wb-toolbar button{min-height:28px;font-size:12px;padding:4px 7px}
+.studio-sidebar-toggle .nav-icon{width:14px;height:14px}
+.studio-workspace .wb-tabbar{border-bottom:1px solid var(--line);padding:0 4px;gap:0;overflow-x:auto;flex-wrap:nowrap;min-width:0;min-height:32px}
+.studio-workspace .wb-tab{border:0;border-bottom:2px solid transparent;border-right:1px solid var(--line);border-radius:0;flex:none;min-width:0;height:32px}
+.studio-workspace .wb-tab:has(button[aria-pressed=true]){border-bottom-color:var(--ink);background:var(--surface)}
+.studio-workspace .wb-tab button{font-size:12px;max-width:155px;min-height:28px;padding:4px 7px}
+.studio-workspace .wb-tab button:last-child{padding:4px 6px;font-size:15px}
+#shell[data-view=workbench] .studio-workspace .wb-cell-head{padding:16px 16px 12px;gap:8px}
+#shell[data-view=workbench] .studio-workspace .wb-cell-head h2{font-size:17px;font-weight:650;letter-spacing:-.2px;line-height:1.35}
+.studio-workspace .wb-cell-head .muted{font-size:12px}
+.studio-workspace .wb-cell-head .status{font-size:11px}
+#shell[data-view=workbench] .studio-workspace .wb-cell-tabs{padding:0 12px;gap:14px;flex-wrap:nowrap;overflow-x:auto;scrollbar-width:thin}
+#shell[data-view=workbench] .studio-workspace .wb-cell-tabs button{font-size:12px;min-height:32px;flex:none;white-space:nowrap}
+.studio-workspace .wb-cell-tabs button:focus-visible{outline-offset:-2px}
+#shell[data-view=workbench] .studio-workspace .wb-cell-body{padding:16px;min-width:0}
+.studio-workspace .wb-reading{max-width:720px}
+.studio-workspace .markdown{font-size:13px;line-height:1.7}
+.studio-workspace .markdown>*+*{margin-top:10px}
+.studio-workspace .markdown h2{font-size:19px;line-height:1.4}
+.studio-workspace .markdown h3{font-size:15px}
+.studio-workspace .markdown h2:not(:first-child),.studio-workspace .markdown h3:not(:first-child){margin-top:20px}
+.studio-workspace .markdown table{font-size:12px}
+.studio-workspace .markdown th,.studio-workspace .markdown td{padding:6px 8px}
+.studio-workspace .studio-session{display:grid;gap:16px}
+.studio-workspace .studio-session>.muted{font-size:12px;margin:0}
+.studio-workspace .studio-prompt{margin:0;padding:12px;max-width:100%;border-radius:6px;background:var(--subtle)}
+.studio-workspace .studio-prompt>.studio-section-heading{margin-bottom:8px}
+.studio-section-heading{display:flex;align-items:baseline;justify-content:space-between;gap:6px;flex-wrap:wrap;margin-bottom:8px}
+.studio-section-heading h3{font-size:13px;font-weight:650}
+.studio-section-heading .muted{font-size:11px}
+.studio-workspace .wb-event{border-left:0;border-bottom:1px solid var(--line);margin:0;padding:8px 0;grid-template-columns:54px minmax(0,1fr) auto;font-size:12px;gap:8px}
+.studio-workspace .wb-event:last-child{border-bottom:0}
+.studio-workspace .wb-event .muted,.studio-workspace .studio-outcome{font-size:11px}
+.studio-workspace .studio-journal,.studio-workspace .studio-session .wb-report{margin:0}
+.studio-workspace .studio-journal .studio-live{border-top:0;background:var(--subtle);padding:8px 10px;border-radius:5px}
+.studio-workspace .studio-session .wb-attention{margin:0;padding:9px 12px;background:var(--amber-soft);border-radius:4px}
+.studio-workspace .studio-session .wb-review-actions{margin:0}
+.studio-workspace .studio-chat-actions button{min-height:28px;font-size:12px;padding:4px 7px}
+.studio-workspace .studio-followup{padding:12px 0 0}
+.studio-workspace .studio-followup>.muted{font-size:12px}
+.studio-workspace .wb-report{margin:0 0 16px}
+.studio-workspace .wb-review{margin:0}
+.studio-workspace .wb-review-actions h3{font-size:14px}
+.studio-workspace .wb-checks{margin:12px 0}
+.studio-workspace .wb-check{padding:10px 0}
+.studio-workspace .wb-composer{margin:0 16px 16px}
+.studio-workspace .wb-composer textarea{font-size:13px}
+.studio-workspace .wb-inspect-tabs{padding:0 8px;gap:8px}
+.studio-workspace .wb-inspect-tabs button{font-size:12px;min-height:30px}
 #shell[data-view=workbench] .studio-workspace[data-sidebar=closed]{grid-template-columns:minmax(0,1fr)}
 #shell[data-view=workbench] .studio-workspace[data-sidebar=closed] .wb-shelf{display:none}
 #shell[data-view=workbench] .studio-workspace[data-sidebar=closed] .wb-center,#shell[data-view=workbench] .studio-workspace[data-sidebar=closed] .wb-rail{grid-column:1}
@@ -506,19 +542,28 @@ body[data-studio=true] #more summary{padding:4px 6px;font-size:11px}
  #shell[data-view=workbench] .studio-workspace,#shell[data-view=workbench] .studio-workspace[data-inspector=true]{grid-template-columns:minmax(0,1fr)}
  #shell[data-view=workbench] .studio-workspace .wb-center,#shell[data-view=workbench] .studio-workspace .wb-rail{grid-column:1}
  #shell[data-view=workbench] .studio-workspace:not([data-sidebar=open]) .wb-shelf{display:none}
- #shell[data-view=workbench] .studio-workspace[data-sidebar=open] .wb-shelf{position:absolute;top:34px;left:0;z-index:5;width:min(260px,85%);max-height:420px;overflow:auto;border:1px solid var(--line);box-shadow:0 8px 20px #0003}
- #shell[data-view=workbench] .studio-workspace .wb-event{grid-template-columns:1fr auto}
+ #shell[data-view=workbench] .studio-workspace[data-sidebar=open] .wb-shelf{position:absolute;top:38px;left:0;z-index:5;width:min(280px,85%);max-height:420px;overflow:auto;border:1px solid var(--line);box-shadow:0 8px 20px #0003}
+ #shell[data-view=workbench] .studio-workspace .wb-cell-body{padding:12px}
+ #shell[data-view=workbench] .studio-workspace .wb-cell-head{padding:12px}
+ #shell[data-view=workbench] .studio-workspace .wb-cell-tabs{gap:10px}
+ #shell[data-view=workbench] .studio-workspace .wb-event{grid-template-columns:minmax(0,1fr) auto;gap:3px 8px}
  #shell[data-view=workbench] .studio-workspace .wb-event time{grid-column:1/-1}
 }
-
 .studio-mailbox{display:grid;gap:12px}
-.studio-mail{border-bottom:1px solid var(--line);padding:10px 0;display:grid;gap:6px}
+.studio-mailbox .studio-mailbox-head{display:flex;align-items:flex-start;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.studio-mailbox-head h3{font-size:14px}
+.studio-mailbox-head .muted{font-size:12px;margin-top:2px}
+.studio-mail-actions{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.studio-mail-actions button{font-size:12px;min-height:30px}
+.studio-mail-list{display:grid;gap:0;border-top:1px solid var(--line)}
+.studio-mail{border-bottom:1px solid var(--line);padding:12px 0;display:grid;gap:8px}
 .studio-mail>.row{align-items:flex-start}
-.studio-mail>.row>.muted{font-size:10px}
+.studio-mail>.row>.muted{font-size:11px}
+.studio-mail .studio-mail-state{font-size:11px;font-weight:550}
 .studio-mail .markdown{margin:0}
-.studio-mail button,.studio-mailbox>button{justify-self:start}
-.studio-mail-summary{border-bottom:1px solid var(--line);padding:6px 0 12px;margin-bottom:12px}
-
+.studio-mail button{justify-self:start}
+.studio-mail-summary{border:1px solid var(--line);border-radius:6px;background:var(--surface);padding:8px 10px;margin:0}
+.studio-mail-summary .muted{font-size:12px}
 /* Changes: a compact file navigator and a distinct, host-themed code surface. */
 .studio-files{display:grid;gap:12px;min-width:0;max-width:none!important;container:studio-changes / inline-size}
 .studio-files h3{font-size:13px;font-weight:600}
