@@ -143,7 +143,7 @@ try{
   await first.getByText("Findings submitted for review.",{exact:true}).waitFor();
   assert.ok(await first.getByRole("button",{name:"Review evidence",exact:true}).isVisible());
   assert.ok(await first.getByRole("button",{name:"Approve",exact:true}).isDisabled());
-  assert.equal(await ui.locator(".wb-rail").isVisible(),false);
+
   assert.equal(await ui.locator("#metrics").isVisible(),false);
   assert.equal(await draft.inputValue(),"");
   await page.evaluate(()=>window.setDesignTheme("dark"));

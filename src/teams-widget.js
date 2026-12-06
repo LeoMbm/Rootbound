@@ -43,12 +43,13 @@
   }
   function textOf(node,value){value=String(value??"");if(node.textContent!==value)node.textContent=value;}
   function show(node,visible){if(node.hidden===visible)node.hidden=!visible;}
-  function go(view){
+  function go(view,taskId=null){
     if(tab==="workbench"&&workbench){for(const cell of [workbench.first,workbench.second])if(cell.scrollKey)wbScroll.set(cell.scrollKey,cell.body.scrollTop);}
-    tab=view;form=null;libraryForm=null;selected=null;detail=null;gitInfo=null;filePreview=null;
+    tab=view;form=null;libraryForm=null;selected=view==="workbench"&&data?.tasks.some(t=>t.id===taskId)?taskId:null;detail=null;gitInfo=null;filePreview=null;
     if(view==="activity")newEvents=0;
     render(true);
     if(view==="library"&&!libraryData&&!libraryBusy)void loadLibrary();
+    if(view==="workbench"&&selected&&taskId)void refresh(true);
   }
   function updateNavigation(view){
     const leader=data.team.role==="leader",role=data.team.role;
@@ -272,7 +273,7 @@
     const header=box("page-head"),copy=group(el("h2",review?"Review":"Tasks"),muted(review?"Check results before approving.":"Select a task to see its brief, progress and result."));
     header.append(copy);
     let launch=null;
-    if(!review){header.append(btn("Task view",()=>go("workbench")));if(data.team.role==="leader"){launch=btn("Launch agents",()=>go("invites"),"primary");header.append(launch);}}
+    if(!review){header.append(btn("Task view",()=>go("workbench",selected)));if(data.team.role==="leader"){launch=btn("Launch agents",()=>go("invites"),"primary");header.append(launch);}}
     const mainpane=box("agent-mainpane",header),toolsBar=box("agent-tools");
     const search=el("input");search.type="search";search.placeholder="Search tasks or agents";search.value=agentQuery;search.setAttribute("aria-label","Search tasks or agents");
     search.addEventListener("input",()=>{agentQuery=search.value;paintAgentRows();});
