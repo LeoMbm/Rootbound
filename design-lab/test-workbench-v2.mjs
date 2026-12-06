@@ -29,10 +29,34 @@ assert.ok(metrics.inspector>=300);
 assert.ok(metrics.reading>=16&&metrics.reading>metrics.chrome);
 assert.ok(metrics.leading>=metrics.reading*1.6);
 console.log("Computed desktop design:",JSON.stringify(metrics));
+// Per-agent drafts survive full UI rerenders and never leak to another workspace.
+const evidence=page.getByLabel("Note for Engineer");
+await evidence.fill("Unsent evidence draft");
+await b("Changes").click();
+assert.equal(await evidence.inputValue(),"Unsent evidence draft");
+assert.equal(await b("Changes").evaluate(el=>el===document.activeElement),true);
+await b("Overview").click();
+await page.locator(".workspace-line").filter({hasText:"Interview experience"}).click();
+assert.equal(await page.locator(".editor-cell textarea").inputValue(),"");
+await page.locator(".editor-cell textarea").fill("Independent interview draft");
+await page.locator(".workspace-line").filter({hasText:"Evidence comparison"}).click();
+assert.equal(await evidence.inputValue(),"Unsent evidence draft");
+// Quick actions search by workspace title and support keyboard selection.
+await page.keyboard.press("Control+k");
+await page.getByLabel("Search commands").fill("Interview experience");
+assert.equal(await page.locator(".quick:not([hidden])").count(),1);
+await page.keyboard.press("Enter");
+assert.equal(await page.locator(".editor-cell textarea").inputValue(),"Independent interview draft");
+await page.locator(".workspace-line").filter({hasText:"Evidence comparison"}).click();
+assert.equal(await evidence.inputValue(),"Unsent evidence draft");
+await evidence.fill("");
+assert.ok(await b("Publish team note").isDisabled());
 await page.locator(".tool-disclosure summary").click();
 assert.equal(await page.locator(".tool-disclosure").getAttribute("open"),"");
 await page.getByLabel("Note for Engineer").fill("Check the comparison screen with keyboard navigation.");
-await b("Publish team note").click();
+await page.getByLabel("Note for Engineer").press("Control+Enter");
+assert.equal(await page.getByLabel("Note for Engineer").inputValue(),"");
+assert.ok(await b("Publish team note").isDisabled());
 await page.getByText("Check the comparison screen with keyboard navigation.",{exact:true}).waitFor();
 await b("Changes").click();
 await page.locator(".v2-inspector").getByRole("button",{name:/CompareView.tsx/}).click();
@@ -85,5 +109,5 @@ assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=inner
 if(width===390){await b("Toggle inspector").click();await b("Toggle workspace list").click();await page.locator(".workspace-shelf[data-mobile=true]").waitFor();await page.locator(".workspace-line").filter({hasText:"Evidence comparison"}).click();await shot("07-compact");}
 }
 assert.deepEqual(errors,[]);
-console.log("Agent Workbench V2: geometry, independent split editors, contrast, interactions and responsive checks passed.");
+console.log("Agent Workbench V2.1: geometry, independent split editors, per-agent drafts, keyboard search, contrast, interactions and responsive checks passed.");
 }finally{await browser.close();}
