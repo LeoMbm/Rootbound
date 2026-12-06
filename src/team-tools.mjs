@@ -40,6 +40,9 @@ const workflow=Object.freeze({
     mission_plan:"teamId, objective, parallelism (1–4), tasks (1–16; each key, title, brief, mode, criteria, deps by key, priority 0–100); use a new empty team",
     mission_status:"teamId; reports ready tasks, review and waiting; no execution",
     link_chat:"teamId, taskId, memberName (current owner), url (user-supplied ChatGPT conversation permalink or null), confirmed:true; navigation only, no send",
+    mailbox_send:"Coordinator only: teamId, taskId, memberName (current owner), text, requestKey (stable retry key)",
+    mailbox_list:"teamId, taskId; check addressed instructions before starting/resuming work and periodically during work",
+    mailbox_ack:"teamId, taskId, instructionId; acknowledge receipt only, not completion; only the addressed current owner",
     performance:"teamId (leader only)",
     providers:"teamId (read provider catalogue)",
     provider_call:"teamId, taskId, provider (auto/codegraph/rtk), operation, query? (auto: structural symbol/context/impact/callers; rtk: explicitly lossy Git summary)",
@@ -586,10 +589,13 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
           incomplete:items.length<tasks.length||items.some(x=>x.error||x.truncated||x.storage?.truncated)||overlaps.length>200,modelTurnStarted:false};
       }finally{scans.delete(teamId);}
     },true,interactiveMeta);
-    tool("team.control","Teams workflow and compatibility actions: request_resume (teamId; requires local CLI approval), resume (teamId, requestId), rename (teamId, name; coordinator only), join_claim (teamId, taskId, memberName, optional launchId for native invitations), search_batch (teamId, taskId, queries), publish_batch (teamId, notes, batchId), submit_bundle (teamId, taskId, result, evidence), performance (teamId), providers (teamId), provider_call (teamId, taskId, provider auto/codegraph/rtk, operation incl. symbol, query?), context_read (teamId, taskId, paths, queries, cursor?). Also mission_plan (objective, tasks with unique key, deps by key, priority, parallelism) on a new empty team; mission_status; link_chat (current owner, user-supplied chat URL or null, confirmed); report_batch/verify_batch/reopen_batch, report, verify, reopen, blocker, transfer and exclude_future. No model turn or conversation launch.",z.discriminatedUnion("action",[
+    tool("team.control","Teams workflow and compatibility actions: request_resume (teamId; requires local CLI approval), resume (teamId, requestId), rename (teamId, name; coordinator only), join_claim (teamId, taskId, memberName, optional launchId for native invitations), search_batch (teamId, taskId, queries), publish_batch (teamId, notes, batchId), submit_bundle (teamId, taskId, result, evidence), performance (teamId), providers (teamId), provider_call (teamId, taskId, provider auto/codegraph/rtk, operation incl. symbol, query?), context_read (teamId, taskId, paths, queries, cursor?). Also mission_plan (objective, tasks with unique key, deps by key, priority, parallelism) on a new empty team; mission_status; mailbox_send (taskId, memberName, text, requestKey), mailbox_list (taskId), mailbox_ack (taskId, instructionId); link_chat (current owner, user-supplied chat URL or null, confirmed); report_batch/verify_batch/reopen_batch, report, verify, reopen, blocker, transfer and exclude_future. No model turn or conversation launch.",z.discriminatedUnion("action",[
       obj({...teamField,action:z.literal("mission_plan"),objective:z.string().min(1).max(4000),parallelism:z.number().int().min(1).max(4).default(4),tasks:z.array(missionSpec).min(1).max(16)}),
       obj({...teamField,action:z.literal("mission_status")}),
       obj({...teamField,action:z.literal("thread_resume_prompt"),taskId:ref}),
+      obj({...teamField,action:z.literal("mailbox_send"),taskId:ref,memberName:label,text:z.string().min(1).max(2000),requestKey:batchKey}),
+      obj({...teamField,action:z.literal("mailbox_list"),taskId:ref}),
+      obj({...teamField,action:z.literal("mailbox_ack"),taskId:ref,instructionId:ref}),
       obj({...teamField,action:z.literal("link_chat"),taskId:ref,memberName:label,url:z.string().max(128).nullable(),confirmed:z.literal(true)}),
       obj({...teamField,action:z.literal("request_resume")}),
       obj({...teamField,action:z.literal("resume"),requestId:ref}),
@@ -614,12 +620,19 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
         return {...await dashboard(who,args.teamId),workflow:workflowFor()};
       }
       if(args.action==="mission_status")return {mission:teams.mission(who,args.teamId),modelTurnStarted:false};
+      if(["mailbox_send","mailbox_list","mailbox_ack"].includes(args.action)){
+        const item=teams.inspectTask(who,args.teamId,args.taskId);
+        if(item.workspace&&!currentAccess.projectRefs.includes(item.workspace)&&teams.managedWorkspaceMeta(item.id)?.status!=="cleaned")throw new Error("Task workspace is no longer authorized");
+        if(args.action==="mailbox_send")return teams.sendInstruction(who,args.teamId,args.taskId,args.memberName,args.text,args.requestKey);
+        if(args.action==="mailbox_ack")return teams.acknowledgeInstruction(who,args.teamId,args.taskId,args.instructionId);
+        return {instructions:teams.instructions(who,args.teamId,args.taskId),modelTurnStarted:false};
+      }
       if(args.action==="thread_resume_prompt"){
         const active=teams.active(who);
         if(!active||active.team!==args.teamId||active.id!==args.taskId||active.state!=="claimed")throw new Error("This conversation does not own the active task");
         const snapshot=await dashboard(who,args.teamId,{taskId:args.taskId});
         if(!snapshot.detail||!snapshot.tasks.some(t=>t.id===args.taskId&&t.workspaceAuthorized!==false))throw new Error("Task workspace is no longer authorized");
-        return {prompt:"Resume only your active Rootbound task "+args.taskId+" in team "+args.teamId+". Inspect the task, coordinator review and addressed team messages. Follow the existing permissions and report your progress. If ownership has changed, stop without acting. Do not claim another task.",modelTurnStarted:false};
+        return {prompt:"Resume only your active Rootbound task "+args.taskId+" in team "+args.teamId+". Inspect the task, coordinator review and addressed instructions via team.control mailbox_list. Acknowledge actionable instructions with mailbox_ack before acting. Follow the existing permissions and report your progress. If ownership has changed, stop without acting. Do not claim another task.",modelTurnStarted:false};
       }
       if(args.action==="link_chat"){
         teams.assertLeader(who,args.teamId);

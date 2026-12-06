@@ -61,6 +61,8 @@ try{
         if(!current||current.team!==args.teamId||current.id!==args.taskId||current.state!=="claimed"||revoked.has(current.id))throw new Error("This conversation does not own the active task");
         return {structuredContent:{prompt:"Resume only task "+current.id,modelTurnStarted:false}};
       }
+      if(name==="team.control"&&args.action==="mailbox_send")return {structuredContent:store.sendInstruction(viewer,teamId,args.taskId,args.memberName,args.text,args.requestKey)};
+      if(name==="team.control"&&args.action==="mailbox_ack")return {structuredContent:store.acknowledgeInstruction(viewer,teamId,args.taskId,args.instructionId)};
       if(name==="team.dashboard")return {structuredContent:snapshot(args)};
       if(name==="team.inspect"){if(revoked.has(args.taskId))throw new Error("Workspace access revoked");return {structuredContent:store.detail(viewer,teamId,args.taskId)};}
       if(name==="team.messages")return {structuredContent:store.publish(leader,teamId,"message",args.text,args.to??null)};
@@ -298,6 +300,15 @@ try{
   await first.getByText(specs[1][1],{exact:true}).waitFor();
   assert.ok(await ui.locator(".wb-tabbar").isVisible());
   await capture("19-native-studio-workspace");
+  await first.getByRole("button",{name:"Instructions",exact:true}).click();
+  await first.getByRole("button",{name:"Queue instruction",exact:true}).click();
+  await ui.getByLabel("Instruction",{exact:true}).fill("Review the evidence carefully.");
+  await ui.getByRole("button",{name:"Confirm",exact:true}).click();
+  await first.getByText("Review the evidence carefully.",{exact:true}).waitFor();
+  await first.getByText("Queued · not acknowledged",{exact:true}).waitFor();
+  assert.equal(store.instructions(viewer,teamId,tasks[1].id).length,1);
+  await first.getByRole("button",{name:"Session",exact:true}).click();
+  await capture("21-mailbox-queued");
   // A real host iframe can be only 520–760 CSS pixels wide on a desktop.
   // Verify geometry, not only screenshot existence or lack of horizontal scroll.
   for(const width of [1360,820,700,600,520]){

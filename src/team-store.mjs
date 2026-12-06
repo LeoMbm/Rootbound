@@ -71,6 +71,15 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
       stopped INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL
     );
     -- User-supplied navigation links, never session credentials or authority.
+    CREATE TABLE IF NOT EXISTS team_instructions (
+      id TEXT PRIMARY KEY, team TEXT NOT NULL REFERENCES teams(id), task TEXT NOT NULL REFERENCES tasks(id),
+      sender TEXT NOT NULL, recipient TEXT NOT NULL, request_key TEXT NOT NULL, text TEXT NOT NULL,
+      created INTEGER NOT NULL, acknowledged INTEGER, closed INTEGER,
+      UNIQUE(team,sender,request_key),
+      FOREIGN KEY(team,sender) REFERENCES members(team,session),
+      FOREIGN KEY(team,recipient) REFERENCES members(team,session)
+    );
+    CREATE INDEX IF NOT EXISTS team_instruction_task ON team_instructions(team,task,created);
     CREATE TABLE IF NOT EXISTS team_member_chat_links (
       team TEXT NOT NULL, session TEXT NOT NULL, url TEXT NOT NULL, updated INTEGER NOT NULL,
       PRIMARY KEY(team,session), UNIQUE(team,url),
@@ -832,10 +841,52 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
         .filter(item=>launchAllowsClaim(identity,item)&&JSON.parse(item.deps).every(dep=>dependencyAccepted(ref,dep))).map(publicTask);
     },
     touch(identity,ref) { member(identity,ref); },
+    instructions(identity,ref,taskId){
+      const team=member(identity,ref,false,false),item=task(ref,taskId);
+      const leader=team.leader===identity.session;
+      const rows=all("SELECT i.*,s.name AS senderName,r.name AS recipientName FROM team_instructions i JOIN members s ON s.team=i.team AND s.session=i.sender JOIN members r ON r.team=i.team AND r.session=i.recipient WHERE i.team=? AND i.task=? AND (?=1 OR i.recipient=?) ORDER BY i.created,i.id",ref,taskId,leader?1:0,identity.session);
+      return rows.map(i=>({
+        id:i.id,taskId:i.task,sender:i.senderName,recipient:i.recipientName,created:i.created,
+        acknowledgedAt:i.acknowledged,closedAt:i.closed,
+        status:i.acknowledged!==null?"acknowledged":i.closed!==null?"closed":"queued",
+        actionable:i.closed===null&&i.acknowledged===null&&item.state==="claimed"&&item.owner===i.recipient&&identity.session===i.recipient,
+        // A former owner gets a receipt, not a renewed instruction.
+        text:leader||(item.owner===identity.session&&i.closed===null)?i.text:null
+      }));
+    },
+    sendInstruction(identity,ref,taskId,expectedOwner,text,requestKey){
+      return tx(()=>{
+        member(identity,ref,true,false);
+        const item=task(ref,taskId),value=bounded(text,2000),key=bounded(requestKey,120);
+        const previous=query("SELECT i.*,m.name AS recipientName FROM team_instructions i JOIN members m ON m.team=i.team AND m.session=i.recipient WHERE i.team=? AND i.sender=? AND i.request_key=?",ref,identity.session,key);
+        if(previous){
+          if(previous.task!==taskId||previous.recipientName!==expectedOwner||previous.text!==value)fail("Instruction request key already used with different content");
+          return {queued:true,instructionId:previous.id,replayed:true,modelTurnStarted:false};
+        }
+        const recipient=item.owner&&query("SELECT session,name FROM members WHERE team=? AND session=? AND left_at IS NULL",ref,item.owner);
+        if(item.state!=="claimed"||!recipient||recipient.name!==expectedOwner)fail("Task owner changed or is not active; refresh before sending");
+        if(query("SELECT count(*) AS n FROM team_instructions WHERE team=? AND task=?",ref,taskId).n>=32)fail("Task instruction history limit reached");
+        const instructionId=id();
+        run("INSERT INTO team_instructions(id,team,task,sender,recipient,request_key,text,created) VALUES(?,?,?,?,?,?,?,?)",instructionId,ref,taskId,identity.session,recipient.session,key,value,now());
+        return {queued:true,instructionId,replayed:false,modelTurnStarted:false};
+      });
+    },
+    acknowledgeInstruction(identity,ref,taskId,instructionId){
+      return tx(()=>{
+        member(identity,ref,false,false);const item=task(ref,taskId);
+        const message=query("SELECT * FROM team_instructions WHERE team=? AND task=? AND id=? AND recipient=?",ref,taskId,instructionId,identity.session);
+        if(!message)fail("Instruction not addressed to this conversation");
+        if(message.acknowledged!==null)return {acknowledged:true,instructionId,replayed:true,modelTurnStarted:false};
+        if(message.closed!==null||item.state!=="claimed"||item.owner!==identity.session)fail("Instruction is no longer active");
+        run("UPDATE team_instructions SET acknowledged=? WHERE id=?",now(),instructionId);
+        return {acknowledged:true,instructionId,replayed:false,modelTurnStarted:false};
+      });
+    },
     inspectTask(identity, ref, taskId) { member(identity,ref); return publicTask(task(ref,taskId)); },
     detail(identity, ref, taskId) {
       member(identity,ref,false,false);
       return { ...publicTask(task(ref,taskId)),
+        instructions:this.instructions(identity,ref,taskId),
         criteria: all("SELECT * FROM team_criteria WHERE task=? ORDER BY position",taskId),
         blocker: query("SELECT reason,created FROM team_blockers WHERE task=?",taskId) ?? null };
     },
@@ -899,6 +950,7 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
         if(!target||target.session===t.leader||target.session===item.owner)fail("Choose a different joined worker");
         if(this.active({scope:identity.scope,session:target.session}))fail("Target worker already has an active task");
         if(!launchAllowsClaim({scope:identity.scope,session:target.session},item))fail("Target worker has a pending native launch");
+        run("UPDATE team_instructions SET closed=? WHERE task=? AND closed IS NULL",now(),taskId);
         run("UPDATE tasks SET owner=?,assignee=? WHERE id=?",target.session,target.session,taskId);
         event(identity,ref,"transferred",{taskId,to:memberName,note:bounded(note)});
         return this.detail(identity,ref,taskId);
@@ -991,6 +1043,7 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
           run("UPDATE team_launches SET state='cancelled',updated=? WHERE task=?",now(),taskId);
           run("UPDATE tasks SET assignee=NULL WHERE id=?",taskId);
         }
+        run("UPDATE team_instructions SET closed=? WHERE task=? AND closed IS NULL",now(),taskId);
         run("UPDATE tasks SET state='pending',owner=NULL,workspace=NULL,base_sha=NULL,branch=NULL,result=NULL,commit_sha=NULL,review=NULL,workspace_kind=NULL,submission_digest=NULL WHERE id=?",taskId);
         run("UPDATE team_criteria SET state='pending',evidence=NULL,review=NULL WHERE task=?",taskId);
         run("DELETE FROM team_blockers WHERE task=?",taskId);
@@ -1009,6 +1062,7 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
         }else if (item.mode === "write" && !/^[0-9a-f]{40,64}$/.test(commitSha ?? "")) fail("Write task requires a commit");
         if(query("SELECT 1 FROM team_blockers WHERE task=?",taskId))fail("Resolve the blocker before submission");
         if(query("SELECT 1 FROM team_criteria WHERE task=? AND state='pending'",taskId))fail("Report evidence for every criterion before submission");
+        run("UPDATE team_instructions SET closed=? WHERE task=? AND closed IS NULL",now(),taskId);
         run("UPDATE tasks SET state='submitted',result=?,commit_sha=?,submission_digest=? WHERE id=?",bounded(result),commitSha ?? null,submissionDigest,taskId);
         // A write task is reviewed against its final submitted commit, not a
         // previous working-tree observation. Preserve evidence for rechecking.

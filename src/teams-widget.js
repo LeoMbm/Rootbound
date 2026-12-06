@@ -422,10 +422,31 @@
     }catch(error){notice("Draft not confirmed: "+error.message+". Check the composer before retrying.");}
     finally{threadDraftBusy=false;button.disabled=false;}
   }
+  function wbMailbox(t,d,secondary){
+    const reading=box("wb-reading studio-mailbox");
+    const messages=d.instructions||[],self=data.members.find(m=>m.self)?.name;
+    reading.append(row(group(el("h3","Instructions"),muted("Persistent task mailbox · no automatic wake-up")),el("span",messages.filter(m=>m.status==="queued").length+" queued","muted")));
+    if(!messages.length)reading.append(empty("No instructions for this task."));
+    for(const m of messages){
+      const receipt=m.status==="acknowledged"?"Acknowledged":m.status==="closed"?"Closed · not acknowledged":"Queued · not acknowledged";
+      const card=box("studio-mail",row(group(el("strong",studioAgentLabel(m.sender)+" → "+studioAgentLabel(m.recipient)),muted(time(m.created))),el("span",receipt,"muted")));
+      if(m.text!==null)card.append(markdown(m.text));
+      if(m.acknowledgedAt!==null)card.append(muted("Receipt at "+time(m.acknowledgedAt)+" · not proof of completion"));
+      if(m.actionable&&m.recipient===self&&!secondary)card.append(btn("Acknowledge receipt",async()=>{try{await mutate("team.control",{action:"mailbox_ack",taskId:t.id,instructionId:m.id});}catch{}}));
+      reading.append(card);
+    }
+    if(!secondary&&data.team.role==="leader"&&t.state==="claimed"&&t.owner){
+      reading.append(btn("Queue instruction",()=>openForm({kind:"mailbox_send",taskId:t.id,owner:t.owner,requestKey:crypto.randomUUID(),summary:"Queue an instruction for "+studioAgentLabel(t.owner)+". This does not open or wake their chat."}),"primary"));
+      if(t.chatLink?.url)reading.append(btn("Open native chat",()=>openLinkedChat(t),"ghost"));
+    }
+    return reading;
+  }
   function wbSession(t,d,secondary){
     const reading=box("wb-reading studio-session");
     reading.append(muted("Recorded activity · native conversation stays in ChatGPT"));
     const brief=box("studio-prompt",muted("Task from coordinator"),markdown(d.brief));reading.append(brief);
+    const waiting=(d.instructions||[]).filter(m=>m.status==="queued").length;
+    if(waiting)reading.append(box("studio-mail-summary",row(group(el("strong",waiting+" queued instruction"+(waiting===1?"":"s")),muted("Awaiting explicit receipt")),btn("Instructions",()=>wbView(t.id,"mailbox"),"ghost"))));
     const taskEvents=events.filter(e=>e.body?.taskId===t.id).slice(-60);
     const journal=box("studio-journal",muted("Recent activity ("+taskEvents.length+" events)"));
     for(const e of taskEvents)journal.append(wbEvent(e));
@@ -442,7 +463,7 @@
       reading.append(box("studio-followup",muted(nativeMessage?"Prepare an editable instruction in this native chat. You confirm the recipient and send.":"This host has not advertised native message support."),draft));
     }
     if(t.owner&&data.team.role==="leader"&&!secondary&&["claimed","submitted"].includes(t.state)){
-      const prompt="Reprends ta tâche Rootbound dans l’équipe "+data.team.name+" ("+data.team.id+"). Tâche "+t.title+" ("+t.id+"). Inspecte la tâche, les instructions du coordinateur et le contexte existant. Ne réclame pas une nouvelle tâche. Respecte les permissions de la tâche.";
+      const prompt="Reprends ta tâche Rootbound dans l’équipe "+data.team.name+" ("+data.team.id+"). Tâche "+t.title+" ("+t.id+"). Inspecte la tâche, les instructions du coordinateur via team.control mailbox_list et le contexte existant. Accuse réception des instructions actives avec mailbox_ack. Ne réclame pas une nouvelle tâche. Respecte les permissions de la tâche.";
       const area=el("textarea");area.readOnly=true;area.rows=3;area.value=prompt;area.setAttribute("aria-label","Resume instruction");
       const copy=btn("Copy resume instruction",async()=>{try{await navigator.clipboard.writeText(prompt);copy.textContent="Copied";}catch{area.hidden=false;area.focus();area.select();copy.textContent="Selected · copy manually";}});
       area.hidden=true;
@@ -553,6 +574,7 @@
     if(view==="notes")return wbNotes(t);
     if(!d||d.id!==t.id){reading.append(empty(secondary&&wbSecondary?.error?wbSecondary.error:"Loading task details…"));if(secondary&&wbSecondary?.error)reading.append(btn("Retry comparison",()=>{wbSecondary=null;paintWorkbench(true);}));return reading;}
     if(view==="session")return wbSession(t,d,secondary);
+    if(view==="mailbox")return wbMailbox(t,d,secondary);
     const report=box("wb-report");
     if(d.result)report.append(markdown(d.result,{legacy:true}));else report.append(empty("No result yet."));
     if(view==="result"){reading.append(report);if(d.review)reading.append(box("wb-review",el("h3","Review note"),markdown(d.review)));if(t.state==="submitted"&&data.team.role==="leader")reading.append(wbReviewActions(t,d,secondary));return reading;}
@@ -625,7 +647,7 @@
     if(cell.id!==id){cell.id=id;cell.input.value=wbDrafts.get(id)||"";cell.key=null;}
     const headKey=JSON.stringify([id,t.title,t.owner,t.assignee,t.mode,compactState(t),t.chatLink,t.workspaceAuthorized,data.team.role]);
     if(cell.headKey!==headKey){cell.headKey=headKey;cell.head.replaceChildren(group(el("h2",t.title),muted([t.owner&&t.owner!==t.title&&!t.owner.startsWith(t.title+" ")?(studioMode?studioAgentLabel(t.owner):t.owner):t.assignee&&t.assignee!==t.title&&!t.assignee.startsWith(t.title+" ")?(studioMode?studioAgentLabel(t.assignee):t.assignee):null,t.mode==="readonly"?"Read-only task":"Isolated workspace"].filter(Boolean).join(" · "))),box("studio-head-actions",el("span",compactState(t)[0],"status "+compactState(t)[1]),wbChatActions(t)));}
-    if(cell.tabKey!==id+":"+view){cell.tabKey=id+":"+view;cell.tabs.replaceChildren(...[["session","Session"],["result","Result"],["activity","Activity"],["files","Files"],["notes","Notes"]].map(([key,label])=>{const b=btn(label,()=>wbView(id,key),"ghost");b.setAttribute("aria-pressed",String(key===view));return b;}));}
+    if(cell.tabKey!==id+":"+view){cell.tabKey=id+":"+view;cell.tabs.replaceChildren(...[["session","Session"],["mailbox","Instructions"],["result","Result"],["activity","Activity"],["files","Files"],["notes","Notes"]].map(([key,label])=>{const b=btn(label,()=>wbView(id,key),"ghost");b.setAttribute("aria-pressed",String(key===view));return b;}));}
     const relevant=events.filter(e=>e.body?.taskId===id||["message","memory"].includes(e.kind)).map(e=>e.seq);
     const key=JSON.stringify([id,view,d,t.state,t.blocker,t.workspaceAuthorized,t.managed?.integrated,t.operation,t.chatLink,data.team.role,threadTaskId,nativeMessage,relevant,secondary?wbSecondary?.error:null]);
     if(cell.key!==key){const same=cell.scrollKey===scrollKey;const top=same?cell.body.scrollTop:(wbScroll.get(scrollKey)||0);cell.body.replaceChildren(wbReading(t,d,view,secondary));cell.body.scrollTop=top;cell.key=key;cell.scrollKey=scrollKey;}
@@ -795,8 +817,8 @@
     const config=form,f=el("form",null,"form");let select=null;
     if(config.summary)f.append(el("p",config.summary));
     if(config.options){const l=el("label",config.kind==="message"?"Address to (visible to team)":config.kind==="template"?"Workflow template":"Choose a worker");select=el("select");for(const value of config.options){const o=el("option",value||(config.kind==="message"?"Everyone":"Unassigned"));o.value=value;select.append(o);}l.append(select);f.append(l);}
-    const label=el("label",config.kind==="link_chat"?"ChatGPT conversation URL (empty removes link)":config.kind==="blocker"?"Blocker reason":config.kind==="message"?"Team message":config.kind==="template"?"Scope and context for the workflow":config.kind==="exclude_future"?"Relative file or folder to exclude":"Evidence or decision note"),note=el("textarea");
-    note.required=!["assign","integrate","rollback","link_chat"].includes(config.kind);note.maxLength=config.kind==="link_chat"?128:config.kind==="blocker"?1000:config.kind==="template"?6000:8000;note.value=config.draftNote??(config.kind==="exclude_future"?config.relative||"":"");note.addEventListener("input",()=>{config.draftNote=note.value;});if(select){if(config.draftChoice!==undefined)select.value=config.draftChoice;select.addEventListener("change",()=>{config.draftChoice=select.value;});}label.append(note);if(!["assign","integrate","rollback"].includes(config.kind))f.append(label);
+    const label=el("label",config.kind==="mailbox_send"?"Instruction":config.kind==="link_chat"?"ChatGPT conversation URL (empty removes link)":config.kind==="blocker"?"Blocker reason":config.kind==="message"?"Team message":config.kind==="template"?"Scope and context for the workflow":config.kind==="exclude_future"?"Relative file or folder to exclude":"Evidence or decision note"),note=el("textarea");
+    note.required=!["assign","integrate","rollback","link_chat"].includes(config.kind);note.maxLength=config.kind==="mailbox_send"?2000:config.kind==="link_chat"?128:config.kind==="blocker"?1000:config.kind==="template"?6000:8000;note.value=config.draftNote??(config.kind==="exclude_future"?config.relative||"":"");note.addEventListener("input",()=>{config.draftNote=note.value;});if(select){if(config.draftChoice!==undefined)select.value=config.draftChoice;select.addEventListener("change",()=>{config.draftChoice=select.value;});}label.append(note);if(!["assign","integrate","rollback"].includes(config.kind))f.append(label);
     const submit=el("button",config.kind==="review"&&config.accept?"Confirm acceptance":"Confirm","primary");submit.type="button";
     f.append(row(submit,btn("Cancel",()=>{form=null;render(true);})));
     const submitAction=async e=>{
@@ -805,6 +827,7 @@
       submit.disabled=true;
       const args=config.taskId?{taskId:config.taskId}:{},value=note.value.trim();let name;
       switch(config.kind){
+        case "mailbox_send":name="team.control";Object.assign(args,{action:"mailbox_send",memberName:config.owner,text:value,requestKey:config.requestKey});break;
         case "link_chat":name="team.control";Object.assign(args,{action:"link_chat",memberName:config.owner,url:value||null,confirmed:true});break;
         case "message":name="team.messages";args.text=value;if(select.value)args.to=select.value;break;
         case "template":name="team.tasks";Object.assign(args,{action:"template",template:select.value,brief:value});break;
