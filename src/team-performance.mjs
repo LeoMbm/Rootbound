@@ -2,7 +2,7 @@ import {performance,monitorEventLoopDelay} from "node:perf_hooks";
 // In-memory bounded telemetry; no raw commands, file paths, content or identities.
 export function createTeamPerformance({sampleLimit=256,monitor=true}={}){
   if(!Number.isInteger(sampleLimit)||sampleLimit<16||sampleLimit>4096)throw new Error("Invalid performance sample limit");
-  const metrics=new Map(),allowed=new Set(["control","guard","execution","queue","poolWait","poolCreate","poolClose","dashboard","provision","poll","authority","authorityResolve","appServerStart","appServerClose","sandboxExec","workspaceCapture","workspaceQueue"]);
+  const metrics=new Map(),allowed=new Set(["control","guard","execution","queue","poolWait","poolCreate","poolClose","dashboard","provision","poll","authority","authorityResolve","appServerStart","appServerClose","sandboxExec","workspaceCapture","workspaceQueue","telemetryFailure"]);
   const lag=monitor?monitorEventLoopDelay({resolution:20}):null;
   lag?.enable();
   const cpuStart=process.cpuUsage(),started=performance.now();

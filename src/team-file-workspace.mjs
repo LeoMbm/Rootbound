@@ -7,7 +7,7 @@ import {beginSnapshotPolicy,createPolicyMatcher} from "./team-snapshot-policy.mj
 import {setTimeout as delay} from "node:timers/promises";
 
 export const DEFAULT_LIMITS = Object.freeze({ maxFiles: 30000, maxBytes: 4 * 1024 ** 3, maxFileBytes: 256 * 1024 ** 2 });
-const excluded = new Set([".git",".hg",".svn",".codex",".rootbound",".ssh",".aws",".gnupg",".npmrc",".netrc",".pypirc","node_modules",".next",".nuxt",".turbo",".cache",".venv","__pycache__","coverage","dist","build","target",".ds_store"]);
+const excluded = new Set([".git",".hg",".svn",".codex",".rootbound",".codegraph",".ssh",".aws",".gnupg",".npmrc",".netrc",".pypirc","node_modules",".next",".nuxt",".turbo",".cache",".venv","__pycache__","coverage","dist","build","target",".ds_store"]);
 function skip(name) {
   const lower=name.toLowerCase();
   return excluded.has(lower)||lower.startsWith(".rootbound-stage-")||lower.startsWith(".rootbound-teams-")||lower===".env"||lower.startsWith(".env.")||/\.(pem|key|p12|pfx|keystore)$/.test(lower);

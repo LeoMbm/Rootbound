@@ -233,6 +233,81 @@ export async function readManyAuthorized({ authorityExecutor, paths, cwd, maxCha
   });
 }
 
+// Separate pagination contract for selective context retrieval. Unlike read_many,
+// a partially covered file cannot starve the later requested files.
+const BALANCED_FILE_BYTES=256*1024;
+export function allocateBalancedChars(needs,total,maxPerFile){
+  const caps=needs.map(n=>Math.min(n,maxPerFile)),out=caps.map(()=>0);
+  let remaining=total,active=caps.map((_,i)=>i).filter(i=>caps[i]>0);
+  while(remaining>0&&active.length){
+    const share=Math.max(1,Math.floor(remaining/active.length));
+    for(const i of active){
+      const amount=Math.min(remaining,share,caps[i]-out[i]);
+      out[i]+=amount;remaining-=amount;
+      if(!remaining)break;
+    }
+    active=active.filter(i=>out[i]<caps[i]);
+  }
+  return out;
+}
+export async function readBalancedAuthorized({authorityExecutor,paths,cwd,maxCharsPerFile=20000,maxTotalChars=60000,cursor=null,signal}){
+  if(!Array.isArray(paths)||paths.length<1||paths.length>5||!Number.isInteger(maxCharsPerFile)||maxCharsPerFile<1||maxCharsPerFile>20000||!Number.isInteger(maxTotalChars)||maxTotalChars<paths.length||maxTotalChars>60000)throw new Error("Invalid balanced read budget");
+  return withAuthorityLease(authorityExecutor,{cwd,access:"readOnly"},async authority=>{
+    const effectiveCwd=await realpath(authority.effectiveCwd),root=await canonicalRoot(authority);
+    const signatureInput={paths,cwd:effectiveCwd,maxCharsPerFile,maxTotalChars};
+    const state=decodeCursor(cursor,"context_read_v2",signatureInput);
+    if(state&&(!Array.isArray(state.files)||state.files.length!==paths.length||state.files.some(row=>!row||!Number.isSafeInteger(row.offset)||row.offset<0||!/^[a-f0-9]{64}$/.test(row.sha256))))throw paginationError("Invalid balanced context cursor; restart context_read without it.","PAGINATION_CURSOR_INVALID");
+    const targets=[],seen=new Set();
+    for(const requestedPath of paths){
+      signal?.throwIfAborted();
+      if(isSensitivePath(requestedPath))throw sensitiveReadError(requestedPath);
+      const target=await canonicalExistingFile({requestedPath,cwd:effectiveCwd,root:effectiveCwd});
+      if(isSensitivePath(target))throw sensitiveReadError(target);
+      if(seen.has(target))throw new Error("Context capture requires distinct file paths");
+      seen.add(target);
+      const info=await stat(target);
+      if(info.size>BALANCED_FILE_BYTES)throw paginationError("Context capture file exceeds 256 KiB source cap: "+requestedPath+". Use a narrower native read.","CONTEXT_CAPTURE_SOURCE_LIMIT");
+      targets.push({target,requestedPath,size:info.size});
+    }
+    // Read through the existing authorized lease. Bound each native batch's size,
+    // keeping the exact full-file hash used to validate subsequent pages.
+    const all=[];
+    for(let i=0;i<targets.length;){
+      signal?.throwIfAborted();
+      const batch=[];let size=0;
+      while(i<targets.length&&(batch.length===0||size+targets[i].size<=READ_BATCH_MAX_SOURCE_BYTES)){
+        batch.push(targets[i]);size+=targets[i].size;i++;
+      }
+      const texts=authority.nativeLease===true&&batch.length>1
+        ?await readTextsViaLeaseBatch({authority,targets:batch.map(x=>x.target)})
+        :await readTextsViaLeaseSequential({authority,targets:batch.map(x=>x.target)});
+      for(const [j,text] of texts.entries()){
+        const entry=batch[j],buffer=Buffer.from(text,"utf8");
+        if(buffer.length>BALANCED_FILE_BYTES)throw paginationError("Context capture source grew beyond its cap.","CONTEXT_CAPTURE_SOURCE_LIMIT");
+        const hash=sha256(buffer),prior=state?.files[all.length],offset=prior?.offset??0;
+        if(prior&&(prior.sha256!==hash||offset>text.length))throw paginationError("Context capture source changed: "+entry.requestedPath+". Restart without a cursor.","PAGINATION_SOURCE_CHANGED");
+        all.push({...entry,text,hash,offset,byteLength:buffer.length});
+      }
+    }
+    signal?.throwIfAborted();
+    const allocations=allocateBalancedChars(all.map(x=>x.text.length-x.offset),maxTotalChars,maxCharsPerFile);
+    const files=[],next=[];
+    for(const [i,row] of all.entries()){
+      // Do not split a Unicode surrogate pair between pages.
+      let end=row.offset+allocations[i];
+      if(end>row.offset&&end<row.text.length&&/[\uD800-\uDBFF]/.test(row.text[end-1])&&/[\uDC00-\uDFFF]/.test(row.text[end])){
+        if(end-row.offset>1)end--;else if(allocations[i]===1)end=row.offset;
+      }
+      const text=row.text.slice(row.offset,end);
+      files.push({requestedPath:row.requestedPath,path:row.target,text,chars:row.text.length,offset:row.offset,returnedChars:text.length,truncated:end<row.text.length,byteLength:row.byteLength,sha256:row.hash});
+      next.push({offset:end,sha256:row.hash});
+    }
+    const hasMore=files.some(x=>x.truncated);
+    if(hasMore&&files.every(x=>x.returnedChars===0))throw paginationError("Context capture budget cannot advance Unicode text.","CONTEXT_CAPTURE_INPUT_LIMIT");
+    return {status:"ok",cwd:effectiveCwd,trustedAncestor:root,permissionProfile:":read-only",allowSensitive:false,count:files.length,returnedChars:files.reduce((n,x)=>n+x.returnedChars,0),totalCharsLimit:maxTotalChars,files,hasMore,nextCursor:hasMore?encodeCursor("context_read_v2",signatureInput,{files:next}):null,pagination:"balanced-v2",modelTurnStarted:false};
+  });
+}
+
 export async function preciseEditAuthorized({ authorityExecutor, path: requestedPath, expectedText, replacementText, expectedOccurrences = 1, expectedSha256, cwd, previewOnly = false, captureSnapshot = false }) {
   return withAuthorityLease(authorityExecutor, { cwd, access: "inherit" }, async (authority) => {
     const effectiveCwd = await realpath(authority.effectiveCwd);

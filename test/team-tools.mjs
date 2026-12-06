@@ -26,9 +26,10 @@ try{
   let grants=[mainRef,workRef,workRef2], authorityCalls=0;
   const store={listProjects:()=>projects,getCommand:()=>null};
   const authority={
-    async resolveAuthority({cwd}){authorityCalls++;return {trustedAncestor:cwd};},
+    async resolveAuthority({cwd}){authorityCalls++;return {trustedAncestor:cwd,effectiveCwd:cwd};},
     async exec({command,cwd,access}){
       assert.equal(access,"readOnly");
+      if(command[0]==="/usr/bin/env"){assert.equal(cwd,source);assert.deepEqual(command.slice(-3),["git","status","--short"]);return {exitCode:0,stdout:"RTK fixture",stderr:""};}
       try{return {exitCode:0,stdout:execFileSync(command[0],command.slice(1),{cwd,stdio:["ignore","pipe","pipe"]}).toString()};}
       catch(e){return {exitCode:e.status??1,stdout:""};}
     },
@@ -159,6 +160,9 @@ try{
   assert.equal(concurrent.filter(r=>!r.isError).length,1);
   const native=concurrent[0].isError?"native2":"native1";
   assert.equal((await ok(native,"team.join",invitation)).task.id,launchTask);
+  const nativeCompat={teamId,action:"join_claim",taskId:launchTask,memberName:"Native launcher",launchId:prepared.launch.id};
+  assert.equal((await ok(native,"team.control",nativeCompat)).task.id,launchTask);
+  await bad("native-intruder","team.control",nativeCompat);
   const receipt=await ok("leader","team.launch",{teamId,action:"receipt",taskId:launchTask,launchId:prepared.launch.id,outcome:"sent"});
   assert.equal(receipt.state,"claimed");
   const updated=await ok("leader","team.dashboard",{teamId,known:pendingLaunch.versions});
@@ -183,6 +187,76 @@ try{
   assert.equal(labJoin.task.id,labTask);
   assert.equal((await runtime.invoke("codex.read_many",{paths:["a.txt"]},ctx("lab-worker"),passthrough)).isError,true);
   await ok("lab-worker","team.submit",{teamId:labId,taskId:labTask,result:"Diagnostic",evidence:[{criterionId:labJoin.task.criteria[0].id,note:"Exact claim"}]});
+  const compatTask=(await ok("leader","team.tasks",{teamId,action:"add",title:"Compatibility",brief:"Read",mode:"readonly",criteria:["Proof"]})).id;
+  const compat=await ok("compat-worker","team.control",{teamId,taskId:compatTask,action:"join_claim",memberName:"Compatibility worker"});
+  assert.equal(compat.task.id,compatTask);
+  assert.equal(compat.workflow.revision,"teams-workflow-3");
+  await bad("worker8","team.control",{teamId,taskId:compatTask,action:"search_batch",queries:[{query:"base"}]});
+  const found=await ok("compat-worker","team.control",{teamId,taskId:compatTask,action:"search_batch",queries:[{query:"changed",glob:"a.txt"},{query:"not-present",glob:"a.txt"}]});
+  assert.equal(found.logicalOperations,2);assert.equal(found.searches[0].count,1);assert.equal(found.searches[1].count,0);
+  const rejected=await runtime.invoke("codex.apply_patch",{patch:"no"},ctx("compat-worker"),passthrough);
+  assert.equal(rejected.isError,true);
+  await runtime.invoke("codex.command_exec",{access:"readOnly"},ctx("compat-worker"),async()=>({structuredContent:{exitCode:7}}));
+  const memory={teamId,action:"publish_batch",notes:["Unique note 1","Unique note 2"],batchId:"compat-memory"};
+  assert.equal((await ok("compat-worker","team.control",memory)).count,2);
+  assert.equal((await ok("compat-worker","team.control",memory)).replayed,true);
+  await bad("compat-worker","team.control",{...memory,notes:["Different content"]});
+  const log=(await ok("leader","team.memory",{teamId})).events;
+  assert.equal(log.filter(e=>e.body.batchId==="compat-memory").length,2);
+  await bad("compat-worker","team.control",{teamId,action:"performance"});
+  const metrics=await ok("leader","team.control",{teamId,action:"performance"});
+  assert.ok(metrics.teamOperations.agents.some(a=>a.taskId===compatTask&&a.count===3&&a.failed===2&&a.stageSamples===3));
+  const batchOp=log.find(e=>e.kind==="operation"&&e.body.taskId===compatTask&&e.body.tool==="codex.search_many");
+  assert.equal(batchOp.body.requestedOperations,2);assert.ok(batchOp.body.requestId);assert.ok(batchOp.body.executionMs>=0);
+  const catalog=await ok("compat-worker","team.control",{teamId,action:"providers"});
+  assert.equal(catalog.revision,"context-providers-1");
+  assert.ok(catalog.contextCapture);
+  const captureRequest={teamId,taskId:compatTask,action:"context_read",paths:["a.txt"],queries:["base"]};
+  await bad("leader","team.control",captureRequest);
+  await bad("worker8","team.control",captureRequest);
+  await bad("foreign","team.control",{teamId,action:"providers"},"different-user");
+  const providerRequest={teamId,taskId:compatTask,action:"provider_call",provider:"rtk",operation:"status"};
+  await bad("leader","team.control",providerRequest);
+  await bad("worker8","team.control",providerRequest);
+  const oldRtk=process.env.ROOTBOUND_RTK_BIN,oldGraph=process.env.ROOTBOUND_CODEGRAPH_BIN;
+  try{
+    delete process.env.ROOTBOUND_RTK_BIN;
+    await bad("compat-worker","team.control",providerRequest);
+    if(process.platform==="darwin"){
+      // Only the fake authority above handles this argv; no external provider runs in CI.
+      process.env.ROOTBOUND_RTK_BIN=process.execPath;
+      process.env.ROOTBOUND_CODEGRAPH_BIN=process.execPath;
+      const compact=await ok("compat-worker","team.control",providerRequest);
+      assert.equal(compact.stdout,"RTK fixture");assert.equal(compact.lossy,true);
+      await bad("compat-worker","team.control",{...providerRequest,cwd:work});
+      await bad("compat-worker","team.control",{...providerRequest,provider:"codegraph",operation:"context",query:"foo"});
+      const providerMetrics=await ok("leader","team.control",{teamId,action:"performance"});
+      assert.ok(providerMetrics.teamOperations.agents.some(a=>a.taskId===compatTask&&a.count===6&&a.failed===4));
+    }
+  }finally{
+    if(oldRtk===undefined)delete process.env.ROOTBOUND_RTK_BIN;else process.env.ROOTBOUND_RTK_BIN=oldRtk;
+    if(oldGraph===undefined)delete process.env.ROOTBOUND_CODEGRAPH_BIN;else process.env.ROOTBOUND_CODEGRAPH_BIN=oldGraph;
+  }
+  const bundle={teamId,taskId:compatTask,action:"submit_bundle",result:"Finished",evidence:[{criterionId:compat.task.criteria[0].id,note:"Read source"}]};
+  assert.equal((await ok("compat-worker","team.control",bundle)).state,"submitted");
+  assert.equal((await ok("compat-worker","team.control",bundle)).state,"submitted");
+  assert.equal((await runtime.invoke("codex.read_many",{paths:["a.txt"]},ctx("compat-worker"),passthrough)).isError,true);
+  assert.equal((await runtime.invoke("codex.command_poll",{commandId:"foreign-command"},ctx("compat-worker"),passthrough)).isError,true);
+  await bad("compat-worker","team.control",captureRequest);
+  const nextTeam=(await ok("leader","team.create",{name:"Next benchmark",projectRef:mainRef,memberName:"Lead",tasks:[{title:"Reuse",brief:"Read",mode:"readonly"}]}));
+  const nextTeamId=nextTeam.team.id,reuseId=nextTeam.tasks[0].id;
+  const reuse=await ok("compat-worker","team.join",{teamId:nextTeamId,name:"Reuse worker",claimTaskId:reuseId});
+  assert.equal(reuse.task.id,reuseId);
+  assert.equal((await ok("compat-worker","team.control",bundle)).state,"submitted");
+  await bad("compat-worker","team.control",{...bundle,result:"Different"});
+  await bad("leader","team.review",{teamId,taskId:compatTask,accept:false,note:"Cannot reopen while busy"});
+  assert.equal((await ok("leader","team.inspect",{teamId,taskId:compatTask})).state,"submitted");
+  const blockedTeam=await ok("leader","team.create",{name:"Claim preflight",projectRef:mainRef,memberName:"Lead",tasks:[{title:"Third",brief:"Read",mode:"readonly"}]});
+  await bad("compat-worker","team.control",{teamId:blockedTeam.team.id,taskId:blockedTeam.tasks[0].id,action:"join_claim",memberName:"No ghost"});
+  assert.equal((await ok("leader","team.status",{teamId:blockedTeam.team.id})).members.length,1);
+  await ok("compat-worker","team.submit",{teamId:nextTeamId,taskId:reuseId,result:"Done"});
+  await ok("leader","team.review",{teamId,taskId:compatTask,accept:false,note:"Now available"});
+  assert.equal((await ok("leader","team.inspect",{teamId,taskId:compatTask})).state,"claimed");
   grants=[];
   await bad("leader","team.library",{teamId,action:"list"});
   await bad("leader","team.launch",intent);

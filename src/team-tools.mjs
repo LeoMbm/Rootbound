@@ -1,5 +1,9 @@
 import path from "node:path";
 import {randomUUID} from "node:crypto";
+import {performance} from "node:perf_hooks";
+import {searchPageAuthorized} from "./repo-tools.mjs";
+import {providerCatalogue,providerRouting,runContextProvider,resolveContextProvider} from "./team-context-providers.mjs";
+import {captureReadiness,runContextCapture} from "./team-context-capture.mjs";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { realpath } from "node:fs/promises";
 import { createRequire } from "node:module";
@@ -19,6 +23,31 @@ const body=z.string().min(1).max(8000);
 const teamField={teamId:ref};
 const evidenceSpec=z.object({criterionId:ref,note:body}).strict();
 const evidenceBatch=z.array(evidenceSpec).min(1).max(24);
+const noteBatch=z.array(z.string().min(1).max(4000)).min(1).max(8).refine(notes=>notes.reduce((n,note)=>n+note.length,0)<=16000);
+const batchKey=z.string().min(1).max(120);
+const searchSpec=z.object({query:z.string().min(1).max(512),glob:z.string().min(1).max(4096).optional(),maxResults:z.number().int().min(1).max(20).default(10)}).strict();
+const workflow=Object.freeze({
+  revision:"teams-workflow-3",
+  sessionReuse:"A submitted read-only task frees the conversation for a new claim without accepting the report. Submitted write tasks remain reserved until review. Reuse the same conversation or choose a distinct member name; never take over another session.",
+  contextRouting:providerRouting,
+  preferred:"Use team.join with claimTaskId; claim includes brief and criteria. Use team.control search_batch for independent searches, codex.read_many for known files, publish_batch for separate collective observations and team.submit with evidence.",
+  compatibility:"If the connector exposes older join/submit schemas, use team.control actions join_claim and submit_bundle (same authorization and transaction). Never re-claim or inspect merely to retrieve a brief already returned.",
+  actions:{
+    join_claim:"teamId, taskId, memberName",
+    search_batch:"teamId, taskId, queries: [{query, glob?, maxResults?}] (1–5, read-only)",
+    publish_batch:"teamId, notes: [text], batchId (stable unique retry key)",
+    submit_bundle:"teamId, taskId, result, evidence: [{criterionId,note}]",
+    performance:"teamId (leader only)",
+    providers:"teamId (read provider catalogue)",
+    provider_call:"teamId, taskId, provider (auto/codegraph/rtk), operation, query? (auto: structural symbol/context/impact/callers; rtk: explicitly lossy Git summary)",
+    context_read:"teamId, taskId, paths (1–5), queries (1–5), cursor?; optional isolated capture and search of an authorized file page"
+  }
+});
+function contextAvailability(){
+  const catalogue=providerCatalogue(),capture=captureReadiness();
+  return {revision:providerRouting.revision,native:{status:"available"},contextMode:{status:capture.status,configured:capture.configured},codegraph:catalogue.providers.find(p=>p.id==="codegraph"),rtk:catalogue.providers.find(p=>p.id==="rtk"),serena:{status:"local_only_remote_disabled"}};
+}
+function workflowFor(){return {...workflow,contextAvailability:contextAvailability()};}
 const versionHash=z.string().regex(/^[a-f0-9]{64}$/);
 const knownVersions=z.object({sections:z.record(z.enum(["team","members","setup","capacity","detail","modelTurnStarted"]),versionHash),tasks:z.record(ref,versionHash).refine(v=>Object.keys(v).length<=256)}).strict();
 const taskSpec=z.object({title:label,brief:body,mode:z.enum(["readonly","write"]),criteria:z.array(z.string().min(1).max(240)).max(24).default([])}).strict();
@@ -28,11 +57,11 @@ const widgetMeta={ui:{resourceUri:uri,visibility:["model","app"]},"openai/output
 const globalWidgetMeta={...widgetMeta,"openai/ui":{entrypoints:[{type:"global"}]}};
 const appMeta={ui:{visibility:["app"]},"openai/widgetAccessible":true};
 const interactiveMeta={ui:{visibility:["model","app"]},"openai/widgetAccessible":true};
-const readonlyTools=new Set(["codex.repo_search","codex.read_many","codex.git_status","codex.git_diff","codex.project_context","codex.skill_list","codex.skill_read"]);
+const readonlyTools=new Set(["codex.context_read","codex.provider_rtk","codex.provider_codegraph","codex.search_many","codex.repo_search","codex.read_many","codex.git_status","codex.git_diff","codex.project_context","codex.skill_list","codex.skill_read"]);
 const commandControls=new Set(["codex.command_poll","codex.command_write","codex.command_terminate"]);
 const writeTools=new Set(["codex.apply_patch","codex.precise_edit","codex.command_start","codex.command_exec"]);
 const activeStatuses=new Set(["starting","running","stopping"]);
-const leaseTools=new Set(["codex.repo_search","codex.read_many","codex.git_status","codex.git_diff","codex.apply_patch","codex.precise_edit","codex.command_exec"]);
+const leaseTools=new Set(["codex.context_read","codex.provider_rtk","codex.provider_codegraph","codex.search_many","codex.repo_search","codex.read_many","codex.git_status","codex.git_diff","codex.apply_patch","codex.precise_edit","codex.command_exec"]);
 // Deliberately omit raw argv, shell strings, stdout and file contents from telemetry.
 function operationLabel(name,args){
   if(!Array.isArray(args.command))return null;
@@ -50,7 +79,7 @@ function observedEdit(root,payload){
 }
 const samePath=(left,right)=>process.platform==="win32"?left.toLowerCase()===right.toLowerCase():left===right;
 
-export function createTeamsRuntime({teams,store,projectAccessProvider,authorityExecutor,maxConcurrent=4,commandCapacity=()=>null,managedWorkspaces=null,teamPerformance=null,poolSnapshot=()=>null,executionScheduler=null}) {
+export function createTeamsRuntime({teams,store,projectAccessProvider,authorityExecutor,maxConcurrent=4,commandCapacity=()=>null,managedWorkspaces=null,teamPerformance=null,poolSnapshot=()=>null,executionScheduler=null,statePaths=null}) {
   const scopedCall=new AsyncLocalStorage();
   const busy=new Set();
   const starting=new Set();
@@ -109,7 +138,7 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
     const policy=teams.workspacePolicy(current.connectionId,data.team.projectRef);
     const launchQueue=data.team.role==="leader"?teams.launchBatch(who,teamId):null;
     const lab=teams.labInfo(who,teamId);
-    return {...data,setup:{launchQueue,lab,automatic:policy?.enabled===true,allowCopy:policy?.allowCopy===true,autoClean:policy?.autoClean===true,exclude:policy?.limits?.exclude??[],allowUiExclusions:policy?.allowUiExclusions===true},capacity:{configured:maxConcurrent,buffered:commandCapacity(),provisioning:managedWorkspaces?.provisioningCapacity?.()??null,activeTeamCommands:teams.unsettledCommandIds().filter(id=>activeStatuses.has(store.getCommand(id)?.status)).length}};
+    return {...data,setup:{launchQueue,lab,contextProviders:contextAvailability(),automatic:policy?.enabled===true,allowCopy:policy?.allowCopy===true,autoClean:policy?.autoClean===true,exclude:policy?.limits?.exclude??[],allowUiExclusions:policy?.allowUiExclusions===true},capacity:{configured:maxConcurrent,buffered:commandCapacity(),provisioning:managedWorkspaces?.provisioningCapacity?.()??null,activeTeamCommands:teams.unsettledCommandIds().filter(id=>activeStatuses.has(store.getCommand(id)?.status)).length}};
   }
   async function gitRaw(workspace,...args) {
     const result=await authorityExecutor.exec({command:[await resolveGitExecutable(),"--no-optional-locks",...args],cwd:workspace.root,access:"readOnly",timeoutMs:15000});
@@ -168,7 +197,7 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
     if (commandControls.has(name)) {
       const owner=teams.commandOwner(args.commandId);
       if(owner && owner.session!==who.session) return typedToolResponse(()=>{throw new Error("Command belongs to another team session");},{operation:name});
-      if(!owner && task) return typedToolResponse(()=>{throw new Error("Command does not belong to the active task");},{operation:name});
+      if(!owner && (task||teams.isWorker(who))) return typedToolResponse(()=>{throw new Error("Command does not belong to the active task");},{operation:name});
       if(owner) {
         try {
           if(!task || task.id!==owner.task) throw new Error("Command is no longer associated with an active task");
@@ -190,8 +219,10 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
       if(teams.isWorker(who)&&name!=="codex.workspace_list")return typedToolResponse(()=>{throw new Error("Claim a Teams task or leave the team before using project tools");},{operation:name});
       return handler(args,ctx);
     }
-    let acquired=false, observed=false, releaseExecution=null;
-    const startedAt=Date.now();
+    let acquired=false, releaseExecution=null;
+    const startedAt=Date.now(),started=performance.now(),requestId=randomUUID();
+    let phase="admission",queueMs=null,guardMs=null,executionMs=null;
+    const record=(outcome,extra={})=>{try{teams.recordOperation(who,task.id,{tool:name,outcome,durationMs:performance.now()-started,requestId,phase,queueMs,guardMs,executionMs,...extra});}catch{teamPerformance?.record?.("telemetryFailure",0);}};
     try {
       if(teams.labInfo(who,task.team))throw new Error("Launcher diagnostic tasks use Teams coordination only; no project tools are permitted");
       if(!readonlyTools.has(name)&&!writeTools.has(name)) throw new Error("This tool is unavailable during an active Teams task; use the assigned workspace tools");
@@ -202,9 +233,11 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
       busy.add(task.id); acquired=true;
       if(executionScheduler&&name!=="codex.command_start"){
         operations.set(task.id,{tool:name,startedAt,phase:"queued"});
-        releaseExecution=await executionScheduler.acquire({signal:ctx?.mcpReq?.signal??ctx?.signal,key:task.workspace,kind:inspection?"read":"short"});
+        phase="queue";const queued=performance.now();
+        try{releaseExecution=await executionScheduler.acquire({signal:ctx?.mcpReq?.signal??ctx?.signal,key:task.workspace,kind:inspection?"read":"short"});}finally{queueMs=performance.now()-queued;}
       }
       const reuseLease=leaseTools.has(name)&&typeof authorityExecutor.runWithExactAuthority==="function";
+      phase="guard";const guardStart=performance.now();
       const workspace=await measured("guard",async()=>{
         const current=await access();
         const main=await registeredTeam(who,task.team,current);
@@ -214,7 +247,7 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
           await managedWorkspaces.check(main,task);
         }else if(main.projectRef!==workspace.projectRef)await project(main.projectRef,current);
         return workspace;
-      });
+      }).finally(()=>{guardMs=performance.now()-guardStart;});
       teams.touch(who,task.team);
       if(args.cwd) {
         const requested=await realpath(path.resolve(workspace.root,args.cwd));
@@ -227,23 +260,21 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
       }
       const label=operationLabel(name,args);
       operations.set(task.id,{tool:name,startedAt,label});
-      observed=true;
+      phase="execution";const execStart=performance.now();
       const execute=()=>scopedCall.run(true,()=>handler({...args,cwd:workspace.root},ctx));
       const accessMode=readonlyTools.has(name)?"readOnly":name==="codex.command_exec"?(args.access??"readOnly"):"inherit";
-      const result=await measured("execution",()=>reuseLease?authorityExecutor.runWithExactAuthority({cwd:workspace.root,access:accessMode},execute):execute());
+      const result=await measured("execution",()=>reuseLease?authorityExecutor.runWithExactAuthority({cwd:workspace.root,access:accessMode},execute):execute()).finally(()=>{executionMs=performance.now()-execStart;});
       if(name==="codex.command_start" && !result?.isError && result?.structuredContent?.commandId) {
         teams.recordCommand(who,task.id,result.structuredContent.commandId);
       }
-      if(observed) {
-        try {
-          teams.recordOperation(who,task.id,{tool:name,outcome:result?.isError?"failed":name==="codex.command_start"?"started":"ok",
-            durationMs:Date.now()-startedAt,commandId:result?.structuredContent?.commandId??null,exitCode:result?.structuredContent?.exitCode??null,
-            label,file:name==="codex.precise_edit"?observedEdit(workspace.root,result?.structuredContent):null});
-        } catch { /* telemetry must not make successful project operations look failed */ }
-      }
+      const exitCode=result?.structuredContent?.exitCode??null;
+      record(result?.isError||result?.structuredContent?.status==="failed"||(exitCode!==null&&exitCode!==0)?"failed":name==="codex.command_start"?"started":"ok",{
+        commandId:result?.structuredContent?.commandId??null,exitCode,label,file:name==="codex.precise_edit"?observedEdit(workspace.root,result?.structuredContent):null,
+        ...(name==="codex.search_many"?{requestedOperations:args.queries.length}: {})
+      });
       return result;
     } catch(error) {
-      if(observed)try{teams.recordOperation(who,task.id,{tool:name,outcome:"failed",durationMs:Date.now()-startedAt});}catch{}
+      record("failed");
       return typedToolResponse(()=>{throw error;},{operation:name});
     }
     finally { releaseExecution?.();if(acquired){busy.delete(task.id);starting.delete(task.id);operations.delete(task.id);} }
@@ -297,25 +328,25 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
   function register(server) {
     function tool(name,description,schema,fn,readOnly=false,meta=null) {
       server.registerTool(name,{...(name==="team.status"?{title:"Rootbound Teams"}:{}),description,inputSchema:schema,annotations:{readOnlyHint:readOnly,destructiveHint:!readOnly,idempotentHint:false,openWorldHint:false},...(meta?{_meta:meta}:{})},
-        (args,ctx)=>typedToolResponse(()=>measured(name==="team.dashboard"?"dashboard":name==="team.claim"||name==="team.join"&&args.claimTaskId?"provision":name==="team.inspect"&&(args.gitEvidence||args.file)||["team.scan","team.integrate","team.submit","team.review"].includes(name)?"execution":"control",async()=>fn(await identity(ctx),args,ctx)),{operation:name,compactText:name==="team.dashboard"}));
+        (args,ctx)=>typedToolResponse(()=>measured(name==="team.dashboard"?"dashboard":name==="team.claim"||name==="team.join"&&args.claimTaskId||name==="team.control"&&args.action==="join_claim"?"provision":name==="team.inspect"&&(args.gitEvidence||args.file)||(["team.scan","team.integrate","team.submit","team.review"].includes(name)||name==="team.control"&&args.action==="submit_bundle")?"execution":"control",async()=>fn(await identity(ctx),args,ctx)),{operation:name,compactText:name==="team.dashboard"}));
     }
     const obj=fields=>z.object(fields).strict();
     tool("team.create","Create a persistent model-free team for an already authorized project, optionally with up to 16 independent tasks in one transaction. The widget generates invitations; agents claim their exact task and automatic workspaces are created on demand.",obj({name:label,projectRef,memberName:label,tasks:z.array(taskSpec).max(16).default([])}),async(who,args)=>{
-      await project(args.projectRef);const created=teams.create(who,args);return dashboard(who,created.team.id);
+      await project(args.projectRef);const created=teams.create(who,args);return {...await dashboard(who,created.team.id),workflow:workflowFor()};
     },false,widgetMeta);
-    tool("team.join","Join an existing team. Supply claimTaskId to join and claim the exact task in one call. Native invitations also require their launchId; do not omit it. Returns the full brief and criteria. If provisioning fails, membership remains joined.",obj({...teamField,name:label.optional(),leave:z.boolean().default(false),claimTaskId:ref.optional(),launchId:ref.optional()}),async(who,{teamId,name,leave,claimTaskId,launchId},ctx)=>{
+    tool("team.join","Join an existing team. Supply claimTaskId to join and claim the exact task in one call. Native invitations also require their launchId; do not omit it. Returns the full brief and criteria. Known claim conflicts are checked before joining. If provisioning fails, membership remains joined.",obj({...teamField,name:label.optional(),leave:z.boolean().default(false),claimTaskId:ref.optional(),launchId:ref.optional()}),async(who,{teamId,name,leave,claimTaskId,launchId},ctx)=>{
       if(launchId){
         if(leave||!claimTaskId)throw new Error("Native invitation requires its exact claimTaskId");
         await dashboardAccess(who,teamId);
         teams.joinLaunch(who,teamId,claimTaskId,launchId);
         const existing=teams.inspectTask(who,teamId,claimTaskId);
-        if(existing.state==="submitted"||existing.state==="accepted")return {joined:true,task:teams.detail(who,teamId,claimTaskId)};
-        return {joined:true,task:await claimTask(who,{teamId,taskId:claimTaskId,expectedLaunchId:launchId},ctx)};
+        if(existing.state==="submitted"||existing.state==="accepted")return {joined:true,task:teams.detail(who,teamId,claimTaskId),workflow:workflowFor()};
+        return {joined:true,task:await claimTask(who,{teamId,taskId:claimTaskId,expectedLaunchId:launchId},ctx),workflow:workflowFor()};
       }
       await dashboardAccess(who,teamId);if(leave){if(claimTaskId)throw new Error("Cannot claim while leaving");return teams.leave(who,teamId);}if(!name)throw new Error("Joining requires a member name");
-      const joined=teams.join(who,teamId,name);
-      if(!claimTaskId)return joined;
-      return {joined:true,task:await claimTask(who,{teamId,taskId:claimTaskId},ctx)};
+      const joined=teams.join(who,teamId,name,claimTaskId??null);
+      if(!claimTaskId)return {...joined,workflow:workflowFor()};
+      return {joined:true,task:await claimTask(who,{teamId,taskId:claimTaskId},ctx),workflow:workflowFor()};
     });
     server.registerResource("Rootbound Teams",uri,{title:"Rootbound Teams",mimeType:"text/html;profile=mcp-app"},async()=>({contents:[{uri,mimeType:"text/html;profile=mcp-app",text:readFileSync(new URL("./teams-widget.html",import.meta.url),"utf8").replace("/* ROOTBOUND_TEAMS_SCRIPT */",()=>readFileSync(new URL("./teams-widget.js",import.meta.url),"utf8")),_meta:{"openai/ui":{availableDisplayModes:["inline","fullscreen"],preferredDisplayMode:"inline"}}}]}));
     tool("team.status","Discover teams or inspect a joined team's task board and members. Last seen is not model activity.",obj({teamId:ref.optional()}),async(who,{teamId})=>{
@@ -323,7 +354,7 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
         const current=await access();
         return {teams:teams.list(who).filter(t=>current.projectRefs.includes(t.projectRef))};
       }
-      return dashboard(who,teamId);
+      return {...await dashboard(who,teamId),workflow:workflowFor()};
     },true,globalWidgetMeta);
     tool("team.tasks","Leader creates or assigns tasks; owner/leader releases a claimed task without deleting files.",z.discriminatedUnion("action",[
       obj({...teamField,action:z.literal("add"),title:label,brief:body,mode:z.enum(["readonly","write"]),deps:z.array(ref).max(32).default([]),criteria:z.array(z.string().min(1).max(240)).max(24).default([])}),
@@ -340,17 +371,20 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
       return exclusive(args.taskId,()=>teams.release(who,args.teamId,args.taskId,args.note));
     },false,interactiveMeta);
     tool("team.claim","Atomically claim a task; automatically provision a locally authorized isolated workspace for write work if enabled. No Git commit is required for file-snapshot tasks. Read-only tasks use the original project. The claim result includes the full brief, criteria and any frozen agentProfile; profile guidance does not widen permissions. Report evidence in a batch or include it in submission.",obj({...teamField,taskId:ref.optional(),workspaceRef:projectRef.optional()}),claimTask);
-    tool("team.submit","Submit evidence and test results, optionally reporting all remaining criteria atomically with the submission. Managed file tasks are fingerprinted automatically; traditional Git tasks require a clean committed worktree.",obj({...teamField,taskId:ref,result:body,evidence:z.array(evidenceSpec).max(24).default([])}),async(who,{teamId,taskId,result,evidence})=>{
+    const submitTask=async(who,{teamId,taskId,result,evidence})=>{
       const main=await authorizedTeam(who,teamId);
       return exclusive(taskId,async()=>{
-        const current=teams.active(who);
-        if(!current||current.id!==taskId||current.team!==teamId) throw new Error("Task is not claimed by this session");
-        if(current.state==="submitted"&&current.result===result.trim()){
+        // Submission retries must target the exact owned report, even after
+        // a read-only worker has moved to another task. Never change evidence.
+        const submitted=teams.submittedByOwner(who,teamId,taskId);
+        if(submitted){
+          if(submitted.result!==result.trim())throw new Error("Task is already submitted");
           const detail=teams.detail(who,teamId,taskId);
           if(evidence.some(e=>!detail.criteria.some(c=>c.id===e.criterionId&&c.evidence===e.note.trim())))throw new Error("Submitted evidence cannot be changed without requesting changes");
           return detail;
         }
-        if(current.state!=="claimed")throw new Error("Task is already submitted");
+        const current=teams.active(who);
+        if(!current||current.id!==taskId||current.team!==teamId||current.state!=="claimed") throw new Error("Task is not claimed by this session");
         let commit=null;
         if(current.workspace_kind==="files"){
           if(!managedWorkspaces)throw new Error("Managed workspace service unavailable");
@@ -367,7 +401,8 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
         }
         return teams.submit(who,teamId,taskId,result,commit,null,evidence);
       });
-    });
+    };
+    tool("team.submit","Submit evidence and test results, optionally reporting all remaining criteria atomically with the submission. Managed file tasks are fingerprinted automatically; traditional Git tasks require a clean committed worktree.",obj({...teamField,taskId:ref,result:body,evidence:z.array(evidenceSpec).max(24).default([])}),submitTask);
     tool("team.review","Leader requests changes or accepts work. Managed file tasks must be integrated and verified; traditional Git tasks require their submitted commit merged.",obj({...teamField,taskId:ref,accept:z.boolean(),note:body}),async(who,{teamId,taskId,accept,note})=>{
       const main=await authorizedTeam(who,teamId);
       return exclusive(taskId,async()=>{
@@ -387,10 +422,11 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
         return reviewed;
       });
     },false,interactiveMeta);
-    tool("team.performance","Read bounded local runtime timing percentiles and process resource metrics. Does not measure ChatGPT or browser latency.",obj(teamField),async(who,{teamId})=>{
+    const performanceSnapshot=async(who,{teamId})=>{
       await dashboardAccess(who,teamId);teams.assertLeader(who,teamId);
-      return {performance:teamPerformance?.snapshot()??null,pool:poolSnapshot(),scheduler:commandCapacity()};
-    },true,interactiveMeta);
+      return {performance:teamPerformance?.snapshot()??null,teamOperations:teams.operationSummary(who,teamId),pool:poolSnapshot(),scheduler:commandCapacity()};
+    };
+    tool("team.performance","Read bounded local runtime timing percentiles, per-agent operation summaries and process resource metrics. Does not measure ChatGPT or browser latency.",obj(teamField),performanceSnapshot,true,interactiveMeta);
     tool("team.launch","App-only native conversation launch ledger. Prepare one exact pending task after user approval, record the host receipt, or cancel an unclaimed invitation. This tool does not send a message or start a model.",z.discriminatedUnion("action",[
       obj({...teamField,action:z.literal("prepare"),taskId:ref,mode:z.enum(["send","draft"]),confirmed:z.literal(true)}),
       obj({...teamField,action:z.literal("receipt"),taskId:ref,launchId:ref,outcome:z.enum(["sent","draft","uncertain"]),diagnostic:z.enum(["timeout","rejected","invalid_response","interrupted"]).optional()}),
@@ -513,14 +549,66 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
           incomplete:items.length<tasks.length||items.some(x=>x.error||x.truncated||x.storage?.truncated)||overlaps.length>200,modelTurnStarted:false};
       }finally{scans.delete(teamId);}
     },true,interactiveMeta);
-    tool("team.control","Report criterion evidence (single or atomic batch), verify or reopen it as leader, signal/resolve a blocker, or explicitly transfer a claimed task to another joined worker. Transfer preserves workspace and evidence; it does not start a conversation.",z.discriminatedUnion("action",[
+    tool("team.control","Teams workflow and compatibility actions: join_claim (teamId, taskId, memberName, optional launchId for native invitations), search_batch (teamId, taskId, queries), publish_batch (teamId, notes, batchId), submit_bundle (teamId, taskId, result, evidence), performance (teamId), providers (teamId), provider_call (teamId, taskId, provider auto/codegraph/rtk, operation incl. symbol, query?), context_read (teamId, taskId, paths, queries, cursor?). Also report_batch/verify_batch/reopen_batch (entries), report, verify, reopen, blocker, transfer and exclude_future. No model turn or conversation launch.",z.discriminatedUnion("action",[
+      obj({...teamField,action:z.literal("join_claim"),taskId:ref,memberName:label,launchId:ref.optional()}),
+      obj({...teamField,action:z.literal("search_batch"),taskId:ref,queries:z.array(searchSpec).min(1).max(5)}),
+      obj({...teamField,action:z.literal("publish_batch"),notes:noteBatch,batchId:batchKey}),
+      obj({...teamField,action:z.literal("submit_bundle"),taskId:ref,result:body,evidence:z.array(evidenceSpec).max(24).default([])}),
+      obj({...teamField,action:z.literal("performance")}),
+      obj({...teamField,action:z.literal("providers")}),
+      obj({...teamField,action:z.literal("context_read"),taskId:ref,paths:z.array(z.string().min(1).max(512)).min(1).max(5),queries:z.array(z.string().trim().min(1).max(512)).min(1).max(5),cursor:z.string().max(2048).optional()}),
+      obj({...teamField,action:z.literal("provider_call"),taskId:ref,provider:z.enum(["auto","rtk","codegraph"]),operation:z.enum(["status","diff_stat","log","symbol","context","impact","callers"]),query:z.string().min(1).max(240).optional()}),
       obj({...teamField,taskId:ref,action:z.enum(["report","verify","reopen"]),criterionId:ref,note:body}),
       obj({...teamField,taskId:ref,action:z.enum(["report_batch","verify_batch","reopen_batch"]),entries:evidenceBatch}),
       obj({...teamField,taskId:ref,action:z.literal("blocker"),reason:z.string().min(1).max(1000).nullable()}),
       obj({...teamField,taskId:ref,action:z.literal("transfer"),memberName:label,note:body}),
       obj({...teamField,taskId:ref,action:z.literal("exclude_future"),relative:z.string().min(1).max(4096),confirmed:z.literal(true)}),
-    ]),async(who,args)=>{
+    ]),async(who,args,ctx)=>{
       await dashboardAccess(who,args.teamId);
+      if(args.action==="join_claim"){
+        if(args.launchId){
+          teams.joinLaunch(who,args.teamId,args.taskId,args.launchId);
+          const existing=teams.inspectTask(who,args.teamId,args.taskId);
+          return {joined:true,task:["submitted","accepted"].includes(existing.state)?teams.detail(who,args.teamId,args.taskId):await claimTask(who,{teamId:args.teamId,taskId:args.taskId,expectedLaunchId:args.launchId},ctx),workflow:workflowFor()};
+        }
+        teams.join(who,args.teamId,args.memberName,args.taskId);
+        return {joined:true,task:await claimTask(who,{teamId:args.teamId,taskId:args.taskId},ctx),workflow:workflowFor()};
+      }
+      if(args.action==="submit_bundle")return submitTask(who,args);
+      if(args.action==="publish_batch")return teams.publishBatch(who,args.teamId,args.notes,args.batchId);
+      if(args.action==="performance")return performanceSnapshot(who,args);
+      if(args.action==="providers"){teams.status(who,args.teamId);return {...providerCatalogue(),contextCapture:captureReadiness()};}
+      if(args.action==="context_read"){
+        const current=teams.active(who);
+        if(!current||current.team!==args.teamId||current.id!==args.taskId||current.state!=="claimed")throw new Error("Claim the exact task before context capture");
+        const response=await guarded(who,"codex.context_read",{},ctx,async({cwd})=>typedToolResponse(async()=>runContextCapture({authorityExecutor,cwd,paths:args.paths,queries:args.queries,cursor:args.cursor,connectionId:(await access()).connectionId,statePaths,signal:ctx?.mcpReq?.signal??ctx?.signal}),{operation:"context_read"}));
+        if(response.isError)throw Object.assign(new Error(response.structuredContent?.error??"Context capture failed"),{code:response.structuredContent?.errorCode??"CONTEXT_CAPTURE_FAILED"});
+        return response.structuredContent;
+      }
+      if(args.action==="provider_call"){
+        const current=teams.active(who);
+        if(!current||current.team!==args.teamId||current.id!==args.taskId||current.state!=="claimed")throw new Error("Claim the exact task before using a context provider");
+        const provider=resolveContextProvider(args.provider,args.operation);
+        const response=await guarded(who,"codex.provider_"+provider,{},ctx,async({cwd})=>typedToolResponse(()=>runContextProvider({provider,operation:args.operation,query:args.query,cwd,mode:current.mode,authorityExecutor}),{operation:"context_provider"}));
+        if(response.isError)throw Object.assign(new Error(response.structuredContent?.error??"Context provider failed"),{code:response.structuredContent?.errorCode??"CONTEXT_PROVIDER_FAILED",details:response.structuredContent});
+        return {...response.structuredContent,routing:{requestedProvider:args.provider,selectedProvider:provider,revision:providerRouting.revision}};
+      }
+      if(args.action==="search_batch"){
+        const current=teams.active(who);
+        if(!current||current.team!==args.teamId||current.id!==args.taskId||current.state!=="claimed")throw new Error("Claim the exact task before batch search");
+        const response=await guarded(who,"codex.search_many",{queries:args.queries},ctx,async({cwd,queries})=>typedToolResponse(async()=>{
+          const searches=[];
+          for(const spec of queries){
+            const signal=ctx?.mcpReq?.signal??ctx?.signal;
+            if(signal?.aborted)throw signal.reason??new Error("Request cancelled");
+            const result=await searchPageAuthorized({authorityExecutor,cwd,...spec,includeSensitive:false});
+            searches.push({query:spec.query,glob:spec.glob??null,count:result.count,results:result.results,hasMore:result.hasMore,nextCursor:result.nextCursor});
+          }
+          return {status:"ok",searches,logicalOperations:searches.length};
+        },{operation:"search_many"}));
+        if(response.isError)throw new Error(response.structuredContent?.error??"Batch search failed");
+        return response.structuredContent;
+      }
       if(args.action==="exclude_future"){
         teams.assertLeader(who,args.teamId);
         teams.inspectTask(who,args.teamId,args.taskId);
@@ -562,8 +650,12 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
       });
     },false,interactiveMeta);
     for(const [name,kind] of [["team.memory","memory"],["team.messages","message"]]){
-      tool(name,"Publish a concise project note or read the paginated team event log. Does not wake inactive conversations.",obj({...teamField,text:body.optional(),to:label.optional(),after:z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).default(0)}),async(who,{teamId,text,to,after})=>{
+      tool(name,"Publish a concise project note or read the paginated team event log. For collective memory use notes and batchId, or team.control publish_batch. Does not wake inactive conversations.",obj({...teamField,text:body.optional(),to:label.optional(),after:z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).default(0),...(kind==="memory"?{notes:noteBatch.optional(),batchId:batchKey.optional()}: {})}),async(who,{teamId,text,to,after,notes,batchId})=>{
         await dashboardAccess(who,teamId);
+        if(notes!==undefined||batchId!==undefined){
+          if(!notes||!batchId||text!==undefined||to!==undefined||after!==0)throw new Error("Use notes and batchId without text, recipient or cursor");
+          return teams.publishBatch(who,teamId,notes,batchId);
+        }
         return text===undefined?teams.events(who,teamId,after):teams.publish(who,teamId,kind,text,to??null);
       },false,interactiveMeta);
     }

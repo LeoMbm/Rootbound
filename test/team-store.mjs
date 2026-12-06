@@ -3,6 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { openTeamStore } from "../src/team-store.mjs";
+import { DatabaseSync } from "node:sqlite";
 const dir = await mkdtemp(path.join(os.tmpdir(),"rootbound-teams-"));
 const file = path.join(dir,"teams.sqlite");
 const leader={scope:"scope",session:"leader"}, a={scope:"scope",session:"a"}, b={scope:"scope",session:"b"};
@@ -45,4 +46,58 @@ try {
   store.close(); store=openTeamStore(file);
   assert.equal(store.status(leader,team).tasks.find(t=>t.id===first).state,"accepted");
 } finally { store.close(); other.close(); await rm(dir,{recursive:true,force:true}); }
+// Migration from the pre-reuse index, preserving old reports and write locks.
+const migrationDir=await mkdtemp(path.join(os.tmpdir(),"rootbound-team-reuse-"));
+const migrationFile=path.join(migrationDir,"teams.sqlite");
+let migrated=openTeamStore(migrationFile);
+try{
+  const oldTeam=migrated.create(leader,{name:"Old benchmark",projectRef:"main",memberName:"Lead"}).team.id;
+  const newTeam=migrated.create(leader,{name:"Next benchmark",projectRef:"main",memberName:"Lead"}).team.id;
+  const oldTask=migrated.addTask(leader,oldTeam,{title:"Old read",brief:"Read",mode:"readonly",criteria:["Proof"]}).id;
+  const newTask=migrated.addTask(leader,newTeam,{title:"Next read",brief:"Read",mode:"readonly"}).id;
+  const third=migrated.addTask(leader,newTeam,{title:"Third",brief:"Read",mode:"readonly"}).id;
+  const write=migrated.addTask(leader,newTeam,{title:"Write",brief:"Write",mode:"write"}).id;
+  migrated.join(a,oldTeam,"A",oldTask);migrated.claim(a,oldTeam,oldTask,"main");
+  const proof=migrated.detail(a,oldTeam,oldTask).criteria[0].id;
+  migrated.submit(a,oldTeam,oldTask,"Previous result",null,null,[{criterionId:proof,note:"old proof"}]);
+  migrated.close();migrated=null;
+  const legacy=new DatabaseSync(migrationFile);
+  legacy.exec("DROP INDEX team_one_active_v2; CREATE UNIQUE INDEX team_one_active ON tasks(owner) WHERE state IN ('claimed','submitted')");
+  legacy.close();
+  migrated=openTeamStore(migrationFile);
+  assert.equal(migrated.active(a),null);
+  assert.equal(migrated.isWorker(a),true);
+  assert.equal(migrated.submittedByOwner(a,oldTeam,oldTask).result,"Previous result");
+  assert.equal(migrated.detail(leader,oldTeam,oldTask).criteria[0].evidence,"old proof");
+  migrated.join(a,newTeam,"A next",newTask);migrated.claim(a,newTeam,newTask,"main");
+  assert.throws(()=>migrated.join(b,newTeam,"A next",third),/Member name already in use/);
+  assert.throws(()=>migrated.status(b,newTeam),/Join/);
+  assert.throws(()=>migrated.review(leader,oldTeam,oldTask,false,"Needs changes"),/another active task/);
+  assert.equal(migrated.detail(leader,oldTeam,oldTask).state,"submitted");
+  const thirdTeam=migrated.create(leader,{name:"No ghost",projectRef:"main",memberName:"Lead"}).team.id;
+  const thirdTask=migrated.addTask(leader,thirdTeam,{title:"Other task",brief:"Read",mode:"readonly"}).id;
+  assert.throws(()=>migrated.join(a,thirdTeam,"A collision",thirdTask),/Finish the current task/);
+  assert.equal(migrated.status(leader,thirdTeam).members.length,1);
+  migrated.submit(a,newTeam,newTask,"Next result");
+  assert.equal(migrated.active(a),null);
+  // Reopening now is safe and still requires the original owner.
+  migrated.review(leader,oldTeam,oldTask,false,"Fix");
+  assert.equal(migrated.active(a).id,oldTask);
+  migrated.submit(a,oldTeam,oldTask,"Fixed result");
+  migrated.leave(a,oldTeam);
+  assert.throws(()=>migrated.review(leader,oldTeam,oldTask,false,"Needs changes"),/rejoin/);
+  migrated.join(a,oldTeam,"A");
+  migrated.criterion(leader,oldTeam,oldTask,proof,"verify","Checked");
+  migrated.review(leader,oldTeam,oldTask,true,"Accepted");
+  migrated.claim(a,newTeam,write,"worktree");
+  migrated.submit(a,newTeam,write,"Write result","c".repeat(40));
+  assert.equal(migrated.active(a).id,write);
+  assert.throws(()=>migrated.claim(a,newTeam,third,"main"),/Finish the current task/);
+  assert.throws(()=>migrated.leave(a,newTeam),/active task/);
+  migrated.close();migrated=null;
+  // Multiple read submissions and a write reservation survive another startup.
+  migrated=openTeamStore(migrationFile);
+  assert.equal(migrated.active(a).id,write);
+  assert.equal(migrated.detail(leader,newTeam,newTask).state,"submitted");
+}finally{migrated?.close();await rm(migrationDir,{recursive:true,force:true});}
 console.log("team-store: ok");

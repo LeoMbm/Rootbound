@@ -31,7 +31,6 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
       state TEXT NOT NULL CHECK(state IN ('pending','claimed','submitted','accepted')),
       owner TEXT, workspace TEXT, base_sha TEXT, branch TEXT, result TEXT, commit_sha TEXT, review TEXT, created INTEGER NOT NULL
     );
-    CREATE UNIQUE INDEX IF NOT EXISTS team_one_active ON tasks(owner) WHERE state IN ('claimed','submitted');
     CREATE UNIQUE INDEX IF NOT EXISTS team_one_workspace ON tasks(workspace) WHERE mode='write' AND state IN ('claimed','submitted');
     CREATE TABLE IF NOT EXISTS team_criteria (
       id TEXT PRIMARY KEY, task TEXT NOT NULL REFERENCES tasks(id), title TEXT NOT NULL,
@@ -97,6 +96,7 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
       kind TEXT NOT NULL, body TEXT NOT NULL, created INTEGER NOT NULL
     );
     CREATE INDEX IF NOT EXISTS team_events_cursor ON team_events(team,seq);
+    CREATE TABLE IF NOT EXISTS team_memory_batches (team TEXT NOT NULL REFERENCES teams(id), actor TEXT NOT NULL, batch_id TEXT NOT NULL, notes TEXT NOT NULL, PRIMARY KEY(team,actor,batch_id));
   `);
   const query = (sql, ...args) => db.prepare(sql).get(...args);
   const all = (sql, ...args) => db.prepare(sql).all(...args);
@@ -130,6 +130,11 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
     if(!columns.some(c=>c.name==="submission_digest"))db.exec("ALTER TABLE tasks ADD COLUMN submission_digest TEXT");
     if(!columns.some(c=>c.name==="agent_profile"))db.exec("ALTER TABLE tasks ADD COLUMN agent_profile TEXT");
     if(!columns.some(c=>c.name==="invalidated_at"))db.exec("ALTER TABLE tasks ADD COLUMN invalidated_at INTEGER");
+    // A submitted read-only report awaits review, not execution. Keep write
+    // submissions reserved until review/integration. Migrate the old index in
+    // the same transaction, without rewriting historical tasks or evidence.
+    db.exec("CREATE UNIQUE INDEX IF NOT EXISTS team_one_active_v2 ON tasks(owner) WHERE state='claimed' OR (state='submitted' AND mode='write')");
+    db.exec("DROP INDEX IF EXISTS team_one_active");
   });
   function team(identity, ref) {
     return query("SELECT * FROM teams WHERE id=? AND scope=?", ref, identity.scope) ?? fail("Team not found on this connection");
@@ -190,7 +195,7 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
     const existing=query("SELECT * FROM members WHERE team=? AND session=? AND left_at IS NULL",ref,identity.session);
     if(!existing){
       if(query("SELECT count(*) AS n FROM members WHERE team=? AND left_at IS NULL",ref).n>=32)fail("Team member limit reached");
-      if(query("SELECT 1 FROM members WHERE team=? AND name=? AND left_at IS NULL",ref,bounded(name,80)))fail("Member name already in use");
+      if(query("SELECT 1 FROM members WHERE team=? AND name=? AND left_at IS NULL",ref,bounded(name,80)))fail("Member name already in use by another conversation. Reuse that conversation or choose a distinct member name; ownership is not transferred.");
       run("INSERT INTO members(team,session,name,seen) VALUES(?,?,?,?) ON CONFLICT(team,session) DO UPDATE SET name=excluded.name,seen=excluded.seen,left_at=NULL",ref,identity.session,bounded(name,80),now());
       event(identity,ref,"joined",{});
     }
@@ -385,8 +390,25 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
         return snapshot(identity, ref);
       });
     },
-    join(identity, ref, name) {
-      return tx(()=>{joinMember(identity,ref,name);return snapshot(identity,ref);});
+    join(identity, ref, name, claimTaskId = null) {
+      return tx(()=>{
+        const t=team(identity,ref);
+        // Reject deterministic claim conflicts before reserving a member name.
+        // Provisioning/authority failures after a valid join remain retryable
+        // by the original member; no session can take over another membership.
+        if(claimTaskId){
+          const item=task(ref,claimTaskId),current=this.active(identity);
+          if(t.leader===identity.session)fail("Leader cannot claim tasks");
+          const sameClaim=item.state==="claimed"&&item.owner===identity.session&&current?.id===item.id;
+          if(!sameClaim){
+            if(current)fail("Finish the current task before claiming another");
+            if(item.state!=="pending"||(item.assignee&&item.assignee!==identity.session)||!launchAllowsClaim(identity,item))fail("Task is not available to this worker");
+            if(JSON.parse(item.deps).some(dep=>!dependencyAccepted(ref,dep)))fail("Task dependencies are not accepted");
+          }
+        }
+        joinMember(identity,ref,name);
+        return snapshot(identity,ref);
+      });
     },
     claimLaunchId(identity,ref,taskId){
       member(identity,ref,false,false);task(ref,taskId);
@@ -698,16 +720,36 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
         return this.detail(identity,ref,taskId);
       });
     },
-    recordOperation(identity,taskId,{tool,outcome,durationMs,commandId=null,exitCode=null,label=null,file=null}) {
+    recordOperation(identity,taskId,{tool,outcome,durationMs,commandId=null,exitCode=null,label=null,file=null,requestId=null,phase=null,queueMs=null,guardMs=null,executionMs=null,requestedOperations=null}) {
       const current=this.active(identity);
       if(!current||current.id!==taskId)return;
-      if(!/^codex\.[a-z_]+$/.test(tool)||!["ok","failed","started"].includes(outcome))fail("Invalid operation event");
+      if(!/^(?:codex|local_mcp|studio)\.[a-z_]+$/.test(tool)||!["ok","failed","started"].includes(outcome))fail("Invalid operation event");
       event(identity,current.team,"operation",{taskId,tool,outcome,durationMs:Math.max(0,Math.round(durationMs)),commandId,exitCode,
-        ...(label?{label:bounded(label,100)}:{}),...(file?{file:bounded(file,4096)}:{})});
+        ...(label?{label:bounded(label,100)}:{}),...(file?{file:bounded(file,4096)}:{}),
+        ...(requestId?{requestId,phase,queueMs,guardMs,executionMs}:{}),...(requestedOperations!==null?{requestedOperations}:{})});
+    },
+    operationSummary(identity,ref) {
+      member(identity,ref,true,false);
+      const rows=all("SELECT e.body,m.name FROM team_events e JOIN members m ON m.team=e.team AND m.session=e.actor WHERE e.team=? AND e.kind='operation' ORDER BY e.seq DESC LIMIT 1001",ref);
+      const groups=new Map(),byTool=new Map();
+      for(const row of rows.slice(0,1000)){
+        const e=JSON.parse(row.body),key=JSON.stringify([e.taskId,row.name]);
+        const g=groups.get(key)??{taskId:e.taskId,agent:row.name,count:0,failed:0,totalDurationMs:0,stageSamples:0,queueMs:0,guardMs:0,executionMs:0};
+        g.count++;if(e.outcome==="failed")g.failed++;g.totalDurationMs+=e.durationMs;
+        if(e.requestId){g.stageSamples++;g.queueMs+=e.queueMs??0;g.guardMs+=e.guardMs??0;g.executionMs+=e.executionMs??0;}
+        groups.set(key,g);
+        const tool=byTool.get(e.tool)??{tool:e.tool,count:0,failed:0,totalDurationMs:0};tool.count++;tool.failed+=Number(e.outcome==="failed");tool.totalDurationMs+=e.durationMs;byTool.set(e.tool,tool);
+      }
+      return {scope:"latest 1000 recorded project operations in this team; excludes client/model latency",truncated:rows.length>1000,agents:[...groups.values()],byTool:[...byTool.values()].sort((a,b)=>a.tool.localeCompare(b.tool))};
     },
     active(identity) {
-      const row = query("SELECT tasks.* FROM tasks JOIN teams ON teams.id=tasks.team WHERE teams.scope=? AND owner=? AND state IN ('claimed','submitted')", identity.scope,identity.session);
+      const row = query("SELECT tasks.* FROM tasks JOIN teams ON teams.id=tasks.team WHERE teams.scope=? AND owner=? AND (state='claimed' OR (state='submitted' AND mode='write'))", identity.scope,identity.session);
       return row ?? null;
+    },
+    submittedByOwner(identity,ref,taskId) {
+      member(identity,ref,false,false);
+      const item=task(ref,taskId);
+      return item.state==="submitted"&&item.owner===identity.session?item:null;
     },
     claim(identity, ref, taskId, workspace, { baseSha = null, branch = null, workspaceKind = null, expectedLaunchId = null } = {}) {
       return tx(() => {
@@ -797,10 +839,30 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
         const item = task(ref,taskId);
         if (item.state !== "submitted" || item.owner === identity.session) fail("Review requires another member's submitted task");
         if(accept&&query("SELECT 1 FROM team_criteria WHERE task=? AND state<>'verified'",taskId))fail("Verify every criterion before acceptance");
+        if(!accept&&item.mode==="readonly"){
+          if(!query("SELECT 1 FROM members WHERE team=? AND session=? AND left_at IS NULL",ref,item.owner))fail("The previous worker left this team. Ask that worker to rejoin before requesting changes.");
+          const current=this.active({scope:identity.scope,session:item.owner});
+          if(current&&current.id!==item.id)fail("The worker has another active task. Keep this submission pending review until the worker is available.");
+        }
         run("UPDATE tasks SET state=?,review=? WHERE id=?",accept?"accepted":"claimed",bounded(note),taskId);
         if(!accept)run("UPDATE team_criteria SET state='reported',review=NULL WHERE task=? AND state='verified'",taskId);
         event(identity,ref,accept?"accepted":"changes_requested",{taskId});
         return publicTask(task(ref,taskId));
+      });
+    },
+    publishBatch(identity,ref,notes,batchId) {
+      return tx(()=>{
+        member(identity,ref);
+        const key=bounded(batchId,120);
+        if(!Array.isArray(notes)||notes.length<1||notes.length>8)fail("Invalid memory batch");
+        const texts=notes.map(note=>bounded(note,4000));
+        if(texts.reduce((n,note)=>n+note.length,0)>16000)fail("Oversized memory batch");
+        const payload=JSON.stringify(texts);
+        const previous=query("SELECT notes FROM team_memory_batches WHERE team=? AND actor=? AND batch_id=?",ref,identity.session,key);
+        if(previous){if(previous.notes!==payload)fail("Batch key already used with different notes");return {published:true,count:texts.length,replayed:true};}
+        run("INSERT INTO team_memory_batches VALUES(?,?,?,?)",ref,identity.session,key,payload);
+        for(const text of texts)event(identity,ref,"memory",{text,batchId:key});
+        return {published:true,count:texts.length,replayed:false};
       });
     },
     publish(identity,ref,kind,body,to=null) {

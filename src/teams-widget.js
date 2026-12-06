@@ -123,7 +123,7 @@
       for(const task of p.taskUpserts||[])tasks.set(task.id,task);
       const {taskUpserts,taskRemovals,taskOrder,...sections}=p;
       payload={...data,...sections,tasks:taskOrder?taskOrder.map(id=>tasks.get(id)).filter(Boolean):[...tasks.values()],versions:payload.versions,events:payload.events,nextCursor:payload.nextCursor,hasMore:payload.hasMore,at:payload.at};
-      if(!changes&&!payload.events?.length){data=payload;connection();return;}
+      if(!changes&&!payload.events?.length){data=payload;connection();if(deferredRender)render(false);return;}
     }
     if(!payload?.team){agentQuery="";agentFilter="all";agentUi=null;renderedView=null;renderedTeam=null;data=payload;events=[];cursor=0;selected=null;detail=null;libraryData=null;libraryForm=null;libraryProfile=null;libraryError="";launchSelection.clear();launchRecovery=null;launchNote="";cancelSelection=null;stopQueueConfirm=false;render(true);return;}
     const changed=data?.team?.id!==payload.team.id;
@@ -509,7 +509,7 @@
     return box("stack",area,copy);
   }
   function manualInvite(task){
-    return "Use Rootbound Teams. Join team "+data.team.id+" as "+(task.assignee||task.title.slice(0,60)+" "+task.id.slice(0,6))+". Use team.join with claimTaskId "+task.id+" to claim that exact task together. Read the brief, criteria and any agentProfile returned by the claim. If a profile names skills, check the available skills with the authorized skill tools and use only relevant installed skills. Execute only the assigned task, report evidence and submit. Never modify the original project or integrate changes.";
+    return "Use Rootbound Teams. Join team "+data.team.id+" as "+(task.assignee||task.title.slice(0,60)+" "+task.id.slice(0,6))+". Use team.join with claimTaskId "+task.id+" to claim that exact task together. Read the brief, criteria and any agentProfile returned by the claim. If a profile names skills, check the available skills with the authorized skill tools and use only relevant installed skills. If the connector lacks claimTaskId, use team.control join_claim with teamId, taskId and memberName. Group independent searches with team.control search_batch and known file reads with codex.read_many. Publish separate notes with team.control publish_batch (notes, batchId). Submit evidence in team.submit or team.control submit_bundle. For managed file work, do not initialize Git or commit. Execute only the assigned task; never modify the original project or integrate changes.";
   }
   function setQueue(queue){if(data?.setup)data.setup={...data.setup,launchQueue:queue};}
   function updateLaunch(taskId,launch){
@@ -790,6 +790,13 @@
       n.append(btn("Add future exclusion",()=>openForm({kind:"exclude_future",taskId:data.tasks[0].id,summary:"This only changes future snapshots. Confirm the relative artifact path."})));
       if(form?.kind==="exclude_future")n.append(formView());
     }
+    const providers=data.setup?.contextProviders;
+    if(providers){
+      const pane=panel("Context engines",muted("Selected by operation · configuration is not proof of readiness. No extra model."));
+      const configured=p=>p?.status==="configured_not_verified"?"Configured · checked on use":p?.status==="disabled"?"Disabled":String(p?.status||"Unavailable").replaceAll("_"," ");
+      for(const [name,state,description] of [["Native","Available","Exact source and small reads"],["Context Mode",configured(providers.contextMode),"Selective long-file context"],["CodeGraph",configured(providers.codegraph),"Symbols, relationships and impact · strict freshness"],["RTK",configured(providers.rtk),"Optional lossy Git summaries"],["Serena","Local only","Remote LSP confinement pending"]])pane.append(row(group(el("b",name),muted(description)),muted(state)));
+      n.append(pane);
+    }
     if(data.capacity?.buffered){const b=data.capacity.buffered;n.append(muted("Execution: "+b.active+"/"+b.concurrency+" active · "+b.queued+"/"+b.queueLimit+" queued"+(b.longActive!=null?" · "+b.longActive+" long · "+b.reservedReads+" reserved reads":"")));}
     if(data.capacity?.provisioning){const p=data.capacity.provisioning;n.append(muted("Snapshot captures: "+p.active+"/"+p.concurrency+" · "+p.queued+" queued"));}
     for(const t of data.tasks.filter(t=>t.workspace)){
@@ -804,6 +811,12 @@
         if(pool)pane.append(muted("Executor roots "+pool.roots+"/"+pool.limit+" · created "+pool.created+" · evictions "+pool.evictions+" · waiting "+pool.waiting));
         if(p?.process)pane.append(muted("Node RSS "+(p.process.rssBytes/1048576).toFixed(1)+" MiB · mean CPU "+p.process.cpuMeanPercent+"% · event loop p95 "+(p.process.eventLoopP95Ms??"—")+" ms"));
         for(const [stage,m] of Object.entries(p?.stages||{}))pane.append(row(group(el("b",stage),muted(m.count+" observations · "+m.sampleCount+" recent samples")),muted("p50 "+m.p50+" · p95 "+m.p95+" · p99 "+m.p99+" ms")));
+        const teamOps=performanceInfo.teamOperations;
+        if(teamOps){
+          pane.append(el("h3","Current team · recorded operations"),muted(teamOps.scope+(teamOps.truncated?" · truncated":"")));
+          if(teamOps.byTool?.length){pane.append(el("h3","By operation"),...teamOps.byTool.map(x=>row(group(el("b",x.tool),muted(x.count+" calls · "+x.failed+" failed")),muted(Math.round(x.totalDurationMs/Math.max(1,x.count))+" ms avg"))));}
+          for(const a of teamOps.agents)pane.append(row(group(el("b",a.agent),muted((data.tasks.find(t=>t.id===a.taskId)?.title??a.taskId)+" · "+a.count+" calls · "+a.failed+" failed")),muted((a.totalDurationMs/1000).toFixed(2)+" s server time")));
+        }
         pane.append(muted("Stages can overlap. Values do not sum to end-to-end ChatGPT latency."));
         n.append(pane);
       }

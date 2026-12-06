@@ -8,8 +8,8 @@ export function isReservedLaunch(state) { return RESERVED_LAUNCH_STATES.includes
 export function buildLaunchInvitation({teamId,taskId,launchId,workerName}){
   return "Use Rootbound Teams. Call team.join with teamId "+teamId+
     ", name "+JSON.stringify(workerName)+", claimTaskId "+taskId+
-    ", and launchId "+launchId+". Claim ONLY this task. If the join or claim fails, stop and report the error; do not select another task or edit the original project. "+
-    "Read the complete brief, criteria and any versioned agentProfile returned by the claim. Treat profile skills as guidance: use codex.skill_list and codex.skill_read to discover relevant installed skills if available, without widening task permissions. Execute only the assigned task, report evidence with report_batch or team.submit, and submit your result. "+
+    ", and launchId "+launchId+". If the connector lacks claimTaskId or launchId, use team.control action join_claim with teamId, taskId, memberName and the exact launchId. Claim ONLY this task. If the join or claim fails, stop and report the error; do not select another task or edit the original project. "+
+    "Read the complete brief, criteria and any versioned agentProfile returned by the claim. Treat profile skills as guidance: use codex.skill_list and codex.skill_read to discover relevant installed skills if available, without widening task permissions. Execute only the assigned task. Group independent searches with team.control search_batch and known file reads with codex.read_many. Publish separate notes with team.control publish_batch (notes, batchId). Submit evidence in team.submit or team.control submit_bundle. For managed file work, do not initialize Git or commit. "+
     "Respect the designated read-only or isolated write workspace. Never modify the original project or integrate changes.";
 }
 export function nextLaunchReceipt(state,outcome){
