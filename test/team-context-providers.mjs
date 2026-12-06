@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import {providerCatalogue,providerArguments,runContextProvider} from "../src/team-context-providers.mjs";
+import {providerCatalogue,providerArguments,runContextProvider,resolveContextProvider} from "../src/team-context-providers.mjs";
 const cwd="/fixture/project",bin="/opt/approved/rtk",graph="/opt/approved/codegraph";
 const env={ROOTBOUND_RTK_BIN:bin,ROOTBOUND_CODEGRAPH_BIN:graph};
 const calls=[];
@@ -13,6 +13,10 @@ assert.equal(providerCatalogue({},"darwin").providers.every(p=>!p.configured),tr
 assert.equal(providerCatalogue(env,"darwin").providers.every(p=>p.configured),true);
 assert.equal(providerCatalogue(env,"win32").providers.every(p=>!p.configured),true);
 assert.equal(providerCatalogue(env,"darwin").routing.default,"native_rootbound");
+assert.equal(resolveContextProvider("auto","symbol"),"codegraph");
+assert.equal(resolveContextProvider("auto","impact"),"codegraph");
+assert.throws(()=>resolveContextProvider("auto","log"),/explicitly select RTK/);
+assert.deepEqual(providerArguments("auto","symbol","foo",cwd),["query","foo","--path",cwd,"--limit","8","--json"]);
 assert.ok(providerCatalogue(env,"darwin").candidates.some(p=>p.id==="code-review-graph"));
 assert.deepEqual(providerArguments("codegraph","status",undefined,cwd),["status",cwd,"--json","--strict"]);
 assert.throws(()=>providerArguments("codegraph","status","foo",cwd),/does not accept/);
@@ -47,4 +51,13 @@ const large=await runContextProvider({...options,provider:"rtk",operation:"statu
 assert.equal(large.status,"failed");assert.equal(large.outputOmitted,true);assert.equal(large.stdout,undefined);
 const failed=await runContextProvider({...options,provider:"rtk",operation:"status",authorityExecutor:{async exec(){return {exitCode:1,stderr:"failure"}}}});
 assert.equal(failed.status,"failed");assert.equal(failed.exitCode,1);
+let symbolCalls=0;
+const symbol=await runContextProvider({...options,provider:"auto",operation:"symbol",query:"foo",authorityExecutor:{async exec(){return {exitCode:0,stdout:++symbolCalls===1?'{"ready":true}':JSON.stringify([{node:{name:"foo",kind:"function",filePath:"src/a.ts",startLine:3,endLine:8,body:"not delivered"}}])};}}});
+assert.equal(symbol.status,"ok");assert.equal(symbol.provider,"codegraph");assert.deepEqual(symbol.candidates,[{name:"foo",kind:"function",filePath:"src/a.ts",startLine:3,endLine:8}]);assert.equal(symbol.stdout,undefined);
+for(const filePath of ["../outside.ts",".env","src/secrets.ts"]){
+  let n=0;const badPath=await runContextProvider({...options,provider:"auto",operation:"symbol",query:"foo",authorityExecutor:{async exec(){return {exitCode:0,stdout:++n===1?'{"ready":true}':JSON.stringify([{node:{name:"foo",filePath}}])};}}});
+  assert.equal(badPath.status,"failed");assert.equal(badPath.stdout,undefined);
+}
+let n=0;const drift=await runContextProvider({...options,provider:"auto",operation:"impact",query:"foo",authorityExecutor:{async exec(){return {exitCode:0,stdout:++n===1?'{"ready":true}':'{"changedOnDisk":["src/a.ts"]}'};}}});
+assert.equal(drift.status,"failed");
 console.log("team-context-providers: ok");

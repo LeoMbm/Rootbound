@@ -2,7 +2,7 @@ import path from "node:path";
 import {randomUUID} from "node:crypto";
 import {performance} from "node:perf_hooks";
 import {searchPageAuthorized} from "./repo-tools.mjs";
-import {providerCatalogue,providerRouting,runContextProvider} from "./team-context-providers.mjs";
+import {providerCatalogue,providerRouting,runContextProvider,resolveContextProvider} from "./team-context-providers.mjs";
 import {captureReadiness,runContextCapture} from "./team-context-capture.mjs";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { realpath } from "node:fs/promises";
@@ -39,10 +39,15 @@ const workflow=Object.freeze({
     submit_bundle:"teamId, taskId, result, evidence: [{criterionId,note}]",
     performance:"teamId (leader only)",
     providers:"teamId (read provider catalogue)",
-    provider_call:"teamId, taskId, provider (rtk/codegraph), operation, query? (opt-in read-only CLI)",
+    provider_call:"teamId, taskId, provider (auto/codegraph/rtk), operation, query? (auto: structural symbol/context/impact/callers; rtk: explicitly lossy Git summary)",
     context_read:"teamId, taskId, paths (1–5), queries (1–5), cursor?; optional isolated capture and search of an authorized file page"
   }
 });
+function contextAvailability(){
+  const catalogue=providerCatalogue(),capture=captureReadiness();
+  return {revision:providerRouting.revision,native:{status:"available"},contextMode:{status:capture.status,configured:capture.configured},codegraph:catalogue.providers.find(p=>p.id==="codegraph"),rtk:catalogue.providers.find(p=>p.id==="rtk"),serena:{status:"local_only_remote_disabled"}};
+}
+function workflowFor(){return {...workflow,contextAvailability:contextAvailability()};}
 const versionHash=z.string().regex(/^[a-f0-9]{64}$/);
 const knownVersions=z.object({sections:z.record(z.enum(["team","members","setup","capacity","detail","modelTurnStarted"]),versionHash),tasks:z.record(ref,versionHash).refine(v=>Object.keys(v).length<=256)}).strict();
 const taskSpec=z.object({title:label,brief:body,mode:z.enum(["readonly","write"]),criteria:z.array(z.string().min(1).max(240)).max(24).default([])}).strict();
@@ -128,7 +133,7 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
     }
     if(data.detail?.workspace&&!current.projectRefs.includes(data.detail.workspace)&&teams.managedWorkspaceMeta(data.detail.id)?.status!=="cleaned")data.detail=null;
     const policy=teams.workspacePolicy(current.connectionId,data.team.projectRef);
-    return {...data,setup:{automatic:policy?.enabled===true,allowCopy:policy?.allowCopy===true,autoClean:policy?.autoClean===true,exclude:policy?.limits?.exclude??[],allowUiExclusions:policy?.allowUiExclusions===true},capacity:{configured:maxConcurrent,buffered:commandCapacity(),provisioning:managedWorkspaces?.provisioningCapacity?.()??null,activeTeamCommands:teams.unsettledCommandIds().filter(id=>activeStatuses.has(store.getCommand(id)?.status)).length}};
+    return {...data,setup:{automatic:policy?.enabled===true,allowCopy:policy?.allowCopy===true,autoClean:policy?.autoClean===true,exclude:policy?.limits?.exclude??[],allowUiExclusions:policy?.allowUiExclusions===true,contextProviders:contextAvailability()},capacity:{configured:maxConcurrent,buffered:commandCapacity(),provisioning:managedWorkspaces?.provisioningCapacity?.()??null,activeTeamCommands:teams.unsettledCommandIds().filter(id=>activeStatuses.has(store.getCommand(id)?.status)).length}};
   }
   async function gitRaw(workspace,...args) {
     const result=await authorityExecutor.exec({command:[await resolveGitExecutable(),"--no-optional-locks",...args],cwd:workspace.root,access:"readOnly",timeoutMs:15000});
@@ -257,7 +262,7 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
         teams.recordCommand(who,task.id,result.structuredContent.commandId);
       }
       const exitCode=result?.structuredContent?.exitCode??null;
-      record(result?.isError||(exitCode!==null&&exitCode!==0)?"failed":name==="codex.command_start"?"started":"ok",{
+      record(result?.isError||result?.structuredContent?.status==="failed"||(exitCode!==null&&exitCode!==0)?"failed":name==="codex.command_start"?"started":"ok",{
         commandId:result?.structuredContent?.commandId??null,exitCode,label,file:name==="codex.precise_edit"?observedEdit(workspace.root,result?.structuredContent):null,
         ...(name==="codex.search_many"?{requestedOperations:args.queries.length}: {})
       });
@@ -320,13 +325,13 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
     }
     const obj=fields=>z.object(fields).strict();
     tool("team.create","Create a persistent model-free team for an already authorized project, optionally with up to 16 independent tasks in one transaction. The widget generates invitations; agents claim their exact task and automatic workspaces are created on demand.",obj({name:label,projectRef,memberName:label,tasks:z.array(taskSpec).max(16).default([])}),async(who,args)=>{
-      await project(args.projectRef);const created=teams.create(who,args);return {...await dashboard(who,created.team.id),workflow};
+      await project(args.projectRef);const created=teams.create(who,args);return {...await dashboard(who,created.team.id),workflow:workflowFor()};
     },false,widgetMeta);
     tool("team.join","Join an existing team. Supply claimTaskId to join and claim the exact task in one call, returning the full brief and criteria. Known claim conflicts are checked before joining. If provisioning fails after a valid join, membership remains joined.",obj({...teamField,name:label.optional(),leave:z.boolean().default(false),claimTaskId:ref.optional()}),async(who,{teamId,name,leave,claimTaskId},ctx)=>{
       await dashboardAccess(who,teamId);if(leave){if(claimTaskId)throw new Error("Cannot claim while leaving");return teams.leave(who,teamId);}if(!name)throw new Error("Joining requires a member name");
       const joined=teams.join(who,teamId,name,claimTaskId??null);
-      if(!claimTaskId)return {...joined,workflow};
-      return {joined:true,task:await claimTask(who,{teamId,taskId:claimTaskId},ctx),workflow};
+      if(!claimTaskId)return {...joined,workflow:workflowFor()};
+      return {joined:true,task:await claimTask(who,{teamId,taskId:claimTaskId},ctx),workflow:workflowFor()};
     });
     server.registerResource("Rootbound Teams",uri,{title:"Rootbound Teams",mimeType:"text/html;profile=mcp-app"},async()=>({contents:[{uri,mimeType:"text/html;profile=mcp-app",text:readFileSync(new URL("./teams-widget.html",import.meta.url),"utf8").replace("/* ROOTBOUND_TEAMS_SCRIPT */",()=>readFileSync(new URL("./teams-widget.js",import.meta.url),"utf8")),_meta:{"openai/ui":{availableDisplayModes:["inline","fullscreen","pip"]}}}]}));
     tool("team.status","Discover teams or inspect a joined team's task board and members. Last seen is not model activity.",obj({teamId:ref.optional()}),async(who,{teamId})=>{
@@ -334,7 +339,7 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
         const current=await access();
         return {teams:teams.list(who).filter(t=>current.projectRefs.includes(t.projectRef))};
       }
-      return {...await dashboard(who,teamId),workflow};
+      return {...await dashboard(who,teamId),workflow:workflowFor()};
     },true,widgetMeta);
     tool("team.tasks","Leader creates or assigns tasks; owner/leader releases a claimed task without deleting files.",z.discriminatedUnion("action",[
       obj({...teamField,action:z.literal("add"),title:label,brief:body,mode:z.enum(["readonly","write"]),deps:z.array(ref).max(32).default([]),criteria:z.array(z.string().min(1).max(240)).max(24).default([])}),
@@ -487,7 +492,7 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
           incomplete:items.length<tasks.length||items.some(x=>x.error||x.truncated||x.storage?.truncated)||overlaps.length>200,modelTurnStarted:false};
       }finally{scans.delete(teamId);}
     },true,interactiveMeta);
-    tool("team.control","Teams workflow and compatibility actions: join_claim (teamId, taskId, memberName), search_batch (teamId, taskId, queries), publish_batch (teamId, notes, batchId), submit_bundle (teamId, taskId, result, evidence), performance (teamId), providers (teamId), provider_call (teamId, taskId, provider, operation, query?), context_read (teamId, taskId, paths, queries, cursor?). Also report_batch/verify_batch/reopen_batch (entries), report, verify, reopen, blocker, transfer and exclude_future. No model turn or conversation launch.",z.discriminatedUnion("action",[
+    tool("team.control","Teams workflow and compatibility actions: join_claim (teamId, taskId, memberName), search_batch (teamId, taskId, queries), publish_batch (teamId, notes, batchId), submit_bundle (teamId, taskId, result, evidence), performance (teamId), providers (teamId), provider_call (teamId, taskId, provider auto/codegraph/rtk, operation incl. symbol, query?), context_read (teamId, taskId, paths, queries, cursor?). Also report_batch/verify_batch/reopen_batch (entries), report, verify, reopen, blocker, transfer and exclude_future. No model turn or conversation launch.",z.discriminatedUnion("action",[
       obj({...teamField,action:z.literal("join_claim"),taskId:ref,memberName:label}),
       obj({...teamField,action:z.literal("search_batch"),taskId:ref,queries:z.array(searchSpec).min(1).max(5)}),
       obj({...teamField,action:z.literal("publish_batch"),notes:noteBatch,batchId:batchKey}),
@@ -495,7 +500,7 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
       obj({...teamField,action:z.literal("performance")}),
       obj({...teamField,action:z.literal("providers")}),
       obj({...teamField,action:z.literal("context_read"),taskId:ref,paths:z.array(z.string().min(1).max(512)).min(1).max(5),queries:z.array(z.string().trim().min(1).max(512)).min(1).max(5),cursor:z.string().max(2048).optional()}),
-      obj({...teamField,action:z.literal("provider_call"),taskId:ref,provider:z.enum(["rtk","codegraph"]),operation:z.enum(["status","diff_stat","log","context","impact","callers"]),query:z.string().min(1).max(240).optional()}),
+      obj({...teamField,action:z.literal("provider_call"),taskId:ref,provider:z.enum(["auto","rtk","codegraph"]),operation:z.enum(["status","diff_stat","log","symbol","context","impact","callers"]),query:z.string().min(1).max(240).optional()}),
       obj({...teamField,taskId:ref,action:z.enum(["report","verify","reopen"]),criterionId:ref,note:body}),
       obj({...teamField,taskId:ref,action:z.enum(["report_batch","verify_batch","reopen_batch"]),entries:evidenceBatch}),
       obj({...teamField,taskId:ref,action:z.literal("blocker"),reason:z.string().min(1).max(1000).nullable()}),
@@ -505,7 +510,7 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
       await dashboardAccess(who,args.teamId);
       if(args.action==="join_claim"){
         teams.join(who,args.teamId,args.memberName,args.taskId);
-        return {joined:true,task:await claimTask(who,{teamId:args.teamId,taskId:args.taskId},ctx),workflow};
+        return {joined:true,task:await claimTask(who,{teamId:args.teamId,taskId:args.taskId},ctx),workflow:workflowFor()};
       }
       if(args.action==="submit_bundle")return submitTask(who,args);
       if(args.action==="publish_batch")return teams.publishBatch(who,args.teamId,args.notes,args.batchId);
@@ -521,9 +526,10 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
       if(args.action==="provider_call"){
         const current=teams.active(who);
         if(!current||current.team!==args.teamId||current.id!==args.taskId||current.state!=="claimed")throw new Error("Claim the exact task before using a context provider");
-        const response=await guarded(who,"codex.provider_"+args.provider,{},ctx,async({cwd})=>typedToolResponse(()=>runContextProvider({provider:args.provider,operation:args.operation,query:args.query,cwd,mode:current.mode,authorityExecutor}),{operation:"context_provider"}));
+        const provider=resolveContextProvider(args.provider,args.operation);
+        const response=await guarded(who,"codex.provider_"+provider,{},ctx,async({cwd})=>typedToolResponse(()=>runContextProvider({provider,operation:args.operation,query:args.query,cwd,mode:current.mode,authorityExecutor}),{operation:"context_provider"}));
         if(response.isError)throw Object.assign(new Error(response.structuredContent?.error??"Context provider failed"),{code:response.structuredContent?.errorCode??"CONTEXT_PROVIDER_FAILED",details:response.structuredContent});
-        return response.structuredContent;
+        return {...response.structuredContent,routing:{requestedProvider:args.provider,selectedProvider:provider,revision:providerRouting.revision}};
       }
       if(args.action==="search_batch"){
         const current=teams.active(who);

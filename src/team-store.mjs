@@ -438,15 +438,16 @@ export function openTeamStore(filename, { now = Date.now } = {}) {
     operationSummary(identity,ref) {
       member(identity,ref,true,false);
       const rows=all("SELECT e.body,m.name FROM team_events e JOIN members m ON m.team=e.team AND m.session=e.actor WHERE e.team=? AND e.kind='operation' ORDER BY e.seq DESC LIMIT 1001",ref);
-      const groups=new Map();
+      const groups=new Map(),byTool=new Map();
       for(const row of rows.slice(0,1000)){
         const e=JSON.parse(row.body),key=JSON.stringify([e.taskId,row.name]);
         const g=groups.get(key)??{taskId:e.taskId,agent:row.name,count:0,failed:0,totalDurationMs:0,stageSamples:0,queueMs:0,guardMs:0,executionMs:0};
         g.count++;if(e.outcome==="failed")g.failed++;g.totalDurationMs+=e.durationMs;
         if(e.requestId){g.stageSamples++;g.queueMs+=e.queueMs??0;g.guardMs+=e.guardMs??0;g.executionMs+=e.executionMs??0;}
         groups.set(key,g);
+        const tool=byTool.get(e.tool)??{tool:e.tool,count:0,failed:0,totalDurationMs:0};tool.count++;tool.failed+=Number(e.outcome==="failed");tool.totalDurationMs+=e.durationMs;byTool.set(e.tool,tool);
       }
-      return {scope:"latest 1000 recorded project operations in this team; excludes client/model latency",truncated:rows.length>1000,agents:[...groups.values()]};
+      return {scope:"latest 1000 recorded project operations in this team; excludes client/model latency",truncated:rows.length>1000,agents:[...groups.values()],byTool:[...byTool.values()].sort((a,b)=>a.tool.localeCompare(b.tool))};
     },
     active(identity) {
       const row = query("SELECT tasks.* FROM tasks JOIN teams ON teams.id=tasks.team WHERE teams.scope=? AND owner=? AND (state='claimed' OR (state='submitted' AND mode='write'))", identity.scope,identity.session);
