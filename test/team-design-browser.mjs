@@ -293,12 +293,36 @@ try{
   await page.evaluate(state=>document.getElementById("app").contentWindow.postMessage({jsonrpc:"2.0",method:"ui/notifications/tool-result",params:{structuredContent:state}},"*"),{...snapshot({}),studioHome:true,studioCatalog:store.list(viewer).map(t=>({...t,projectName:"CaseClosed"}))});
   await ui.locator(".studio-workspace").waitFor();
   await ui.getByLabel("Projects, missions and agents").getByText("CaseClosed",{exact:true}).waitFor();
-  await ui.locator(".studio-workspace .wb-list button").filter({hasText:"Morgan"}).click();
+  await ui.locator(".studio-workspace .wb-list button").filter({hasText:"Evidence comparison"}).click();
   await first.getByRole("button",{name:"Session",exact:true}).waitFor();
   await first.getByText(specs[1][1],{exact:true}).waitFor();
   assert.ok(await ui.locator(".wb-tabbar").isVisible());
   await capture("19-native-studio-workspace");
+  // A real host iframe can be only 520–760 CSS pixels wide on a desktop.
+  // Verify geometry, not only screenshot existence or lack of horizontal scroll.
+  for(const width of [1360,820,700,600,520]){
+    await page.setViewportSize({width,height:844});await noOverflow();
+    const shelfBox=await ui.locator(".studio-workspace .wb-shelf").boundingBox(),centerBox=await ui.locator(".studio-workspace .wb-center").boundingBox();
+    assert.ok(shelfBox&&centerBox&&centerBox.x>=shelfBox.x+shelfBox.width-1,"Sidebar must stay left at "+width);
+    assert.ok(Math.abs(centerBox.y-shelfBox.y)<=2,"Workspace must not appear below sidebar at "+width);
+    assert.ok(shelfBox.width<=width*.35+1,"Sidebar must not dominate "+width);
+    assert.ok(centerBox.y<170,"Workspace starts above fold "+width);
+    await capture("studio-layout-"+width);
+  }
+  // Reuse a worker for a second task: one agent group, two distinct tasks.
+  const secondTask=store.addTask(viewer,teamId,{title:"Second Morgan task",brief:"Another task",mode:"readonly"});
+  store.assign(viewer,teamId,secondTask.id,"Morgan");
+  await control("Refresh").click();
+  const group=ui.locator('.studio-agent-group[data-agent-key="agent:Morgan"]');
+  await group.getByRole("button",{name:/Second Morgan task/}).waitFor();
+  assert.equal(await group.count(),1);
+  assert.equal(await group.locator(".studio-agent-tasks button").count(),2);
   await page.setViewportSize({width:390,height:844});await noOverflow();
+  assert.equal(await ui.locator(".studio-workspace .wb-shelf").isVisible(),false);
+  await ui.getByRole("button",{name:"Toggle projects and agents"}).click();
+  await ui.locator(".studio-workspace .wb-shelf").waitFor();
+  await group.getByRole("button",{name:/Evidence comparison/}).click();
+  assert.equal(await ui.locator(".studio-workspace .wb-shelf").isVisible(),false);
   await capture("20-native-studio-compact");
   assert.deepEqual(errors,[]);
   console.log("team-design-browser: ok (four-area navigation, list/board filters, DOM identity, responsive inspector, light/dark screenshots, launch, library, mini view)");

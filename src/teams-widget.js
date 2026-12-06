@@ -14,7 +14,7 @@
   // Correlate requests to this widget instance, not just its local sequence.
   const requestPrefix="teams-"+Array.from(crypto.getRandomValues(new Uint32Array(2)),n=>n.toString(16)).join("-")+"-";
   let threadTaskId=null,threadTeamId=null,threadDraftBusy=false;
-  let studioMode=false,studioCatalog=[],studioSwitching=false;
+  let studioMode=false,studioCatalog=[],studioSwitching=false,studioSidebarOpen=null;
   let nativeMessage=false,launching=false,launchSelection=new Set(),cancelSelection=null,launchNote="",launchRecovery=null,pauseLaunch=false,stopQueueConfirm=false,labBusy=false;
   let libraryData=null,libraryForm=null,libraryBusy=false,libraryError="",libraryProfile=null;
   const reservationStates=new Set(["dispatching","sent","draft","uncertain","joined"]);
@@ -372,6 +372,7 @@
   function wbOpen(id){
     if(!wbTask(id))return;
     if(!wbTabs.includes(id))wbTabs.push(id);
+    if(studioMode&&matchMedia("(max-width:519px)").matches&&workbench){studioSidebarOpen=false;workbench.root.dataset.sidebar="closed";workbench.root.querySelector(".studio-sidebar-toggle")?.setAttribute("aria-expanded","false");}
     if(selected!==id){selected=id;detail=null;gitInfo=null;filePreview=null;form=null;wbSide="overview";}
     paintWorkbench(true);void refresh(true);
   }
@@ -423,7 +424,7 @@
   }
   function wbSession(t,d,secondary){
     const reading=box("wb-reading studio-session");
-    reading.append(muted("Session activity · recorded Rootbound events, not a ChatGPT transcript"));
+    reading.append(muted("Recorded activity · native conversation stays in ChatGPT"));
     const brief=box("studio-prompt",muted("Task from coordinator"),markdown(d.brief));reading.append(brief);
     const taskEvents=events.filter(e=>e.body?.taskId===t.id).slice(-60);
     const journal=box("studio-journal",muted("Recent activity ("+taskEvents.length+" events)"));
@@ -623,7 +624,7 @@
     if(cell.scrollKey!==scrollKey&&cell.scrollKey)wbScroll.set(cell.scrollKey,cell.body.scrollTop);
     if(cell.id!==id){cell.id=id;cell.input.value=wbDrafts.get(id)||"";cell.key=null;}
     const headKey=JSON.stringify([id,t.title,t.owner,t.assignee,t.mode,compactState(t),t.chatLink,t.workspaceAuthorized,data.team.role]);
-    if(cell.headKey!==headKey){cell.headKey=headKey;cell.head.replaceChildren(group(el("h2",t.title),muted([t.owner&&t.owner!==t.title&&!t.owner.startsWith(t.title+" ")?t.owner:t.assignee&&t.assignee!==t.title&&!t.assignee.startsWith(t.title+" ")?t.assignee:null,t.mode==="readonly"?"Read-only task":"Isolated workspace"].filter(Boolean).join(" · "))),box("studio-head-actions",el("span",compactState(t)[0],"status "+compactState(t)[1]),wbChatActions(t)));}
+    if(cell.headKey!==headKey){cell.headKey=headKey;cell.head.replaceChildren(group(el("h2",t.title),muted([t.owner&&t.owner!==t.title&&!t.owner.startsWith(t.title+" ")?(studioMode?studioAgentLabel(t.owner):t.owner):t.assignee&&t.assignee!==t.title&&!t.assignee.startsWith(t.title+" ")?(studioMode?studioAgentLabel(t.assignee):t.assignee):null,t.mode==="readonly"?"Read-only task":"Isolated workspace"].filter(Boolean).join(" · "))),box("studio-head-actions",el("span",compactState(t)[0],"status "+compactState(t)[1]),wbChatActions(t)));}
     if(cell.tabKey!==id+":"+view){cell.tabKey=id+":"+view;cell.tabs.replaceChildren(...[["session","Session"],["result","Result"],["activity","Activity"],["files","Files"],["notes","Notes"]].map(([key,label])=>{const b=btn(label,()=>wbView(id,key),"ghost");b.setAttribute("aria-pressed",String(key===view));return b;}));}
     const relevant=events.filter(e=>e.body?.taskId===id||["message","memory"].includes(e.kind)).map(e=>e.seq);
     const key=JSON.stringify([id,view,d,t.state,t.blocker,t.workspaceAuthorized,t.managed?.integrated,t.operation,t.chatLink,data.team.role,threadTaskId,nativeMessage,relevant,secondary?wbSecondary?.error:null]);
@@ -644,6 +645,8 @@
     }catch(error){notice(error.message);}
     finally{studioSwitching=false;writing=false;connection();schedule();}
   }
+  function studioAgentLabel(name){return String(name||"").replace(/\s*·\s*[a-f0-9]{6,12}$/i,"");}
+  function studioMissionLabel(mission){const name=mission.name||"",project=mission.projectName||"";return project&&name.toLowerCase().startsWith(project.toLowerCase()+" — ")?name.slice(project.length+3):name;}
   function studioMissionTree(){
     const tree=box("studio-mission-tree");
     const groups=new Map();
@@ -658,7 +661,7 @@
       section.append(row(glyph("folder"),el("strong",entries[0].projectName||"Project")));
       for(const mission of entries){
         const active=mission.id===data.team.id;
-        const b=btn(mission.name,()=>switchStudioMission(mission.id),"studio-mission-row");
+        const b=btn(studioMissionLabel(mission),()=>switchStudioMission(mission.id),"studio-mission-row");b.title=mission.name;
         b.setAttribute("aria-current",active?"true":"false");b.disabled=active;
         section.append(b);
       }
@@ -673,13 +676,18 @@
       root.classList.add("studio-workspace");
       shelf.setAttribute("aria-label","Projects, missions and agents");
       search.placeholder="Find an agent or task";
-      shelf.append(box("wb-shelf-heading",el("h3","Projects"),btn("All teams",()=>{$("teams").click();},"ghost")),
-        studioMissionTree(),box("studio-agent-heading",el("h3","Agents"),muted("Current mission")),
-        box("search-wrap",glyph("search"),search),list,
-        box("studio-shelf-footer",btn("Task list",()=>go("overview"),"ghost"),muted("Native Chat · model-free")));
+      shelf.append(box("wb-shelf-heading",el("h3","Projects")),
+        studioMissionTree(),box("studio-agent-heading",el("h3","Agents")),
+        box("search-wrap",glyph("search"),search),list);
     }else shelf.append(box("wb-shelf-heading",el("h3","Tasks"),btn("List view",()=>go("overview"),"ghost")),box("studio-project",muted("CURRENT MISSION"),el("strong",data.team.name)),box("search-wrap",glyph("search"),search),list);
     const split=btn("Split view",()=>{wbSplit=!wbSplit;paintWorkbench(true);},"ghost"),inspect=btn("Details",()=>{wbInspector=!wbInspector;paintWorkbench(true);},"ghost");
-    const actions=box("wb-toolbar",studioMode?box("grow",el("strong","Workspace"),muted("Native Chat")):box("grow"),split,inspect);
+    const sidebarToggle=btn("Projects",()=>{
+      const open=root.dataset.sidebar==="open"||(root.dataset.sidebar==="auto"&&matchMedia("(min-width:520px)").matches);
+      studioSidebarOpen=!open;root.dataset.sidebar=studioSidebarOpen?"open":"closed";sidebarToggle.setAttribute("aria-expanded",String(studioSidebarOpen));
+    },"ghost studio-sidebar-toggle");
+    sidebarToggle.prepend(glyph("list"));sidebarToggle.setAttribute("aria-label","Toggle projects and agents");
+    if(studioMode){root.dataset.sidebar=studioSidebarOpen===null?"auto":studioSidebarOpen?"open":"closed";sidebarToggle.setAttribute("aria-expanded",String(studioSidebarOpen??matchMedia("(min-width:520px)").matches));}
+    const actions=box("wb-toolbar",studioMode?sidebarToggle:box("grow"),...(studioMode?[box("grow")]:[]),split,inspect);
     if(data.team.role==="leader")actions.append(btn("Launch agents",()=>go("invites"),"primary"));
     const first=wbCell(),second=wbCell(true),secondSelect=el("select");secondSelect.setAttribute("aria-label","Comparison workspace");secondSelect.addEventListener("change",()=>{wbSecond=secondSelect.value||null;wbSecondary=null;wbSecondaryRequest=null;paintWorkbench(true);});
     const secondWrap=box("wb-comparison",secondSelect,second.root);editors.append(first.root,secondWrap);center.append(actions,tabbar,editors);
@@ -703,9 +711,30 @@
     for(const t of visible){
       let b=ui.rows.get(t.id);if(!b){b=btn("",()=>wbOpen(t.id),"wb-row");b.append(el("span","","status"),group(el("span","","wb-row-title"),el("span","","wb-row-state")));ui.rows.set(t.id,b);}
       const worker=t.owner||t.assignee||t.launch?.workerName;
-      textOf(b.lastChild.firstChild,studioMode&&worker?worker:t.title);const [label,color]=compactState(t);textOf(b.lastChild.lastChild,studioMode&&worker?t.title+" · "+label:label);b.firstChild.className="status "+color;b.setAttribute("aria-label",t.title+" · "+label);b.setAttribute("aria-pressed",String(t.id===selected));
+      textOf(b.lastChild.firstChild,t.title);const [label,color]=compactState(t);textOf(b.lastChild.lastChild,label);b.title=t.title;b.firstChild.className="status "+color;b.setAttribute("aria-label",t.title+" · "+label);b.setAttribute("aria-pressed",String(t.id===selected));
     }
-    reconcileChildren(ui.list,visible.map(t=>ui.rows.get(t.id)));
+    if(studioMode){
+      const buckets=new Map();
+      for(const task of visible){
+        const owner=task.owner||task.assignee||task.launch?.workerName||null;
+        const key=owner?"agent:"+owner:"unassigned";
+        if(!buckets.has(key))buckets.set(key,{owner,tasks:[]});
+        buckets.get(key).tasks.push(task);
+      }
+      const signature=JSON.stringify([...buckets].map(([key,b])=>[key,b.tasks.map(t=>t.id)]));
+      if(ui.groupSignature!==signature){
+        ui.groupSignature=signature;
+        const sections=[];
+        for(const [key,bucket] of buckets){
+          const section=box("studio-agent-group");section.dataset.agentKey=key;
+          const name=el("span",bucket.owner?studioAgentLabel(bucket.owner):"Unassigned","studio-agent-name");
+          if(bucket.owner)name.title=studioAgentLabel(bucket.owner);
+          section.append(box("studio-agent-label",glyph(bucket.owner?"bot":"list"),name));
+          const children=box("studio-agent-tasks");children.append(...bucket.tasks.map(t=>ui.rows.get(t.id)));section.append(children);sections.push(section);
+        }
+        ui.list.replaceChildren(...sections);
+      }
+    }else reconcileChildren(ui.list,visible.map(t=>ui.rows.get(t.id)));
     const tabKey=JSON.stringify(wbTabs.map(id=>[id,wbTask(id)?.title,compactState(wbTask(id)),id===selected]));
     if(ui.tabKey!==tabKey){ui.tabKey=tabKey;ui.tabbar.replaceChildren(...wbTabs.map(id=>{const t=wbTask(id),open=btn(t.title,()=>wbOpen(id),"ghost"),close=btn("×",()=>wbClose(id),"ghost");open.setAttribute("aria-pressed",String(id===selected));close.setAttribute("aria-label","Close "+t.title);return box("wb-tab",open,close);}));}
     ui.split.setAttribute("aria-pressed",String(wbSplit));ui.inspect.setAttribute("aria-pressed",String(wbInspector));

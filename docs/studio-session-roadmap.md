@@ -31,3 +31,7 @@ Reference: https://github.com/openai/mcp-extensions/blob/main/docs/spec.md
 ## Global Studio workspace
 
 The global `team.status` entrypoint now opens the workspace directly when a team is selected. Its catalog groups authorized teams by actual project; switching to another joined mission rechecks authorization with the dashboard call. Unjoined teams still use the existing explicit resume approval path. The current mission's sidebar identifies assigned agents and tasks; the center retains session activity, result, files and notes, with visible tabs and split comparison. Legacy task management and review remain reachable. This increment does not import native transcripts, add an inference runtime or auto-send to other chats. The real host is still the acceptance target; browser CI exercises the sandbox bridge.
+
+## Responsive Studio acceptance
+
+The desktop layout keeps the project/agent rail left of the editor at 520 CSS pixels and above. Smaller widths default to the editor with an explicit project drawer; opening the drawer does not push the editor below it. Worker groups use the exact member name as the grouping key (only the display label strips the native invitation suffix), and tasks remain individually selectable. No inferred model activity or fake conversation history. Browser tests assert bounding-box placement, editor position and sidebar proportion at 520, 600, 700, 820 and 1360 CSS px, and the compact drawer at 390 px. These checks are structural, not a guarantee of visual parity with Orca; real ChatGPT host feedback remains necessary.
