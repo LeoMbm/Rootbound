@@ -44,7 +44,9 @@
     "test:teams:perf": "node test/team-performance-http.mjs",
     "bench:context-providers": "node scripts/benchmark-context-providers.mjs",
     "smoke:context-capture": "node scripts/smoke-context-capture.mjs",
-    "smoke:structural-providers": "node scripts/smoke-structural-providers.mjs"
+    "smoke:structural-providers": "node scripts/smoke-structural-providers.mjs",
+    "bench:context-routing": "node scripts/benchmark-context-routing.mjs",
+    "test:context-routing": "node test/context-routing-benchmark.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/client": "2.0.0",
