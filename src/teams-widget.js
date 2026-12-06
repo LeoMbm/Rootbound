@@ -602,13 +602,34 @@
     }
     return rows;
   }
-  function studioDiffRows(rows,{truncated=false}={}){
+  function studioDiffRows(rows,{truncated=false,review=null}={}){
     const wrap=box("studio-diff-output");
     if(!rows.length){wrap.append(empty("No text changes in this preview."));return wrap;}
     const shown=rows.slice(0,1800);
     wrap.append(row(el("span",(truncated||shown.length<rows.length?"Visible excerpt":"Text diff"),"muted"),el("span","+"+shown.filter(r=>r.kind==="add").length,"diff-add-count"),el("span","−"+shown.filter(r=>r.kind==="del").length,"diff-del-count")));
     const code=box("studio-diff-code");code.setAttribute("aria-label","Read-only line diff");code.tabIndex=0;
-    for(const r of shown)code.append(box("studio-diff-line diff-"+r.kind,el("span",r.oldNo??"","diff-number"),el("span",r.newNo??"","diff-number"),el("span",r.kind==="add"?"+":r.kind==="del"?"−":"","diff-sign"),el("code",r.text)));
+    const commentable=review?.canSend&&!truncated&&rows.length<=1800;
+    const comments=(review?.instructions||[]).flatMap(m=>{
+      if(!m.text?.startsWith("Diff review "))return [];
+      try{
+        const end=m.text.indexOf("\n"),anchor=JSON.parse(m.text.slice(12,end));
+        return anchor.file===review.file&&anchor.version===review.version?[{anchor,message:m}]:[];
+      }catch{return [];}
+    });
+    for(const r of shown){
+      const side=r.newNo!==null?"proposed":"original",line=r.newNo??r.oldNo;
+      const gutter=box("diff-comment-gutter");
+      if(commentable&&line!==null){
+        const label="Comment on "+side+" line "+line;
+        const b=btn("+",()=>openForm({kind:"mailbox_review",taskId:review.task.id,owner:review.task.owner,file:review.file,side,line,version:review.version,expectedHead:review.head,requestKey:"diff-review-"+Array.from(crypto.getRandomValues(new Uint32Array(4)),n=>n.toString(16).padStart(8,"0")).join(""),summary:"To "+studioAgentLabel(review.task.owner)+" · "+review.file+" · "+side+" line "+line+". Queues an instruction; does not wake the chat."}),"diff-comment-button");
+        b.title=label;b.setAttribute("aria-label",label);gutter.append(b);
+      }
+      code.append(box("studio-diff-line diff-"+r.kind,gutter,el("span",r.oldNo??"","diff-number"),el("span",r.newNo??"","diff-number"),el("span",r.kind==="add"?"+":r.kind==="del"?"−":"","diff-sign"),el("code",r.text)));
+      for(const {message:m} of comments.filter(c=>c.anchor.side===side&&c.anchor.line===line)){
+        const body=m.text.slice(m.text.indexOf("\n")+1).split("\nInspected line: ")[0];
+        code.append(box("diff-review-note",el("strong",m.sender+" → "+m.recipient),el("span",m.status==="acknowledged"?"Acknowledged":m.status==="closed"?"Closed":"Queued","muted"),el("p",body)));
+      }
+    }
     wrap.append(code);
     if(truncated||rows.length>1800)wrap.append(muted("Preview truncated. Counts describe visible lines only."));
     return wrap;
@@ -628,11 +649,11 @@
         if(plan!==gitInfo)throw new Error("Change list changed");
         if(plan.git){
           if(answer.gitFile?.file!==file||answer.gitFile.head!==plan.git.head)throw new Error("File comparison changed");
-          filePreview={file,gitFile:answer.gitFile};
+          filePreview={file,gitFile:answer.gitFile,reviewVersion:answer.reviewVersion};
         }else{
           const entry=plan.files.changes.find(c=>c.file===file);
           if(answer.preview?.file!==file||!entry||JSON.stringify(answer.preview.before)!==JSON.stringify(entry.before)||JSON.stringify(answer.preview.after)!==JSON.stringify(entry.after))throw new Error("File changed; refresh the list");
-          filePreview=answer.preview;
+          filePreview={...answer.preview,reviewVersion:answer.reviewVersion};
         }
       }else if(answer.files||answer.git)gitInfo=answer;
       else throw new Error("No inspectable changes in this workspace");
@@ -668,10 +689,12 @@
     root.append(list);
     if(filePreview&&entries.some(e=>e.file===filePreview.file)){
       root.append(el("h3",filePreview.file,"studio-diff-path"));
-      if(filePreview.gitFile)root.append(studioDiffRows(gitRows(filePreview.gitFile.diff),{truncated:filePreview.gitFile.truncated}));
+      const review={task:t,file:filePreview.file,version:filePreview.reviewVersion,head:filePreview.gitFile?.head,instructions:d.instructions||[],canSend:data.team.role==="leader"&&t.state==="claimed"&&!!t.owner&&!!filePreview.reviewVersion&&!studioDiffBusy};
+      if(data.team.role==="leader"&&t.state!=="claimed")root.append(muted("Line instructions require an active assigned task."));
+      if(filePreview.gitFile)root.append(studioDiffRows(gitRows(filePreview.gitFile.diff),{truncated:filePreview.gitFile.truncated,review}));
       else{
         const rows=snapshotRows(filePreview);
-        if(rows)root.append(studioDiffRows(rows));
+        if(rows)root.append(studioDiffRows(rows,{review}));
         else{
           root.append(muted("Complete text diff unavailable (large, binary, truncated or changed original). Showing available excerpts only."));
           for(const [label,part] of [["Original",filePreview.original],["Proposed",filePreview.proposed]])root.append(el("h3",label),el("pre",part.text??part.unavailable??(part.binary?"Binary file":"Not present"),"scrolltext"));
@@ -918,6 +941,7 @@
     writing=true;clearTimeout(timer);let success=false;
     try{
       const response=await call(name,{teamId:data.team.id,...args});
+      if(args.action==="mailbox_review"&&(response.queued!==true||!response.instructionId))throw new Error("Comment queue receipt missing");
       if(response.id===selected&&Array.isArray(response.criteria))detail=response;
       form=null;notice();success=true;render(true);
     }catch(e){notice("Action failed: "+e.message);throw e;}
@@ -931,9 +955,9 @@
     const config=form,f=el("form",null,"form");let select=null;
     if(config.summary)f.append(el("p",config.summary));
     if(config.options){const l=el("label",config.kind==="message"?"Address to (visible to team)":config.kind==="template"?"Workflow template":"Choose a worker");select=el("select");for(const value of config.options){const o=el("option",value||(config.kind==="message"?"Everyone":"Unassigned"));o.value=value;select.append(o);}l.append(select);f.append(l);}
-    const label=el("label",config.kind==="mailbox_send"?"Instruction":config.kind==="link_chat"?"ChatGPT conversation URL (empty removes link)":config.kind==="blocker"?"Blocker reason":config.kind==="message"?"Team message":config.kind==="template"?"Scope and context for the workflow":config.kind==="exclude_future"?"Relative file or folder to exclude":"Evidence or decision note"),note=el("textarea");
-    note.required=!["assign","integrate","rollback","link_chat"].includes(config.kind);note.maxLength=config.kind==="mailbox_send"?2000:config.kind==="link_chat"?128:config.kind==="blocker"?1000:config.kind==="template"?6000:8000;note.value=config.draftNote??(config.kind==="exclude_future"?config.relative||"":"");note.addEventListener("input",()=>{config.draftNote=note.value;});if(select){if(config.draftChoice!==undefined)select.value=config.draftChoice;select.addEventListener("change",()=>{config.draftChoice=select.value;});}label.append(note);if(!["assign","integrate","rollback"].includes(config.kind))f.append(label);
-    const submit=el("button",config.kind==="review"&&config.accept?"Confirm acceptance":"Confirm","primary");submit.type="button";
+    const label=el("label",config.kind==="mailbox_review"?"Line comment":config.kind==="mailbox_send"?"Instruction":config.kind==="link_chat"?"ChatGPT conversation URL (empty removes link)":config.kind==="blocker"?"Blocker reason":config.kind==="message"?"Team message":config.kind==="template"?"Scope and context for the workflow":config.kind==="exclude_future"?"Relative file or folder to exclude":"Evidence or decision note"),note=el("textarea");
+    note.required=!["assign","integrate","rollback","link_chat"].includes(config.kind);note.maxLength=config.kind==="mailbox_review"?1000:config.kind==="mailbox_send"?2000:config.kind==="link_chat"?128:config.kind==="blocker"?1000:config.kind==="template"?6000:8000;note.value=config.draftNote??(config.kind==="exclude_future"?config.relative||"":"");note.addEventListener("input",()=>{config.draftNote=note.value;});if(select){if(config.draftChoice!==undefined)select.value=config.draftChoice;select.addEventListener("change",()=>{config.draftChoice=select.value;});}label.append(note);if(!["assign","integrate","rollback"].includes(config.kind))f.append(label);
+    const submit=el("button",config.kind==="mailbox_review"?"Queue comment":config.kind==="review"&&config.accept?"Confirm acceptance":"Confirm","primary");submit.type="button";
     f.append(row(submit,btn("Cancel",()=>{form=null;render(true);})));
     const submitAction=async e=>{
       e.preventDefault();
@@ -941,6 +965,7 @@
       submit.disabled=true;
       const args=config.taskId?{taskId:config.taskId}:{},value=note.value.trim();let name;
       switch(config.kind){
+        case "mailbox_review":name="team.control";Object.assign(args,{action:"mailbox_review",memberName:config.owner,file:config.file,side:config.side,line:config.line,version:config.version,...(config.expectedHead?{expectedHead:config.expectedHead}:{}),text:value,requestKey:config.requestKey});break;
         case "mailbox_send":name="team.control";Object.assign(args,{action:"mailbox_send",memberName:config.owner,text:value,requestKey:config.requestKey});break;
         case "link_chat":name="team.control";Object.assign(args,{action:"link_chat",memberName:config.owner,url:value||null,confirmed:true});break;
         case "message":name="team.messages";args.text=value;if(select.value)args.to=select.value;break;

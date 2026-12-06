@@ -4,6 +4,7 @@ import {mkdir,mkdtemp,realpath,writeFile,readFile,rm} from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
 import {openTeamStore} from "../src/team-store.mjs";
+import {reviewVersion,reviewInstruction} from "../src/team-review-anchor.mjs";
 import {provisionFileWorkspace,inspectChangePlan,previewFileChange,applyChangePlan} from "../src/team-file-workspace.mjs";
 const require=createRequire(import.meta.url);
 const {chromium}=require(process.env.ROOTBOUND_PLAYWRIGHT_PATH||"playwright");
@@ -30,7 +31,14 @@ try{
     try{
       assert.equal(args.teamId,teamId);
       if(name==="team.dashboard")return {structuredContent:snapshot(args)};
-      if(name==="team.inspect"&&args.file)return {structuredContent:{id:taskId,preview:await previewFileChange({source,workspace,baseline,relative:args.file})}};
+      if(name==="team.inspect"&&args.file){
+        const preview=await previewFileChange({source,workspace,baseline,relative:args.file});
+        return {structuredContent:{id:taskId,preview,reviewVersion:reviewVersion(preview)}};
+      }
+      if(name==="team.control"&&args.action==="mailbox_review"){
+        const preview=await previewFileChange({source,workspace,baseline,relative:args.file});
+        return {structuredContent:store.sendInstruction(leader,teamId,taskId,args.memberName,reviewInstruction(preview,args),args.requestKey)};
+      }
       if(name==="team.inspect"){
         const plan=await inspectChangePlan({source,workspace,baseline});
         return {structuredContent:{...store.detail(leader,teamId,taskId),files:{...plan,totalChanges:plan.changes.length,truncated:false}}};
@@ -69,8 +77,6 @@ try{
   const criterion=store.detail(worker,teamId,taskId).criteria[0].id;
   store.criterion(worker,teamId,taskId,criterion,"report","Compared sources");
   const plan=await inspectChangePlan({source,workspace,baseline});
-  store.submit(worker,teamId,taskId,"Ready",null,plan.digest);
-  store.criterion(leader,teamId,taskId,criterion,"verify","Checked");
   await ui.getByRole("button",{name:"Refresh",exact:true}).click();
   // Inspect real fixture changes in the central editor before integration.
   await page.evaluate(state=>document.getElementById("app").contentWindow.postMessage({jsonrpc:"2.0",method:"ui/notifications/tool-result",params:{structuredContent:state}},"*"),{...snapshot(),studioHome:true,studioCatalog:[{id:teamId,name:"File research",projectRef:"main",projectName:"Fixture",role:"leader"}]});
@@ -81,6 +87,18 @@ try{
   await ui.getByLabel("Read-only line diff").waitFor();
   assert.match(await ui.locator(".studio-diff-line.diff-del").innerText(),/Original document/);
   assert.match(await ui.locator(".studio-diff-line.diff-add").innerText(),/Proposed document/);
+  await ui.getByRole("button",{name:"Comment on proposed line 1",exact:true}).click();
+  await ui.getByLabel("Line comment",{exact:true}).fill("Clarify this wording");
+  await ui.getByRole("button",{name:"Queue comment",exact:true}).click();
+  await ui.locator(".diff-review-note").getByText("Clarify this wording",{exact:true}).waitFor();
+  const instructions=store.instructions(worker,teamId,taskId);
+  assert.equal(instructions.length,1);
+  assert.match(instructions[0].text,/Clarify this wording/);
+  assert.equal(instructions[0].status,"queued");
+  store.acknowledgeInstruction(worker,teamId,taskId,instructions[0].id);
+  store.submit(worker,teamId,taskId,"Ready",null,plan.digest);
+  store.criterion(leader,teamId,taskId,criterion,"verify","Checked");
+  await ui.getByRole("button",{name:"Refresh",exact:true}).click();
   await ui.getByRole("button",{name:"Review",exact:true}).click();
   await ui.getByRole("button",{name:"Research",exact:true}).click();
   await ui.getByRole("button",{name:"Inspect file changes",exact:true}).click();

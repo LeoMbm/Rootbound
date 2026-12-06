@@ -537,8 +537,13 @@ body[data-studio=true] #more summary{padding:4px 6px;font-size:11px}
 .studio-diff-output{min-width:0}
 .studio-diff-output>.row{font-size:11px;padding:4px 0;justify-content:flex-start;gap:8px}
 .studio-diff-code{border:1px solid var(--line);border-radius:5px;overflow:auto;max-height:480px;min-width:0;font:11px/1.65 ui-monospace,SFMono-Regular,Menlo,monospace;tab-size:4}
-.studio-diff-line{display:grid;grid-template-columns:34px 34px 16px minmax(max-content,1fr);width:max-content;min-width:100%;align-items:baseline}
+.studio-diff-line{display:grid;grid-template-columns:23px 34px 34px 16px minmax(max-content,1fr);width:max-content;min-width:100%;align-items:baseline}
 .studio-diff-line code{white-space:pre;padding-right:12px;font:inherit;color:inherit}
+.diff-comment-gutter{display:flex;align-items:center;justify-content:center;min-height:18px}
+.diff-comment-button{font:inherit;line-height:1;width:18px;height:18px;min-height:0;padding:0;border:1px solid transparent;background:transparent;color:inherit;opacity:.5}
+.studio-diff-line:hover .diff-comment-button,.diff-comment-button:focus-visible{opacity:1;border-color:currentColor}
+.diff-review-note{padding:6px 12px 6px 91px;border-block:1px solid var(--line);white-space:normal;overflow-wrap:anywhere;font:11px/1.5 system-ui,sans-serif}
+.diff-review-note>.muted{margin-left:8px}.diff-review-note p{white-space:pre-wrap;margin:4px 0 0}
 .diff-number{color:var(--muted);text-align:right;padding-right:5px;user-select:none;font-size:10px}
 .diff-sign{user-select:none;text-align:center}
 .diff-add{background:#d9f2df;color:#174e2d}

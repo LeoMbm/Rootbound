@@ -1,5 +1,6 @@
 import path from "node:path";
 import {randomUUID} from "node:crypto";
+import {reviewVersion,reviewInstruction} from "./team-review-anchor.mjs";
 import {performance} from "node:perf_hooks";
 import {searchPageAuthorized} from "./repo-tools.mjs";
 import {providerCatalogue,providerRouting,runContextProvider,resolveContextProvider} from "./team-context-providers.mjs";
@@ -41,6 +42,7 @@ const workflow=Object.freeze({
     mission_status:"teamId; reports ready tasks, review and waiting; no execution",
     link_chat:"teamId, taskId, memberName (current owner), url (user-supplied ChatGPT conversation permalink or null), confirmed:true; navigation only, no send",
     mailbox_send:"Coordinator only: teamId, taskId, memberName (current owner), text, requestKey (stable retry key)",
+    mailbox_review:"Coordinator only: taskId, memberName, file, side, line, version from team.inspect, expectedHead for Git, text, requestKey; validates the inspected diff and queues an instruction",
     mailbox_list:"teamId, taskId; check addressed instructions before starting/resuming work and periodically during work",
     mailbox_ack:"teamId, taskId, instructionId; acknowledge receipt only, not completion; only the addressed current owner",
     performance:"teamId (leader only)",
@@ -525,7 +527,7 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
       return dashboard(who,created.team.id);
     },false,interactiveMeta);
     tool("team.dashboard","Refresh the Teams widget from coordination state only. Does not launch model or authority processes.",obj({...teamField,after:z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),taskId:ref.optional(),known:knownVersions.optional()}),async(who,{teamId,after,taskId,known})=>dashboardDelta(await dashboard(who,teamId,{after:after??null,taskId:taskId??null}),known),true,appMeta);
-    tool("team.inspect","Read task brief, criteria, evidence, blockers and submission. Optionally inspect actual Git changes in the authorized worker workspace. No merge or write.",obj({...teamField,taskId:ref,gitEvidence:z.boolean().default(false),file:z.string().min(1).max(4096).optional(),expectedHead:z.string().regex(/^[0-9a-f]{40,64}$/).optional()}),async(who,{teamId,taskId,gitEvidence,file,expectedHead})=>{
+    async function inspectTaskChanges(who,{teamId,taskId,gitEvidence,file,expectedHead}){
       await dashboardAccess(who,teamId);
       const item=teams.detail(who,teamId,taskId);
       if(item.workspace&&!(await access()).projectRefs.includes(item.workspace))throw new Error("Task workspace is no longer authorized");
@@ -536,7 +538,8 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
       if(item.workspace_kind==="files"&&file){
         if(!managedWorkspaces)throw new Error("Managed workspace service unavailable");
         await project(item.workspace);
-        return {id:item.id,preview:await managedWorkspaces.preview(main,item,file)};
+        const preview=await managedWorkspaces.preview(main,item,file);
+        return {id:item.id,preview,reviewVersion:reviewVersion(preview)};
       }
       if(item.workspace_kind==="files"&&gitEvidence){
         if(!managedWorkspaces)throw new Error("Managed workspace service unavailable");
@@ -559,7 +562,8 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
         const diff=result.stdout.slice(0,24000);
         const current=await dashboardAccess(who,teamId),latest=teams.detail(who,teamId,taskId);
         if(!current.projectRefs.includes(item.workspace)||latest.workspace!==item.workspace||latest.owner!==item.owner||latest.base_sha!==item.base_sha)throw new Error("Task or workspace changed; refresh the change list");
-        return {id:item.id,gitFile:{file,head,diff,truncated:!!result.stdoutTruncated||result.stdout.length>diff.length}};
+        const gitFile={file,head,diff,truncated:!!result.stdoutTruncated||result.stdout.length>diff.length};
+        return {id:item.id,gitFile,reviewVersion:reviewVersion(gitFile)};
       }
       const stats=await git(candidate,"diff","--no-ext-diff","--no-textconv","--stat",item.base_sha,head,"--");
       const diffResult=await authorityExecutor.exec({command:[await resolveGitExecutable(),"--no-optional-locks","diff","--no-ext-diff","--no-textconv","--no-color","--unified=3",item.base_sha,head,"--"],cwd:candidate.root,access:"readOnly",timeoutMs:15000});
@@ -567,7 +571,8 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
       const diff=diffResult.stdout.slice(0,24000);
       const dirty=!!await git(candidate,"status","--porcelain=v1","--untracked-files=all");
       return {...item,git:{head,changedPaths:changedPaths.slice(0,200),totalPaths:changedPaths.length,pathsTruncated:changedPaths.length>200,stats,diff,diffTruncated:!!diffResult.stdoutTruncated||diffResult.stdout.length>diff.length,dirty,committedOnly:true}};
-    },true,interactiveMeta);
+    }
+    tool("team.inspect","Read task brief, criteria, evidence, blockers and submission. Optionally inspect actual Git changes in the authorized worker workspace. No merge or write.",obj({...teamField,taskId:ref,gitEvidence:z.boolean().default(false),file:z.string().min(1).max(4096).optional(),expectedHead:z.string().regex(/^[0-9a-f]{40,64}$/).optional()}),inspectTaskChanges,true,interactiveMeta);
     tool("team.scan","Explicitly inspect authorized team workspaces for potentially overlapping changes or logical/allocated storage. Bounded read-only scan; never performs a merge, copy or cleanup.",obj({...teamField,kind:z.enum(["conflicts","storage"])}),async(who,{teamId,kind})=>{
       const main=await authorizedTeam(who,teamId);
       const snapshot=teams.dashboard(who,teamId);
@@ -616,11 +621,12 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
           incomplete:items.length<tasks.length||items.some(x=>x.error||x.truncated||x.storage?.truncated)||overlaps.length>200,modelTurnStarted:false};
       }finally{scans.delete(teamId);}
     },true,interactiveMeta);
-    tool("team.control","Teams workflow and compatibility actions: request_resume (teamId; requires local CLI approval), resume (teamId, requestId), rename (teamId, name; coordinator only), join_claim (teamId, taskId, memberName, optional launchId for native invitations), search_batch (teamId, taskId, queries), publish_batch (teamId, notes, batchId), submit_bundle (teamId, taskId, result, evidence), performance (teamId), providers (teamId), provider_call (teamId, taskId, provider auto/codegraph/rtk, operation incl. symbol, query?), context_read (teamId, taskId, paths, queries, cursor?). Also mission_plan (objective, tasks with unique key, deps by key, priority, parallelism) on a new empty team; mission_status; mailbox_send (taskId, memberName, text, requestKey), mailbox_list (taskId), mailbox_ack (taskId, instructionId); link_chat (current owner, user-supplied chat URL or null, confirmed); report_batch/verify_batch/reopen_batch, report, verify, reopen, blocker, transfer and exclude_future. No model turn or conversation launch.",z.discriminatedUnion("action",[
+    tool("team.control","Teams workflow and compatibility actions: request_resume (teamId; requires local CLI approval), resume (teamId, requestId), rename (teamId, name; coordinator only), join_claim (teamId, taskId, memberName, optional launchId for native invitations), search_batch (teamId, taskId, queries), publish_batch (teamId, notes, batchId), submit_bundle (teamId, taskId, result, evidence), performance (teamId), providers (teamId), provider_call (teamId, taskId, provider auto/codegraph/rtk, operation incl. symbol, query?), context_read (teamId, taskId, paths, queries, cursor?). Also mission_plan (objective, tasks with unique key, deps by key, priority, parallelism) on a new empty team; mission_status; mailbox_send (taskId, memberName, text, requestKey), mailbox_review (taskId, memberName, file, side, line, version, expectedHead for Git, text, requestKey), mailbox_list (taskId), mailbox_ack (taskId, instructionId); link_chat (current owner, user-supplied chat URL or null, confirmed); report_batch/verify_batch/reopen_batch, report, verify, reopen, blocker, transfer and exclude_future. No model turn or conversation launch.",z.discriminatedUnion("action",[
       obj({...teamField,action:z.literal("mission_plan"),objective:z.string().min(1).max(4000),parallelism:z.number().int().min(1).max(4).default(4),tasks:z.array(missionSpec).min(1).max(16)}),
       obj({...teamField,action:z.literal("mission_status")}),
       obj({...teamField,action:z.literal("thread_resume_prompt"),taskId:ref}),
       obj({...teamField,action:z.literal("mailbox_send"),taskId:ref,memberName:label,text:z.string().min(1).max(2000),requestKey:batchKey}),
+      obj({...teamField,action:z.literal("mailbox_review"),taskId:ref,memberName:label,file:z.string().min(1).max(4096),side:z.enum(["original","proposed"]),line:z.number().int().min(1).max(Number.MAX_SAFE_INTEGER),version:versionHash,expectedHead:z.string().regex(/^[0-9a-f]{40,64}$/).optional(),text:z.string().trim().min(1).max(1000),requestKey:batchKey}),
       obj({...teamField,action:z.literal("mailbox_list"),taskId:ref}),
       obj({...teamField,action:z.literal("mailbox_ack"),taskId:ref,instructionId:ref}),
       obj({...teamField,action:z.literal("link_chat"),taskId:ref,memberName:label,url:z.string().max(128).nullable(),confirmed:z.literal(true)}),
@@ -647,6 +653,16 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
         return {...await dashboard(who,args.teamId),workflow:workflowFor()};
       }
       if(args.action==="mission_status")return {mission:teams.mission(who,args.teamId),modelTurnStarted:false};
+      if(args.action==="mailbox_review"){
+        if(teams.dashboard(who,args.teamId).team.role!=="leader")throw new Error("Only the coordinator can queue a diff review");
+        const item=teams.inspectTask(who,args.teamId,args.taskId);
+        if(item.state!=="claimed"||item.owner!==args.memberName||!item.workspace||item.mode!=="write")throw new Error("Task owner changed or is not active; refresh before sending");
+        const inspected=await inspectTaskChanges(who,{teamId:args.teamId,taskId:args.taskId,gitEvidence:true,file:args.file,expectedHead:args.expectedHead});
+        const text=reviewInstruction(inspected.gitFile??inspected.preview,args);
+        const latestAccess=await dashboardAccess(who,args.teamId),latest=teams.inspectTask(who,args.teamId,args.taskId);
+        if(!latestAccess.projectRefs.includes(item.workspace)||latest.workspace!==item.workspace||latest.base_sha!==item.base_sha||latest.owner!==item.owner||latest.state!=="claimed")throw new Error("Task or workspace changed; refresh before sending");
+        return teams.sendInstruction(who,args.teamId,args.taskId,args.memberName,text,args.requestKey);
+      }
       if(["mailbox_send","mailbox_list","mailbox_ack"].includes(args.action)){
         const item=teams.inspectTask(who,args.teamId,args.taskId);
         if(item.workspace&&!currentAccess.projectRefs.includes(item.workspace)&&teams.managedWorkspaceMeta(item.id)?.status!=="cleaned")throw new Error("Task workspace is no longer authorized");
