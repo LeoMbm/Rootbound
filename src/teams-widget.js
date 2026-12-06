@@ -13,6 +13,7 @@
   const pending=new Map(),active=new Set(["starting","running","stopping"]);
   // Correlate requests to this widget instance, not just its local sequence.
   const requestPrefix="teams-"+Array.from(crypto.getRandomValues(new Uint32Array(2)),n=>n.toString(16)).join("-")+"-";
+  let threadTaskId=null,threadTeamId=null,threadDraftBusy=false;
   let nativeMessage=false,launching=false,launchSelection=new Set(),cancelSelection=null,launchNote="",launchRecovery=null,pauseLaunch=false,stopQueueConfirm=false,labBusy=false;
   let libraryData=null,libraryForm=null,libraryBusy=false,libraryError="",libraryProfile=null;
   const reservationStates=new Set(["dispatching","sent","draft","uncertain","joined"]);
@@ -128,11 +129,17 @@
       payload={...data,...sections,tasks:taskOrder?taskOrder.map(id=>tasks.get(id)).filter(Boolean):[...tasks.values()],versions:payload.versions,events:payload.events,nextCursor:payload.nextCursor,hasMore:payload.hasMore,at:payload.at};
       if(!changes&&!payload.events?.length){data=payload;connection();if(deferredRender)render(false);return;}
     }
-    if(!payload?.team){resetWorkbench();agentQuery="";agentFilter="all";agentUi=null;renderedView=null;renderedTeam=null;data=payload;events=[];cursor=0;selected=null;detail=null;libraryData=null;libraryForm=null;libraryProfile=null;libraryError="";launchSelection.clear();launchRecovery=null;launchNote="";cancelSelection=null;stopQueueConfirm=false;render(true);return;}
+    if(!payload?.team){threadTaskId=null;threadTeamId=null;resetWorkbench();agentQuery="";agentFilter="all";agentUi=null;renderedView=null;renderedTeam=null;data=payload;events=[];cursor=0;selected=null;detail=null;libraryData=null;libraryForm=null;libraryProfile=null;libraryError="";launchSelection.clear();launchRecovery=null;launchNote="";cancelSelection=null;stopQueueConfirm=false;render(true);return;}
     const changed=data?.team?.id!==payload.team.id;
     if(changed){resetWorkbench();}
     if(changed||reset){agentQuery="";agentFilter="all";agentUi=null;renderedView=null;renderedTeam=null;launchSelection.clear();cancelSelection=null;launchNote="";launchRecovery=null;pauseLaunch=false;stopQueueConfirm=false;libraryData=null;libraryForm=null;libraryProfile=null;libraryError="";events=[];cursor=0;selected=null;detail=null;gitInfo=null;filePreview=null;scanInfo=null;performanceInfo=null;form=null;newEvents=0;}
     data={...payload,tasks:payload.tasks||[],members:payload.members||[]};
+    if(changed||reset){
+      threadTaskId=null;threadTeamId=null;
+      const self=data.members.find(m=>m.self);
+      const target=data.tasks.find(t=>t.id===payload.threadTaskId&&t.owner===self?.name&&t.workspaceAuthorized!==false);
+      if(target){threadTaskId=target.id;threadTeamId=data.team.id;selected=target.id;tab="workbench";wbTabs=[target.id];wbViews.set(target.id,"session");}
+    }
     const known=new Set(events.map(e=>e.seq));
     for(const e of payload.events||[])if(!known.has(e.seq)){events.push(e);known.add(e.seq);if(!changed&&!reset&&tab!=="activity"&&["joined","blocked","submitted","transferred","changes_requested","provisioning_failed","provisioning_ready","launch_joined","launch_claimed","launch_uncertain"].includes(e.kind))newEvents++;}
     events.sort((a,b)=>a.seq-b.seq);events=events.slice(-250);cursor=Math.max(cursor,payload.nextCursor||0);
@@ -394,6 +401,20 @@
     controls.append(btn(t.chatLink?.url?"Edit chat link":"Link chat",()=>openForm({kind:"link_chat",taskId:t.id,owner:t.owner,draftNote:t.chatLink?.url||"",summary:"Link the actual ChatGPT conversation for "+t.owner+". Paste its private conversation URL once. A link does not give Rootbound chat history or send permission."}),"ghost"));
     return controls;
   }
+  async function draftThreadResume(t,button){
+    if(threadDraftBusy||!nativeMessage||!ready||threadTaskId!==t.id||threadTeamId!==data?.team?.id)return;
+    const teamId=threadTeamId,taskId=t.id;
+    threadDraftBusy=true;button.disabled=true;
+    try{
+      const answer=await call("team.control",{teamId,taskId,action:"thread_resume_prompt"});
+      if(threadTaskId!==taskId||threadTeamId!==teamId||data?.team?.id!==teamId||!wbAllowed(taskId)||!answer?.prompt)throw new Error("Thread context changed; reopen the panel.");
+      // Explicit editable draft: the user verifies the conversation before Send.
+      const receipt=await request("ui/message",{role:"user",content:[{type:"text",text:answer.prompt}],_meta:{"openai/message":{target:"active",send:false}}});
+      if(receipt?.isError)throw new Error("Host refused the draft");
+      notice("Draft request acknowledged. Verify the active ChatGPT composer and send it yourself. No model turn started by Rootbound.");
+    }catch(error){notice("Draft not confirmed: "+error.message+". Check the composer before retrying.");}
+    finally{threadDraftBusy=false;button.disabled=false;}
+  }
   function wbSession(t,d,secondary){
     const reading=box("wb-reading studio-session");
     reading.append(muted("Session activity · recorded Rootbound events, not a ChatGPT transcript"));
@@ -408,6 +429,11 @@
     if(d.review)reading.append(box("wb-review",muted("Coordinator review"),markdown(d.review)));
     if(d.result)reading.append(box("wb-report",muted("Latest submitted report"),markdown(d.result,{legacy:true})));
     if(t.state==="submitted"&&data.team.role==="leader")reading.append(wbReviewActions(t,d,secondary));
+    if(!secondary&&threadTaskId===t.id&&threadTeamId===data.team.id&&t.owner===data.members.find(m=>m.self)?.name&&t.state==="claimed"){
+      const draft=btn("Prepare resume in this chat",()=>draftThreadResume(t,draft),"primary");
+      draft.disabled=!nativeMessage||!ready||threadDraftBusy;
+      reading.append(box("studio-followup",muted(nativeMessage?"Prepare an editable instruction in this native chat. You confirm the recipient and send.":"This host has not advertised native message support."),draft));
+    }
     if(t.owner&&data.team.role==="leader"&&!secondary&&["claimed","submitted"].includes(t.state)){
       const prompt="Reprends ta tâche Rootbound dans l’équipe "+data.team.name+" ("+data.team.id+"). Tâche "+t.title+" ("+t.id+"). Inspecte la tâche, les instructions du coordinateur et le contexte existant. Ne réclame pas une nouvelle tâche. Respecte les permissions de la tâche.";
       const area=el("textarea");area.readOnly=true;area.rows=3;area.value=prompt;area.setAttribute("aria-label","Resume instruction");
@@ -594,7 +620,7 @@
     if(cell.headKey!==headKey){cell.headKey=headKey;cell.head.replaceChildren(group(el("h2",t.title),muted([t.owner&&t.owner!==t.title&&!t.owner.startsWith(t.title+" ")?t.owner:t.assignee&&t.assignee!==t.title&&!t.assignee.startsWith(t.title+" ")?t.assignee:null,t.mode==="readonly"?"Read-only task":"Isolated workspace"].filter(Boolean).join(" · "))),box("studio-head-actions",el("span",compactState(t)[0],"status "+compactState(t)[1]),wbChatActions(t)));}
     if(cell.tabKey!==id+":"+view){cell.tabKey=id+":"+view;cell.tabs.replaceChildren(...[["session","Session"],["result","Result"],["activity","Activity"],["files","Files"],["notes","Notes"]].map(([key,label])=>{const b=btn(label,()=>wbView(id,key),"ghost");b.setAttribute("aria-pressed",String(key===view));return b;}));}
     const relevant=events.filter(e=>e.body?.taskId===id||["message","memory"].includes(e.kind)).map(e=>e.seq);
-    const key=JSON.stringify([id,view,d,t.state,t.blocker,t.workspaceAuthorized,t.managed?.integrated,t.operation,t.chatLink,data.team.role,relevant,secondary?wbSecondary?.error:null]);
+    const key=JSON.stringify([id,view,d,t.state,t.blocker,t.workspaceAuthorized,t.managed?.integrated,t.operation,t.chatLink,data.team.role,threadTaskId,nativeMessage,relevant,secondary?wbSecondary?.error:null]);
     if(cell.key!==key){const same=cell.scrollKey===scrollKey;const top=same?cell.body.scrollTop:(wbScroll.get(scrollKey)||0);cell.body.replaceChildren(wbReading(t,d,view,secondary));cell.body.scrollTop=top;cell.key=key;cell.scrollKey=scrollKey;}
     if(!wbAllowed(id))cell.input.value="";
     show(cell.composer,wbAllowed(id)&&view==="notes");cell.input.disabled=!wbAllowed(id);cell.send.disabled=!cell.input.value.trim()||cell.sending||writing||!(ready||legacy)||!wbAllowed(id);

@@ -23,3 +23,7 @@ A durable instruction mailbox can store addressed messages and receipts. Deliver
 Reuse the existing local Studio companion (docs/rootbound-studio.md), with current-project authorization checked for every action and explicit user selection and confirmation. No public localhost proxy. Existing team.inspect(gitEvidence) and managed workspace previews remain the source of truth for changes. Preserve all workspace boundaries and acceptance gates.
 
 Reference: https://github.com/openai/mcp-extensions/blob/main/docs/spec.md
+
+## Native entrypoint proof
+
+`team.status` remains the global entrypoint; `team.thread` is the new thread entrypoint. Open it in an already joined native worker chat: the server derives the active task using authenticated session metadata, not client-supplied task ownership. If no active task exists, the panel lists joined authorized teams. Opening does not claim or start a model turn. The Session view can prepare an editable resume message for the current thread only, after server-side ownership and workspace checks. It uses the official `ui/message` active target with `send:false`; the user must verify and submit the draft. No cross-chat delivery or read receipt is claimed. Live host availability of the entrypoint and draft still needs to be tested. The Global panel cannot impersonate a worker. Full mailbox with persistent delivery/read acknowledgments and deep-link routing are subsequent work.

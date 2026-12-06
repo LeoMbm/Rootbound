@@ -56,7 +56,7 @@ const knownVersions=z.object({sections:z.record(z.enum(["team","members","setup"
 const taskSpec=z.object({title:label,brief:body,mode:z.enum(["readonly","write"]),criteria:z.array(z.string().min(1).max(240)).max(24).default([])}).strict();
 const missionKey=z.string().regex(/^[a-zA-Z0-9_-]{1,48}$/);
 const missionSpec=taskSpec.extend({key:missionKey,deps:z.array(missionKey).max(15).default([]),priority:z.number().int().min(0).max(100).default(0)}).strict();
-export const TEAM_TOOL_NAMES=Object.freeze(["team.create","team.join","team.status","team.tasks","team.claim","team.submit","team.review","team.memory","team.messages","team.dashboard","team.control","team.inspect","team.scan","team.integrate","team.performance","team.launch","team.library"]);
+export const TEAM_TOOL_NAMES=Object.freeze(["team.create","team.join","team.status","team.thread","team.tasks","team.claim","team.submit","team.review","team.memory","team.messages","team.dashboard","team.control","team.inspect","team.scan","team.integrate","team.performance","team.launch","team.library"]);
 const uri="ui://rootbound/teams-v2.html";
 const widgetMeta={ui:{resourceUri:uri,visibility:["model","app"]},"openai/outputTemplate":uri};
 const globalWidgetMeta={...widgetMeta,"openai/ui":{entrypoints:[{type:"global"}]}};
@@ -341,7 +341,7 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
       finally{const n=coordinationCalls.get(teamId)-1;if(n)coordinationCalls.set(teamId,n);else coordinationCalls.delete(teamId);}
     }
     function tool(name,description,schema,fn,readOnly=false,meta=null) {
-      server.registerTool(name,{...(name==="team.status"?{title:"Rootbound Teams"}:{}),description,inputSchema:schema,annotations:{readOnlyHint:readOnly,destructiveHint:!readOnly,idempotentHint:false,openWorldHint:false},...(meta?{_meta:meta}:{})},
+      server.registerTool(name,{...(name==="team.status"?{title:"Rootbound Teams"}:name==="team.thread"?{title:"Rootbound session"}:{}),description,inputSchema:schema,annotations:{readOnlyHint:readOnly,destructiveHint:!readOnly,idempotentHint:false,openWorldHint:false},...(meta?{_meta:meta}:{})},
         (args,ctx)=>typedToolResponse(()=>measured(name==="team.dashboard"?"dashboard":name==="team.claim"||name==="team.join"&&args.claimTaskId||name==="team.control"&&args.action==="join_claim"?"provision":name==="team.inspect"&&(args.gitEvidence||args.file)||(["team.scan","team.integrate","team.submit","team.review"].includes(name)||name==="team.control"&&args.action==="submit_bundle")?"execution":"control",async()=>coordinated(await identity(ctx),args,ctx,fn)),{operation:name,compactText:name==="team.dashboard"}));
     }
     const obj=fields=>z.object(fields).strict();
@@ -377,6 +377,21 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
       }
       return {...await dashboard(who,teamId),workflow:workflowFor()};
     },true,globalWidgetMeta);
+    // Opening the thread panel is read-only. Derive the task from authenticated
+    // session membership; a caller cannot supply an arbitrary worker identity.
+    tool("team.thread","Open the Rootbound panel for this native ChatGPT conversation. Finds its active authorized task, or lists joined teams. No claim or model turn.",obj({}),async(who)=>{
+      const current=await access();
+      const joined=teams.list(who).filter(t=>t.role&&current.projectRefs.includes(t.projectRef));
+      const active=teams.active(who);
+      if(active&&joined.some(t=>t.id===active.team)){
+        const snapshot=await dashboard(who,active.team,{taskId:active.id});
+        if(snapshot.detail&&snapshot.tasks.some(t=>t.id===active.id&&t.workspaceAuthorized!==false)){
+          return {...snapshot,threadTaskId:active.id};
+        }
+        return {teams:joined,threadUnavailable:true,modelTurnStarted:false};
+      }
+      return {teams:joined,modelTurnStarted:false};
+    },true,{...widgetMeta,"openai/ui":{entrypoints:[{type:"thread"}]}});
     tool("team.tasks","Leader creates or assigns tasks; owner/leader releases a claimed task without deleting files.",z.discriminatedUnion("action",[
       obj({...teamField,action:z.literal("add"),title:label,brief:body,mode:z.enum(["readonly","write"]),deps:z.array(ref).max(32).default([]),criteria:z.array(z.string().min(1).max(240)).max(24).default([])}),
       obj({...teamField,action:z.literal("release"),taskId:ref,note:body}),
@@ -575,6 +590,7 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
     tool("team.control","Teams workflow and compatibility actions: request_resume (teamId; requires local CLI approval), resume (teamId, requestId), rename (teamId, name; coordinator only), join_claim (teamId, taskId, memberName, optional launchId for native invitations), search_batch (teamId, taskId, queries), publish_batch (teamId, notes, batchId), submit_bundle (teamId, taskId, result, evidence), performance (teamId), providers (teamId), provider_call (teamId, taskId, provider auto/codegraph/rtk, operation incl. symbol, query?), context_read (teamId, taskId, paths, queries, cursor?). Also mission_plan (objective, tasks with unique key, deps by key, priority, parallelism) on a new empty team; mission_status; link_chat (current owner, user-supplied chat URL or null, confirmed); report_batch/verify_batch/reopen_batch, report, verify, reopen, blocker, transfer and exclude_future. No model turn or conversation launch.",z.discriminatedUnion("action",[
       obj({...teamField,action:z.literal("mission_plan"),objective:z.string().min(1).max(4000),parallelism:z.number().int().min(1).max(4).default(4),tasks:z.array(missionSpec).min(1).max(16)}),
       obj({...teamField,action:z.literal("mission_status")}),
+      obj({...teamField,action:z.literal("thread_resume_prompt"),taskId:ref}),
       obj({...teamField,action:z.literal("link_chat"),taskId:ref,memberName:label,url:z.string().max(128).nullable(),confirmed:z.literal(true)}),
       obj({...teamField,action:z.literal("request_resume")}),
       obj({...teamField,action:z.literal("resume"),requestId:ref}),
@@ -599,6 +615,13 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
         return {...await dashboard(who,args.teamId),workflow:workflowFor()};
       }
       if(args.action==="mission_status")return {mission:teams.mission(who,args.teamId),modelTurnStarted:false};
+      if(args.action==="thread_resume_prompt"){
+        const active=teams.active(who);
+        if(!active||active.team!==args.teamId||active.id!==args.taskId||active.state!=="claimed")throw new Error("This conversation does not own the active task");
+        const snapshot=await dashboard(who,args.teamId,{taskId:args.taskId});
+        if(!snapshot.detail||!snapshot.tasks.some(t=>t.id===args.taskId&&t.workspaceAuthorized!==false))throw new Error("Task workspace is no longer authorized");
+        return {prompt:"Resume only your active Rootbound task "+args.taskId+" in team "+args.teamId+". Inspect the task, coordinator review and addressed team messages. Follow the existing permissions and report your progress. If ownership has changed, stop without acting. Do not claim another task.",modelTurnStarted:false};
+      }
       if(args.action==="link_chat"){
         teams.assertLeader(who,args.teamId);
         const item=teams.inspectTask(who,args.teamId,args.taskId);
