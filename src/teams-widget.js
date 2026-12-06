@@ -25,6 +25,7 @@
   let workbench=null,wbTabs=[],wbDrafts=new Map(),wbViews=new Map(),wbScroll=new Map(),wbSplit=false,wbInspector=false,wbSide="overview",wbQuery="",wbSecond=null,wbSecondary=null,wbSecondaryRequest=null,wbEpoch=0;
   const iconPaths={
     folder:"M3 7V5h6l2 2h10v13H3z",
+    file:"M6 3h8l4 4v14H6z M14 3v5h5",
     agents:"M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2 M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8 M22 21v-2a4 4 0 0 0-3-3.87 M16 3.13a4 4 0 0 1 0 7.75",
     inbox:"M4 4h16l2 11v5H2v-5L4 4 M2 15h6l2 3h4l2-3h6",
     review:"M9 12l2 2 4-4 M5 3h14v18H5z M8 17h8",
@@ -625,9 +626,10 @@
     const wrap=box("studio-diff-output");
     if(!rows.length){wrap.append(empty("No text changes in this preview."));return wrap;}
     const shown=rows.slice(0,1800);
-    wrap.append(row(el("span",(truncated||shown.length<rows.length?"Visible excerpt":"Text diff"),"muted"),el("span","+"+shown.filter(r=>r.kind==="add").length,"diff-add-count"),el("span","−"+shown.filter(r=>r.kind==="del").length,"diff-del-count")));
+    const summary=box("studio-diff-summary",el("span",truncated||shown.length<rows.length?"Excerpt":"Text diff","muted"),el("span","+"+shown.filter(r=>r.kind==="add").length,"diff-add-count"),el("span","−"+shown.filter(r=>r.kind==="del").length,"diff-del-count"));
+    summary.setAttribute("aria-label","Visible diff line counts");
     const toolbar=box("studio-diff-toolbar");
-    const layouts=box("studio-diff-layout");
+    const layouts=box("studio-diff-layout");layouts.setAttribute("role","group");layouts.setAttribute("aria-label","Diff layout");
     for(const [layout,label] of [["unified","Unified"],["split","Split"]]){
       const b=btn(label,()=>{studioDiffLayout=layout;paintWorkbench(true);},"ghost");
       b.setAttribute("aria-pressed",String(studioDiffLayout===layout));layouts.append(b);
@@ -684,7 +686,7 @@
       }
     }
     let current=-1;
-    const position=el("span",changes.length?"0 / "+changes.length:"0 changes","muted");
+    const position=el("span",changes.length?changes.length+(changes.length===1?" change":" changes"):"0 changes","muted");
     position.setAttribute("aria-live","polite");
     function navigate(step){
       if(!changes.length)return;
@@ -702,7 +704,8 @@
     code.addEventListener("keydown",event=>{
       if(event.key==="F7"){event.preventDefault();navigate(event.shiftKey?-1:1);}
     });
-    toolbar.append(layouts,box("studio-diff-navigation",position,prev,next));wrap.append(toolbar);
+    const navigation=box("studio-diff-navigation",position,prev,next);navigation.setAttribute("role","group");navigation.setAttribute("aria-label","Change navigation");
+    toolbar.append(summary,layouts,navigation);wrap.append(toolbar);
     wrap.append(code);
     if(truncated||rows.length>1800)wrap.append(muted("Preview truncated. Counts describe visible lines only."));
     return wrap;
@@ -752,27 +755,30 @@
     const isGit=t.workspace_kind!=="files"&&!info?.files;
     const live=isGit&&(info?.git?!!info.git.workingTree:studioDiffMode??(t.state==="claimed"));
     const refresh=btn(info?"Refresh changes":"Load changes",()=>loadStudioDiff(t,null,live,true),"ghost");refresh.disabled=studioDiffBusy;
-    root.append(row(group(el("h3",isGit?(live?"Live changes":"Committed changes"):"Snapshot changes"),muted("Read-only comparison")),refresh));
+    root.append(box("studio-changes-header",group(el("h3",isGit?(live?"Live changes":"Committed changes"):"Snapshot changes"),muted("Read-only comparison")),refresh));
     if(isGit){
-      const modes=box("studio-change-modes");
+      const modes=box("studio-change-modes");modes.setAttribute("role","group");modes.setAttribute("aria-label","Comparison source");
+      const controls=box("studio-change-controls",modes);
       for(const [mode,label] of [[true,"Working tree"],[false,"Commits"]]){
         const b=btn(label,()=>{studioLiveAuto=false;void loadStudioDiff(t,null,mode,true);},"ghost");
         b.setAttribute("aria-pressed",String(live===mode));b.disabled=studioDiffBusy;modes.append(b);
       }
       if(live&&t.state==="claimed"){
         const b=btn(studioLiveAuto?"Auto refresh on":"Auto refresh off",()=>{studioLiveAuto=!studioLiveAuto;paintWorkbench(true);if(studioLiveAuto&&!form)void loadStudioDiff(t,null,true,true);},"ghost");
-        b.setAttribute("aria-label","Auto refresh changes");b.setAttribute("aria-pressed",String(studioLiveAuto));b.disabled=studioDiffBusy;modes.append(b);
+        b.classList.add("studio-auto-refresh");b.setAttribute("aria-label","Auto refresh changes");b.setAttribute("aria-pressed",String(studioLiveAuto));b.disabled=studioDiffBusy;controls.append(b);
       }
-      root.append(modes);
-      if(studioDiffAt&&info)root.append(muted("Last inspected "+time(studioDiffAt)+(studioLiveAuto?" · refresh approximately every 10 seconds while visible":"")));
+      root.append(controls);
     }
-    if(studioDiffBusy)root.append(muted("Inspecting workspace…"));
+    if(studioDiffBusy){const status=muted("Inspecting workspace…");status.setAttribute("role","status");root.append(status);}
     if(studioDiffError)root.append(el("p",studioDiffError,"amber"));
     if(!info)return root;
     const list=box("studio-change-list"),entries=info.files?info.files.changes:info.git.entries??info.git.changedPaths.map(file=>({file,kind:info.git.untrackedPaths?.includes(file)?"added":null}));
-    root.append(muted((info.files?.totalChanges??info.git?.totalPaths??entries.length)+" changed files"));
+    const total=info.files?.totalChanges??info.git?.totalPaths??entries.length;
+    const context=box("studio-change-context");
     if(info.git){
-      root.append(muted(info.git.workingTree?"Task base → current checkout · includes uncommitted changes":"Base → committed HEAD "+info.git.head.slice(0,12)));
+      context.append(muted(info.git.workingTree?"Includes uncommitted changes":"Committed HEAD "+info.git.head.slice(0,12)));
+      if(studioDiffAt)context.append(muted("Last inspected "+time(studioDiffAt)+(studioLiveAuto?" · auto refresh ~10s while visible":"")));
+      root.append(context);
       if(!info.git.workingTree&&info.git.dirty)root.append(el("p","Uncommitted changes exist and are not included.","amber"));
     }
     if(info.files?.conflicts?.length)root.append(el("p","Original changed: "+info.files.conflicts.join(", "),"amber"));
@@ -780,26 +786,28 @@
     for(const entry of entries){
       const parts=entry.file.split("/"),name=parts.pop(),parent=parts.join("/");
       const b=btn("",()=>loadStudioDiff(t,entry.file,!!info.git?.workingTree),"studio-change-row");
-      b.append(el("span",entry.kind==="added"?"A":entry.kind==="deleted"?"D":entry.kind==="modified"?"M":entry.kind==="conflict"?"!":"", "diff-file-status "+(entry.kind||"")),group(el("strong",name),...(parent?[muted(parent)]:[])));
+      b.append(glyph("file"),box("studio-change-name",el("strong",name),...(parent?[el("span",parent,"muted")]:[])),el("span",entry.kind==="added"?"A":entry.kind==="deleted"?"D":entry.kind==="modified"?"M":entry.kind==="conflict"?"!":"", "diff-file-status "+(entry.kind||"")));
       b.setAttribute("aria-label","View diff for "+entry.file);b.setAttribute("aria-pressed",String(filePreview?.file===entry.file));b.title=entry.file;b.disabled=studioDiffBusy;
       list.append(b);
     }
     if(!entries.length)list.append(empty("No changes detected."));
-    root.append(list);
+    const browser=box("studio-change-browser",box("studio-change-browser-head",el("h3","Files changed"),el("span",total,"muted")),list);browser.setAttribute("role","region");browser.setAttribute("aria-label","Changed files");
+    const pane=box("studio-diff-pane");pane.setAttribute("role","region");pane.setAttribute("aria-label","File comparison");
+    root.append(box("studio-change-workspace",browser,pane));
     if(filePreview&&entries.some(e=>e.file===filePreview.file)){
-      root.append(el("h3",filePreview.file,"studio-diff-path"));
+      pane.append(box("studio-diff-file-heading",glyph("file"),el("h3",filePreview.file,"studio-diff-path")));
       const review={task:t,file:filePreview.file,version:filePreview.reviewVersion,head:filePreview.gitFile?.head,workingTree:filePreview.gitFile?.workingTree,instructions:d.instructions||[],canSend:data.team.role==="leader"&&t.state==="claimed"&&!!t.owner&&!!filePreview.reviewVersion&&!studioDiffBusy};
-      if(data.team.role==="leader"&&t.state!=="claimed")root.append(muted("Line instructions require an active assigned task."));
-      if(filePreview.gitFile)root.append(studioDiffRows(gitRows(filePreview.gitFile.diff),{truncated:filePreview.gitFile.truncated,review}));
+      if(data.team.role==="leader"&&t.state!=="claimed")pane.append(muted("Line instructions require an active assigned task."));
+      if(filePreview.gitFile)pane.append(studioDiffRows(gitRows(filePreview.gitFile.diff),{truncated:filePreview.gitFile.truncated,review}));
       else{
         const rows=snapshotRows(filePreview);
-        if(rows)root.append(studioDiffRows(rows,{review}));
+        if(rows)pane.append(studioDiffRows(rows,{review}));
         else{
-          root.append(muted("Complete text diff unavailable (large, binary, truncated or changed original). Showing available excerpts only."));
-          for(const [label,part] of [["Original",filePreview.original],["Proposed",filePreview.proposed]])root.append(el("h3",label),el("pre",part.text??part.unavailable??(part.binary?"Binary file":"Not present"),"scrolltext"));
+          pane.append(muted("Complete text diff unavailable (large, binary, truncated or changed original). Showing available excerpts only."));
+          for(const [label,part] of [["Original",filePreview.original],["Proposed",filePreview.proposed]])pane.append(el("h3",label),el("pre",part.text??part.unavailable??(part.binary?"Binary file":"Not present"),"scrolltext"));
         }
       }
-    }
+    }else if(entries.length){pane.append(box("studio-diff-empty",el("strong",studioDiffBusy?"Loading comparison…":"Select a file"),muted(studioDiffBusy?"":"Choose a changed file to review its diff.")));}
     if(info.files)root.append(btn("Review integration",()=>{wbInspector=true;wbSide="changes";paintWorkbench(true);},"ghost"));
     return root;
   }
