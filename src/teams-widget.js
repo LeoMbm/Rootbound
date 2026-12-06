@@ -679,7 +679,7 @@
     if(t.mode==="readonly"||!t.workspace||t.managed?.status==="cleaned"){root.append(empty("No isolated editable workspace to inspect."));return root;}
     const info=gitInfo?.id===t.id?gitInfo:null;
     const isGit=t.workspace_kind!=="files"&&!info?.files;
-    const live=isGit&&(studioDiffMode??(t.state==="claimed"));
+    const live=isGit&&(info?.git?!!info.git.workingTree:studioDiffMode??(t.state==="claimed"));
     const refresh=btn(info?"Refresh changes":"Load changes",()=>loadStudioDiff(t,null,live,true),"ghost");refresh.disabled=studioDiffBusy;
     root.append(row(group(el("h3",isGit?(live?"Live changes":"Committed changes"):"Snapshot changes"),muted("Read-only comparison")),refresh));
     if(isGit){
@@ -698,7 +698,7 @@
     if(studioDiffBusy)root.append(muted("Inspecting workspace…"));
     if(studioDiffError)root.append(el("p",studioDiffError,"amber"));
     if(!info)return root;
-    const list=box("studio-change-list"),entries=info.files?info.files.changes:info.git.changedPaths.map(file=>({file,kind:info.git.untrackedPaths?.includes(file)?"added":null}));
+    const list=box("studio-change-list"),entries=info.files?info.files.changes:info.git.entries??info.git.changedPaths.map(file=>({file,kind:info.git.untrackedPaths?.includes(file)?"added":null}));
     root.append(muted((info.files?.totalChanges??info.git?.totalPaths??entries.length)+" changed files"));
     if(info.git){
       root.append(muted(info.git.workingTree?"Task base → current checkout · includes uncommitted changes":"Base → committed HEAD "+info.git.head.slice(0,12)));
@@ -708,8 +708,8 @@
     if(info.files?.truncated||info.git?.pathsTruncated)root.append(muted("File list truncated at 200 entries."));
     for(const entry of entries){
       const parts=entry.file.split("/"),name=parts.pop(),parent=parts.join("/");
-      const b=btn("",()=>loadStudioDiff(t,entry.file),"studio-change-row");
-      b.append(el("span",entry.kind==="added"?"A":entry.kind==="deleted"?"D":entry.kind==="modified"?"M":"", "diff-file-status "+(entry.kind||"")),group(el("strong",name),...(parent?[muted(parent)]:[])));
+      const b=btn("",()=>loadStudioDiff(t,entry.file,!!info.git?.workingTree),"studio-change-row");
+      b.append(el("span",entry.kind==="added"?"A":entry.kind==="deleted"?"D":entry.kind==="modified"?"M":entry.kind==="conflict"?"!":"", "diff-file-status "+(entry.kind||"")),group(el("strong",name),...(parent?[muted(parent)]:[])));
       b.setAttribute("aria-label","View diff for "+entry.file);b.setAttribute("aria-pressed",String(filePreview?.file===entry.file));b.title=entry.file;b.disabled=studioDiffBusy;
       list.append(b);
     }

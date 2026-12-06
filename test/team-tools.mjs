@@ -80,6 +80,8 @@ try{
   assert.equal(liveList.git.workingTree,true);
   assert.deepEqual([...liveList.git.changedPaths].sort(),[".gitignore","a.txt","new.txt"]);
   assert.ok(liveList.git.untrackedPaths.includes("new.txt"));
+  assert.equal(liveList.git.entries.find(e=>e.file==="a.txt").kind,"modified");
+  assert.equal(liveList.git.entries.find(e=>e.file==="new.txt").kind,"added");
   const oldList=await ok("leader","team.inspect",{teamId,taskId,gitEvidence:true});
   assert.deepEqual(oldList.git.changedPaths,[]);
   const liveFileArgs={teamId,taskId,file:"a.txt",gitEvidence:true,workingTree:true,expectedHead:liveList.git.head};

@@ -557,8 +557,12 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
       // In working-tree mode compare the task base to the current checkout, not
       // just HEAD. Keep ignored files out and never mutate the index.
       const compare=workingTree?[item.base_sha]:[item.base_sha,head];
-      const changed=await gitRaw(candidate,"diff","--no-renames","--no-ext-diff","--no-textconv","--ignore-submodules=dirty","--name-only","-z",...compare,"--");
-      const tracked=changed.split("\0").filter(Boolean);
+      const changed=await gitRaw(candidate,"diff","--no-renames","--no-ext-diff","--no-textconv","--ignore-submodules=dirty","--name-status","-z",...compare,"--");
+      const records=changed.split("\0");if(records.at(-1)==="")records.pop();
+      if(records.length%2)throw new Error("Incomplete Git change list");
+      const trackedStatus=new Map();
+      for(let i=0;i<records.length;i+=2)trackedStatus.set(records[i+1],records[i]);
+      const tracked=[...trackedStatus.keys()];
       const untracked=workingTree?(await gitRaw(candidate,"ls-files","--others","--exclude-standard","-z","--")).split("\0").filter(Boolean):[];
       const changedPaths=[...new Set([...tracked,...untracked])];
       async function recheck(){
@@ -588,7 +592,7 @@ export function createTeamsRuntime({teams,store,projectAccessProvider,authorityE
       }
       if(workingTree){
         await recheck();
-        return {...item,git:{head,changedPaths:changedPaths.slice(0,200),totalPaths:changedPaths.length,pathsTruncated:changedPaths.length>200,untrackedPaths:changedPaths.slice(0,200).filter(p=>untracked.includes(p)),workingTree:true,committedOnly:false}};
+        return {...item,git:{head,changedPaths:changedPaths.slice(0,200),totalPaths:changedPaths.length,pathsTruncated:changedPaths.length>200,untrackedPaths:changedPaths.slice(0,200).filter(p=>untracked.includes(p)),entries:changedPaths.slice(0,200).map(file=>({file,kind:untracked.includes(file)&&trackedStatus.has(file)?"conflict":untracked.includes(file)?"added":({A:"added",D:"deleted",M:"modified",T:"modified",U:"conflict"})[trackedStatus.get(file)]??"modified"})),workingTree:true,committedOnly:false}};
       }
       const stats=await git(candidate,"diff","--no-ext-diff","--no-textconv","--stat",item.base_sha,head,"--");
       const diffResult=await authorityExecutor.exec({command:[await resolveGitExecutable(),"--no-optional-locks","diff","--no-ext-diff","--no-textconv","--no-color","--unified=3",item.base_sha,head,"--"],cwd:candidate.root,access:"readOnly",timeoutMs:15000});

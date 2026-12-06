@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import {createRequire} from "node:module";
+import {execFileSync} from "node:child_process";
 import {mkdir,mkdtemp,realpath,writeFile,readFile,rm} from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
@@ -19,7 +20,15 @@ try{
   await mkdir(source);await writeFile(path.join(source,"a.md"),"Original document");
   const baseline=(await provisionFileWorkspace({source,destination:workspace,allowCopy:true,clone:async()=>{throw new Error("copy fixture");}})).baseline;
   const team=store.create(leader,{name:"File research",projectRef:"main",memberName:"Lead",tasks:[{title:"Research",brief:"Edit a.md",mode:"write",criteria:["Check content"]}]}),teamId=team.team.id,taskId=team.tasks[0].id;
-  let integrated=false;
+  let integrated=false,liveTaskId=null,liveCalls=0;
+  const gitRoot=path.join(temp,"git-worker");
+  const git=(...args)=>execFileSync("git",args,{cwd:gitRoot,stdio:["ignore","pipe","pipe"]}).toString();
+  let gitBase=null;
+  const liveComparison=(file,workingTree)=>{
+    const head=git("rev-parse","HEAD").trim();
+    const diff=git("diff","--no-color",gitBase,...(workingTree?[]:[head]),"--",file);
+    return {file,head,diff,truncated:false,...(workingTree?{workingTree:true}:{})};
+  };
   const snapshot=(args={})=>{
     const value=store.dashboard(leader,teamId,args);
     return {...value,setup:{automatic:true},tasks:value.tasks.map(t=>({...t,workspaceAuthorized:true,managed:t.workspace?{mode:"copy",status:"ready",integrated}:null}))};
@@ -31,6 +40,22 @@ try{
     try{
       assert.equal(args.teamId,teamId);
       if(name==="team.dashboard")return {structuredContent:snapshot(args)};
+      if(liveTaskId&&args.taskId===liveTaskId&&name==="team.inspect"){
+        const head=git("rev-parse","HEAD").trim(),workingTree=!!args.workingTree;
+        if(args.file){
+          assert.equal(args.expectedHead,head);
+          const gitFile=liveComparison(args.file,workingTree);
+          return {structuredContent:{id:liveTaskId,gitFile,reviewVersion:reviewVersion(gitFile)}};
+        }
+        liveCalls++;
+        const changedPaths=git("diff","--name-only",gitBase,...(workingTree?[]:[head]),"--").trim().split("\n").filter(Boolean);
+        return {structuredContent:{...store.detail(leader,teamId,liveTaskId),git:{head,changedPaths,totalPaths:changedPaths.length,workingTree,committedOnly:!workingTree,dirty:true,entries:changedPaths.map(file=>({file,kind:"modified"}))}}};
+      }
+      if(liveTaskId&&args.taskId===liveTaskId&&name==="team.control"&&args.action==="mailbox_review"){
+        assert.equal(args.workingTree,true);
+        const comparison=liveComparison(args.file,true);
+        return {structuredContent:store.sendInstruction(leader,teamId,liveTaskId,args.memberName,reviewInstruction(comparison,args),args.requestKey)};
+      }
       if(name==="team.inspect"&&args.file){
         const preview=await previewFileChange({source,workspace,baseline,relative:args.file});
         return {structuredContent:{id:taskId,preview,reviewVersion:reviewVersion(preview)}};
@@ -119,6 +144,38 @@ try{
   await ui.getByRole("button",{name:"Confirm acceptance",exact:true}).click();
   await ui.getByText("Nothing to review.",{exact:true}).waitFor();
   assert.equal(store.detail(leader,teamId,taskId).state,"accepted");
+  // Exercise the new Git editor against actual working tree and commit bytes.
+  await mkdir(gitRoot);git("init");git("config","user.email","fixture@example.invalid");git("config","user.name","Fixture");
+  await writeFile(path.join(gitRoot,"live.js"),"const value = 0;\n");git("add",".");git("commit","-m","base");gitBase=git("rev-parse","HEAD").trim();
+  await writeFile(path.join(gitRoot,"live.js"),"const value = 1;\n");
+  liveTaskId=store.addTask(leader,teamId,{title:"Live Git",brief:"Edit live.js",mode:"write",criteria:[]}).id;
+  store.claim(worker,teamId,liveTaskId,"git-worker",{workspaceKind:"git",baseSha:gitBase,branch:"rootbound-teams/test/live"});
+  await page.evaluate(state=>document.getElementById("app").contentWindow.postMessage({jsonrpc:"2.0",method:"ui/notifications/tool-result",params:{structuredContent:state}},"*"),{...snapshot(),studioHome:true,studioCatalog:[{id:teamId,name:"File research",projectRef:"main",projectName:"Fixture",role:"leader"}]});
+  await ui.locator(".studio-workspace").waitFor();
+  await ui.locator(".wb-list button").filter({hasText:"Live Git"}).click();
+  const first=ui.locator(".wb-editors > .wb-cell");
+  await first.getByRole("button",{name:"Changes",exact:true}).click();
+  await first.getByRole("button",{name:"Load changes",exact:true}).click();
+  await first.getByRole("button",{name:"View diff for live.js",exact:true}).click();
+  await first.locator(".diff-add").getByText("const value = 1;",{exact:true}).waitFor();
+  await first.getByRole("button",{name:"Comment on proposed line 1",exact:true}).click();
+  await ui.getByLabel("Line comment",{exact:true}).fill("Review live");
+  await ui.getByRole("button",{name:"Queue comment",exact:true}).click();
+  await first.locator(".diff-review-note").getByText("Review live",{exact:true}).waitFor();
+  await first.getByRole("button",{name:"Commits",exact:true}).click();
+  await first.getByText("No changes detected.",{exact:true}).waitFor();
+  await first.getByRole("button",{name:"Working tree",exact:true}).click();
+  await first.getByRole("button",{name:"View diff for live.js",exact:true}).click();
+  await first.locator(".diff-add").getByText("const value = 1;",{exact:true}).waitFor();
+  await writeFile(path.join(gitRoot,"live.js"),"const value = 2;\n");
+  await first.getByRole("button",{name:"Auto refresh changes",exact:true}).click();
+  await first.locator(".diff-add").getByText("const value = 2;",{exact:true}).waitFor();
+  assert.equal(await first.locator(".diff-review-note").count(),0);
+  const oldCalls=liveCalls;
+  await writeFile(path.join(gitRoot,"live.js"),"const value = 3;\n");
+  await first.locator(".diff-add").getByText("const value = 3;",{exact:true}).waitFor({timeout:30000});
+  assert.ok(liveCalls>oldCalls);
+  await first.getByRole("button",{name:"Auto refresh changes",exact:true}).click();
   assert.deepEqual(errors,[]);
   console.log("team-managed-widget-browser: ok");
 }finally{await browser?.close();store.close();await rm(temp,{recursive:true,force:true});}
