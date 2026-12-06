@@ -604,12 +604,36 @@
     }
     return rows;
   }
+  // Pair adjacent deletions/additions without changing either source line number.
+  // Context and hunk boundaries always flush the current change block.
+  let studioDiffLayout="unified";
+  function splitDiffRows(rows){
+    const paired=[];let before=[],after=[];
+    const flush=()=>{
+      for(let i=0;i<Math.max(before.length,after.length);i++)
+        paired.push({left:before[i]??null,right:after[i]??null,changed:true});
+      before=[];after=[];
+    };
+    for(const r of rows){
+      if(r.kind==="del")before.push(r);
+      else if(r.kind==="add")after.push(r);
+      else{flush();paired.push(r.kind==="meta"?{meta:r}:{left:r,right:r,changed:false});}
+    }
+    flush();return paired;
+  }
   function studioDiffRows(rows,{truncated=false,review=null}={}){
     const wrap=box("studio-diff-output");
     if(!rows.length){wrap.append(empty("No text changes in this preview."));return wrap;}
     const shown=rows.slice(0,1800);
     wrap.append(row(el("span",(truncated||shown.length<rows.length?"Visible excerpt":"Text diff"),"muted"),el("span","+"+shown.filter(r=>r.kind==="add").length,"diff-add-count"),el("span","−"+shown.filter(r=>r.kind==="del").length,"diff-del-count")));
-    const code=box("studio-diff-code");code.setAttribute("aria-label","Read-only line diff");code.tabIndex=0;
+    const toolbar=box("studio-diff-toolbar");
+    const layouts=box("studio-diff-layout");
+    for(const [layout,label] of [["unified","Unified"],["split","Split"]]){
+      const b=btn(label,()=>{studioDiffLayout=layout;paintWorkbench(true);},"ghost");
+      b.setAttribute("aria-pressed",String(studioDiffLayout===layout));layouts.append(b);
+    }
+    const split=studioDiffLayout==="split";
+    const code=box("studio-diff-code"+(split?" studio-diff-split":""));code.setAttribute("aria-label","Read-only line diff");code.tabIndex=0;
     const commentable=review?.canSend&&!truncated&&rows.length<=1800;
     const comments=(review?.instructions||[]).flatMap(m=>{
       if(!m.text?.startsWith("Diff review "))return [];
@@ -618,20 +642,67 @@
         return anchor.file===review.file&&anchor.version===review.version?[{anchor,message:m}]:[];
       }catch{return [];}
     });
-    for(const r of shown){
-      const side=r.newNo!==null?"proposed":"original",line=r.newNo??r.oldNo;
+    function gutterFor(side,line){
       const gutter=box("diff-comment-gutter");
       if(commentable&&line!==null){
         const label="Comment on "+side+" line "+line;
         const b=btn("+",()=>openForm({kind:"mailbox_review",taskId:review.task.id,owner:review.task.owner,file:review.file,side,line,version:review.version,expectedHead:review.head,workingTree:review.workingTree,requestKey:"diff-review-"+Array.from(crypto.getRandomValues(new Uint32Array(4)),n=>n.toString(16).padStart(8,"0")).join(""),summary:"To "+studioAgentLabel(review.task.owner)+" · "+review.file+" · "+side+" line "+line+". Queues an instruction; does not wake the chat."}),"diff-comment-button");
         b.title=label;b.setAttribute("aria-label",label);gutter.append(b);
       }
-      code.append(box("studio-diff-line diff-"+r.kind,gutter,el("span",r.oldNo??"","diff-number"),el("span",r.newNo??"","diff-number"),el("span",r.kind==="add"?"+":r.kind==="del"?"−":"","diff-sign"),el("code",r.text)));
-      for(const {message:m} of comments.filter(c=>c.anchor.side===side&&c.anchor.line===line)){
+      return gutter;
+    }
+    function notesFor(side,line){
+      if(line===null)return [];
+      return comments.filter(c=>c.anchor.side===side&&c.anchor.line===line).map(({message:m})=>{
         const body=m.text.slice(m.text.indexOf("\n")+1).split("\nInspected line: ")[0];
-        code.append(box("diff-review-note",el("strong",m.sender+" → "+m.recipient),el("span",m.status==="acknowledged"?"Acknowledged":m.status==="closed"?"Closed":"Queued","muted"),el("p",body)));
+        return box("diff-review-note",el("strong",m.sender+" → "+m.recipient),el("span",m.status==="acknowledged"?"Acknowledged":m.status==="closed"?"Closed":"Queued","muted"),el("p",body));
+      });
+    }
+    const changes=[];let inChange=false;
+    function appendChange(node,changed){
+      if(changed&&!inChange){node.classList.add("diff-change-start");changes.push(node);}
+      inChange=changed;code.append(node);
+    }
+    function splitCell(r,side){
+      if(!r)return box("diff-split-cell diff-placeholder");
+      const line=side==="original"?r.oldNo:r.newNo;
+      const content=box("studio-diff-line diff-"+r.kind,gutterFor(side,line),el("span",line??"","diff-number"),el("span",r.kind==="add"?"+":r.kind==="del"?"−":"","diff-sign"),el("code",r.text));
+      return box("diff-split-cell",content,...notesFor(side,line));
+    }
+    if(split){
+      code.append(box("diff-split-header",el("span","Original"),el("span","Proposed")));
+      for(const pair of splitDiffRows(shown)){
+        if(pair.meta){appendChange(box("diff-split-meta diff-meta",el("code",pair.meta.text)),false);continue;}
+        appendChange(box("diff-split-row",splitCell(pair.left,"original"),splitCell(pair.right,"proposed")),pair.changed);
+      }
+    }else{
+      for(const r of shown){
+        const side=r.newNo!==null?"proposed":"original",line=r.newNo??r.oldNo;
+        appendChange(box("studio-diff-line diff-"+r.kind,gutterFor(side,line),el("span",r.oldNo??"","diff-number"),el("span",r.newNo??"","diff-number"),el("span",r.kind==="add"?"+":r.kind==="del"?"−":"","diff-sign"),el("code",r.text)),r.kind==="add"||r.kind==="del");
+        if(r.oldNo!==null)code.append(...notesFor("original",r.oldNo));
+        if(r.newNo!==null)code.append(...notesFor("proposed",r.newNo));
       }
     }
+    let current=-1;
+    const position=el("span",changes.length?"0 / "+changes.length:"0 changes","muted");
+    position.setAttribute("aria-live","polite");
+    function navigate(step){
+      if(!changes.length)return;
+      changes[current]?.classList.remove("diff-current-change");
+      current=current<0?(step>0?0:changes.length-1):(current+step+changes.length)%changes.length;
+      const target=changes[current];target.classList.add("diff-current-change");
+      const header=code.querySelector(".diff-split-header");
+      code.scrollTop+=target.getBoundingClientRect().top-code.getBoundingClientRect().top-(header?.offsetHeight??0)-2;
+      position.textContent=(current+1)+" / "+changes.length;
+    }
+    const prev=btn("↑",()=>navigate(-1),"ghost"),next=btn("↓",()=>navigate(1),"ghost");
+    for(const [button,label] of [[prev,"Previous change"],[next,"Next change"]]){
+      button.setAttribute("aria-label",label);button.title=label;button.disabled=!changes.length;
+    }
+    code.addEventListener("keydown",event=>{
+      if(event.key==="F7"){event.preventDefault();navigate(event.shiftKey?-1:1);}
+    });
+    toolbar.append(layouts,box("studio-diff-navigation",position,prev,next));wrap.append(toolbar);
     wrap.append(code);
     if(truncated||rows.length>1800)wrap.append(muted("Preview truncated. Counts describe visible lines only."));
     return wrap;
@@ -814,7 +885,7 @@
     if(cell.headKey!==headKey){cell.headKey=headKey;cell.head.replaceChildren(group(el("h2",t.title),muted([t.owner&&t.owner!==t.title&&!t.owner.startsWith(t.title+" ")?(studioMode?studioAgentLabel(t.owner):t.owner):t.assignee&&t.assignee!==t.title&&!t.assignee.startsWith(t.title+" ")?(studioMode?studioAgentLabel(t.assignee):t.assignee):null,t.mode==="readonly"?"Read-only task":"Isolated workspace"].filter(Boolean).join(" · "))),box("studio-head-actions",el("span",compactState(t)[0],"status "+compactState(t)[1]),wbChatActions(t)));}
     if(cell.tabKey!==id+":"+view){cell.tabKey=id+":"+view;cell.tabs.replaceChildren(...[["session","Session"],["mailbox","Instructions"],["result","Result"],["activity","Activity"],["files",studioMode?"Changes":"Files"],["notes","Notes"]].map(([key,label])=>{const b=btn(label,()=>wbView(id,key),"ghost");b.setAttribute("aria-pressed",String(key===view));return b;}));}
     const relevant=events.filter(e=>e.body?.taskId===id||["message","memory"].includes(e.kind)).map(e=>e.seq);
-    const key=JSON.stringify([id,view,d,t.state,t.blocker,t.workspaceAuthorized,t.managed?.integrated,t.operation,t.chatLink,data.team.role,threadTaskId,nativeMessage,view==="files"?[gitInfo,filePreview,studioDiffBusy,studioDiffError,studioDiffMode,studioLiveAuto,studioDiffAt,t.owner,t.workspace_kind]:null,relevant,secondary?wbSecondary?.error:null]);
+    const key=JSON.stringify([id,view,d,t.state,t.blocker,t.workspaceAuthorized,t.managed?.integrated,t.operation,t.chatLink,data.team.role,threadTaskId,nativeMessage,view==="files"?[gitInfo,filePreview,studioDiffBusy,studioDiffError,studioDiffMode,studioLiveAuto,studioDiffAt,studioDiffLayout,t.owner,t.workspace_kind]:null,relevant,secondary?wbSecondary?.error:null]);
     if(cell.key!==key){const same=cell.scrollKey===scrollKey;const top=same?cell.body.scrollTop:(wbScroll.get(scrollKey)||0);cell.body.replaceChildren(wbReading(t,d,view,secondary));cell.body.scrollTop=top;cell.key=key;cell.scrollKey=scrollKey;}
     if(!wbAllowed(id))cell.input.value="";
     show(cell.composer,wbAllowed(id)&&view==="notes");cell.input.disabled=!wbAllowed(id);cell.send.disabled=!cell.input.value.trim()||cell.sending||writing||!(ready||legacy)||!wbAllowed(id);

@@ -536,6 +536,23 @@ body[data-studio=true] #more summary{padding:4px 6px;font-size:11px}
 .diff-file-status.modified{color:var(--muted)}
 .studio-diff-path{overflow-wrap:anywhere;margin-top:8px}
 .studio-diff-output{min-width:0}
+.studio-diff-toolbar,.studio-diff-layout,.studio-diff-navigation{display:flex;align-items:center;gap:4px;min-width:0}
+.studio-diff-toolbar{justify-content:space-between;flex-wrap:wrap;margin:2px 0 6px}
+.studio-diff-toolbar button{min-height:26px;font-size:11px;padding:3px 8px}
+.studio-diff-layout button[aria-pressed=true]{background:var(--hover);font-weight:600}
+.studio-diff-navigation .muted{margin:0 4px;font-size:11px;font-variant-numeric:tabular-nums}
+.diff-split-header,.diff-split-row{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}
+.diff-split-header{position:sticky;top:0;z-index:1;background:var(--subtle);border-bottom:1px solid var(--line);font:11px/1.6 system-ui,sans-serif}
+.diff-split-header span{padding:4px 8px}
+.diff-split-header span+span,.diff-split-cell+.diff-split-cell{border-left:1px solid var(--line)}
+.diff-split-cell{min-width:0}
+.diff-split-cell.diff-placeholder{background:var(--subtle)}
+.studio-diff-split .studio-diff-line{grid-template-columns:23px 34px 16px minmax(0,1fr);width:100%;min-width:0;height:100%}
+.studio-diff-split .diff-split-cell:has(.diff-review-note) .studio-diff-line{height:auto}
+.studio-diff-split .studio-diff-line code,.diff-split-meta code{white-space:pre-wrap;overflow-wrap:anywhere;min-width:0}
+.diff-split-meta{padding:2px 8px;overflow-wrap:anywhere}
+.studio-diff-split .diff-review-note{padding:6px 8px;min-width:0}
+.diff-current-change{outline:2px solid currentColor;outline-offset:-2px}
 .studio-diff-output>.row{font-size:11px;padding:4px 0;justify-content:flex-start;gap:8px}
 .studio-diff-code{border:1px solid var(--line);border-radius:5px;overflow:auto;max-height:480px;min-width:0;font:11px/1.65 ui-monospace,SFMono-Regular,Menlo,monospace;tab-size:4}
 .studio-diff-line{display:grid;grid-template-columns:23px 34px 34px 16px minmax(max-content,1fr);width:max-content;min-width:100%;align-items:baseline}
