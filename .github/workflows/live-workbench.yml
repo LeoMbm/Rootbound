@@ -1,0 +1,55 @@
+name: Rootbound Live Workbench
+on:
+  push:
+    branches: [design/studio-lab]
+    paths:
+      - "src/**"
+      - "test/team-*-browser.mjs"
+      - "test/team-tools.mjs"
+      - "package.json"
+      - "npm-shrinkwrap.json"
+      - ".github/workflows/live-workbench.yml"
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  integration:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22.16.0"
+      - run: npm ci --ignore-scripts
+      - name: Validate Teams contracts
+        run: |
+          node test/team-tools.mjs
+          node test/team-dashboard-delta.mjs
+          node test/team-native-launch.mjs
+          node test/team-agent-experience.mjs
+      - name: Install Chromium test runner
+        run: |
+          npm install --prefix "$RUNNER_TEMP/rootbound-ui" --no-save playwright@1.51.1
+          "$RUNNER_TEMP/rootbound-ui/node_modules/.bin/playwright" install --with-deps chromium
+      - name: Validate live Workbench and capture screenshots
+        run: node test/team-design-browser.mjs
+        env:
+          ROOTBOUND_PLAYWRIGHT_PATH: ${{ runner.temp }}/rootbound-ui/node_modules/playwright
+          ROOTBOUND_UI_SCREENSHOT_DIR: ${{ runner.temp }}/rootbound-ui/screenshots
+      - name: Verify existing widget and launcher
+        if: ${{ !cancelled() }}
+        run: |
+          node test/team-widget-browser.mjs
+          node test/team-managed-widget-browser.mjs
+          node test/team-native-launch-browser.mjs
+        env:
+          ROOTBOUND_PLAYWRIGHT_PATH: ${{ runner.temp }}/rootbound-ui/node_modules/playwright
+      - name: Upload visual captures
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rootbound-live-workbench
+          path: ${{ runner.temp }}/rootbound-ui/screenshots
+          if-no-files-found: warn
+          retention-days: 7
