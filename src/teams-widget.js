@@ -397,7 +397,7 @@
   function markdown(value,{legacy=false}={}){
   const root=box("markdown"),source=String(value??"").replace(/\r\n?/g,"\n");
   // Legacy report formatting changes whitespace only, never invents findings.
-  const normalized=legacy&&!source.includes("\n")?source.replace(/([;:.])(\s+)(P[0-9]\s*:)/g,"$1\n\n$3"):source;
+  const normalized=legacy&&!source.includes("\n")?source.replace(/([;:.])(\s+)(P[0-9](?=\s*:|\s+\S))/g,"$1\n\n$3"):source;
   const lines=normalized.split("\n");let i=0;
   const cells=s=>s.trim().replace(/^\||\|$/g,"").split(/(?<!\\)\|/).map(x=>x.trim().replace(/\\\|/g,"|"));
   const separator=s=>/^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?\s*$/.test(s||"");
@@ -437,7 +437,7 @@
     if(/^\s*>/.test(line)){const quote=[];while(i<lines.length&&/^\s*>/.test(lines[i]))quote.push(lines[i++].replace(/^\s*>\s?/,""));root.append(mdInline(el("blockquote"),quote.join("\n")));continue;}
     const para=[line];i++;
     while(i<lines.length&&lines[i].trim()&&!isBlock(lines[i])&&!(lines[i].includes("|")&&separator(lines[i+1])))para.push(lines[i++]);
-    const p=el("p");if(legacy&&/^P[0-9]\s*:/.test(para[0])){p.className="md-priority";const label=/^P[0-9]\s*:/.exec(para[0])[0];p.append(el("strong",label));mdInline(p,para.join("\n").slice(label.length));}else mdInline(p,para.join("\n"));root.append(p);
+    const p=el("p");if(legacy&&/^P[0-9](?:\s*:|\s)/.test(para[0])){p.className="md-priority";const label=/^P[0-9](?:\s*:)?/.exec(para[0])[0];p.append(el("strong",label));mdInline(p,para.join("\n").slice(label.length));}else mdInline(p,para.join("\n"));root.append(p);
   }
   return root;
 }
