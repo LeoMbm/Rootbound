@@ -230,29 +230,52 @@ export class CodexPublicContextExecutor {
     };
   }
 
-  async localMcpServers({ cwd = this.#defaultCwd } = {}) {
-    // Codex loads project-scoped MCP configuration as part of an ephemeral, model-free thread.
-    await this.#ensureThread(path.resolve(cwd));
+  async #localMcpInventory(threadId, generation, serverName = null) {
     const servers = [];
     let cursor = null;
     for (let page = 0; page < 10; page += 1) {
-      const params = { detail: "toolsAndAuthOnly", limit: 50 };
+      const params = { detail: "toolsAndAuthOnly", limit: 50, threadId, ...(serverName === null ? {} : { serverName }) };
       if (cursor) params.cursor = cursor;
-      const result = await this.#request("mcpServerStatus/list", params);
-      servers.push(...(Array.isArray(result?.data) ? result.data : []));
-      cursor = result?.nextCursor ?? null;
+      const result = await this.#request("mcpServerStatus/list", params, { expectedGeneration: generation });
+      if (!Array.isArray(result?.data)) throw new Error("Invalid MCP server inventory response");
+      servers.push(...result.data);
+      cursor = result.nextCursor ?? null;
       if (!cursor) return servers;
     }
     throw new Error("MCP server inventory exceeded the pagination limit");
   }
 
-  async localMcpCall({ cwd = this.#defaultCwd, server, tool, arguments: args = {} }) {
+  async localMcpServers({ cwd = this.#defaultCwd, serverName = null } = {}) {
+    await this.#ensureStarted();
+    const generation = this.#generation;
+    const threadId = await this.#ensureThread(path.resolve(cwd), generation);
+    // Codex 0.162 requires BOTH threadId and serverName to reuse the
+    // thread's MCP connection. The full inventory is used for names only.
+    if (serverName !== null) return (await this.#localMcpInventory(threadId, generation, serverName)).filter(item => item?.name === serverName);
+    const inventory = await this.#localMcpInventory(threadId, generation);
+    const names = [...new Set(inventory.map(item => item?.name).filter(name => typeof name === "string" && name))];
+    const scoped = [];
+    for (const name of names) {
+      const items = await this.#localMcpInventory(threadId, generation, name);
+      scoped.push(items.find(item => item?.name === name) ?? { name, tools: {}, toolsError: "Server absent from thread-scoped inventory" });
+    }
+    return scoped;
+  }
+
+  async localMcpCall({ cwd = this.#defaultCwd, server, tool, arguments: args = {}, requireDiscovered = false }) {
     const effectiveCwd = path.resolve(cwd);
     const contextMode = server === CONTEXT_MODE_SERVER && CONTEXT_MODE_TOOLS.has(tool);
     const callArgs = contextMode ? contextModeArguments(tool, args) : args;
     await this.#ensureStarted();
     const generation = this.#generation;
     const threadId = await this.#ensureThread(effectiveCwd, generation);
+    if (requireDiscovered) {
+      const target = (await this.#localMcpInventory(threadId, generation, server)).find(item => item?.name === server);
+      const tools = Object.values(target?.tools ?? {});
+      if (!target || target.error || target.toolsError || (target.runtimeStatus && target.runtimeStatus !== "connected") || !tools.some(item => item?.name === tool)) {
+        throw Object.assign(new Error("MCP tool is not available in the execution session; inspect the server and reconnect before retrying."), { code: "LOCAL_MCP_SESSION_TOOL_UNAVAILABLE", category: "state", retryable: false });
+      }
+    }
     const params = { server, tool, threadId, arguments: callArgs };
     if (contextMode) {
       // Only a workspace identifier, never sandbox permissions or grants.
@@ -264,13 +287,14 @@ export class CodexPublicContextExecutor {
         sessionId: threadId,
       };
     }
+    // Never replay a possibly mutating call on transport failure.
     const result = await this.#request("mcpServer/tool/call", params, { timeoutMs: 60_000, expectedGeneration: generation });
     return structuredClone(result);
   }
 
   async #ensureStarted() {
-    if (this.#client.running) return this.#client.initializedResult ?? null;
     if (this.#startPromise) return this.#startPromise;
+    if (this.#client.running) return this.#client.initializedResult ?? null;
     const restarting = this.#generation > 0;
     this.#startPromise = (async () => {
       if (restarting) this.#threadsByCwd.clear();
@@ -297,11 +321,17 @@ export class CodexPublicContextExecutor {
     }
     const existing = this.#threadsByCwd.get(cwd);
     if (existing) return existing;
-    const started = await this.#request("thread/start", { cwd, ephemeral: true, permissions: ":read-only" }, { expectedGeneration });
-    const threadId = started?.thread?.id;
-    if (!threadId) throw new Error("thread/start returned no thread id for public runtime context");
-    this.#threadsByCwd.set(cwd, threadId);
-    return threadId;
+    const generation = this.#generation;
+    const pending = (async () => {
+      const started = await this.#request("thread/start", { cwd, ephemeral: true, permissions: ":read-only" }, { expectedGeneration: generation });
+      if (generation !== this.#generation) throw new Error("PUBLIC_CONTEXT_GENERATION_STALE: thread started in an obsolete generation");
+      const threadId = started?.thread?.id;
+      if (!threadId) throw new Error("thread/start returned no thread id for public runtime context");
+      return threadId;
+    })();
+    this.#threadsByCwd.set(cwd, pending);
+    try { return await pending; }
+    catch (error) { if (this.#threadsByCwd.get(cwd) === pending) this.#threadsByCwd.delete(cwd); throw error; }
   }
 }
 

@@ -25,11 +25,17 @@ Grant mutations require interactive confirmation and deliberately reject `--yes`
 
 ## Public tool contract
 
-- `local_mcp.list_servers({ cwd? })`: names, availability, number of tools, server-wide approval state, and approved tool names. Does **not** expose server commands, environment, headers, API keys, or URLs.
+- `local_mcp.list_servers({ cwd? })`: names, availability (ready, no_tools, discovery_failed or runtime state), number of tools, server-wide approval state, and approved tool names. Does **not** expose server commands, environment, headers, API keys, or URLs.
 - `local_mcp.list_tools({ server, cwd? })`: descriptions, input JSON schemas and approval state for one server.
 - `local_mcp.call_tool({ server, tool, arguments?, cwd? })`: run one locally approved tool, returning its MCP result. All calls are treated as potentially mutating.
 
 Rootbound resolves project scope and read-only Codex trust before discovery or invocation. With multiple authorized workspaces, the caller must specify a `cwd`; a project that is not allowed for the active Rootbound connection is denied. This applies to *discovery* as well as execution. No remote caller can provide arbitrary STDIO commands, HTTP URLs or extra environment variables.
+
+## Session-scoped discovery and transport recovery
+
+With Codex 0.162.0 or a compatible newer app server, targeted discovery sends both the ephemeral thread ID and server name. The full inventory contributes names only; returned tool catalogs are obtained from the same thread used for invocation. Immediately before a public tool invocation, the execution session's catalog is checked again. A missing catalog, discovery error, failed runtime state or empty tool list does not count as a usable server. Private transport errors, endpoint URLs and credentials are not included in the public inventory.
+
+Concurrent thread creation for the same workspace is coalesced. App-server restarts invalidate cached threads; a call is not replayed after an uncertain transport outcome. If an individual MCP server remains disconnected, inspect it locally and restart Rootbound after resolving the underlying configuration or transport failure. This does not change the read-only permission profile or enable general network access. The network policy's contribution to a given MCP failure must be established by a live test rather than inferred from the sandbox label.
 
 ## Security and limitations
 
@@ -44,6 +50,8 @@ Rootbound resolves project scope and read-only Codex trust before discovery or i
 ## Validation
 
 `node test/local-mcp-bridge.mjs` exercises denied-by-default behavior, server-wide grants, per-tool exceptions, revocation, legacy migration, invalid grants, project resolution and connection isolation. `node test/local-mcp-cli.mjs` verifies that server-only and tool-specific CLI syntax reaches the local confirmation gate without mutating grants non-interactively. `node test/public-contract.mjs` checks that all three tools are actually exposed by the runtime over MCP. For a live test, authorize a non-destructive tool from a real Codex MCP server and call it from ChatGPT after restarting Rootbound with the new code.
+
+For an opt-in real HTTP smoke test, run `ROOTBOUND_LIVE_CODEX_BIN=/absolute/path/to/codex npm run test:local-mcp:http`. This starts a loopback-only synthetic MCP server and uses a real Codex app-server to discover and invoke its echo tool with the unchanged read-only profile. It starts no model turn. It requires an installed compatible Codex and a locally authorized/trusted temporary workspace; it does not configure or test actual Unreal/VocalBridge servers. If the test fails, inspect the actual transport and trust error before changing permissions. The test is not part of the default offline suite.
 
 ## Context Mode 2.2.x compatibility (experimental)
 

@@ -13,6 +13,8 @@ const fakeClient = {
     requests.push({ method, params, options });
     if (method === "thread/start") return { thread: { id: `thread-${requests.filter((r) => r.method === "thread/start").length}` } };
     if (method === "mcpServerStatus/list") {
+      assert.ok(params.threadId);
+      if (params.serverName) return { data: [{ name: params.serverName, runtimeStatus: "connected", tools: { ping: { name: "ping" } } }] };
       return params.cursor
         ? { data: [{ name: "second", tools: {} }], nextCursor: null }
         : { data: [{ name: "first", tools: {} }], nextCursor: "next-page" };
@@ -35,7 +37,12 @@ try {
   const invoke = requests.find((request) => request.method === "mcpServer/tool/call");
   assert.deepEqual(invoke.params, { server: "first", tool: "ping", threadId: "thread-1", arguments: { value: 42 } });
   assert.equal(invoke.options.timeoutMs, 60_000);
-  assert.equal(requests.filter((request) => request.method === "mcpServerStatus/list").length, 2);
+  assert.equal(requests.filter((request) => request.method === "mcpServerStatus/list").length, 4);
+  assert.deepEqual(requests.filter(r => r.method === "mcpServerStatus/list" && r.params.serverName).map(r => [r.params.threadId,r.params.serverName]), [["thread-1","first"],["thread-1","second"]]);
+  await context.localMcpCall({ cwd: "/trusted/root", server: "first", tool: "ping", requireDiscovered: true });
+  const dispatched = requests.filter(r => r.method === "mcpServer/tool/call").length;
+  await assert.rejects(context.localMcpCall({ cwd: "/trusted/root", server: "first", tool: "absent", requireDiscovered: true }), /not available/);
+  assert.equal(requests.filter(r => r.method === "mcpServer/tool/call").length, dispatched);
 
   const index = { cwd: "/trusted/root", server: "context-mode", tool: "ctx_index", arguments: { content: "Fictional marker", source: "fixture" } };
   await context.localMcpCall(index);
@@ -68,6 +75,11 @@ try {
   await context.localMcpCall({ ...index, server: "other-provider", tool: "ctx_index", arguments: { path: "unchanged" } });
   assert.equal(last()._meta, undefined);
   assert.deepEqual(last().arguments, { path: "unchanged" });
+  // A new app-server generation must not reuse obsolete thread IDs.
+  running = false;
+  await Promise.all([context.localMcpServers({cwd:"/trusted/root",serverName:"first"}),context.localMcpServers({cwd:"/trusted/root",serverName:"second"})]);
+  assert.equal(requests.filter(r=>r.method==="thread/start").length,3);
+  assert.equal(requests.filter(r=>r.method==="mcpServerStatus/list").at(-1).params.threadId,"thread-3");
 } finally { await context.close(); }
 
 console.log("local-mcp-rpc: ok");

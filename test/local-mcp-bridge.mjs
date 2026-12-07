@@ -45,6 +45,13 @@ try {
   const discovered = await invoke("local_mcp.list_servers");
   assert.equal(discovered.structuredContent.servers[0].name, "test-server");
   assert.deepEqual(discovered.structuredContent.servers[0].permittedTools, []);
+  fixture.push({name:"empty",tools:{},runtimeStatus:"connected"},{name:"broken",tools:{},toolsError:"private fixture diagnostic"},{name:"offline",tools:{echo:{name:"echo"}},runtimeStatus:"failed"});
+  const statuses=(await invoke("local_mcp.list_servers")).structuredContent.servers;
+  assert.deepEqual(statuses.slice(1).map(s=>[s.name,s.available,s.availability]),[["empty",false,"no_tools"],["broken",false,"discovery_failed"],["offline",false,"failed"]]);
+  assert.equal(JSON.stringify(statuses).includes("private fixture diagnostic"),false);
+  assert.equal((await invoke("local_mcp.list_tools",{server:"empty"})).structuredContent.availability,"no_tools");
+  assert.equal((await invoke("local_mcp.list_tools",{server:"broken"})).structuredContent.errorCode,"LOCAL_MCP_SERVER_UNAVAILABLE");
+  fixture.splice(1);
   const tools = await invoke("local_mcp.list_tools", { server: "test-server" });
   assert.equal(tools.structuredContent.tools[0].inputSchema.properties.message.type, "string");
   assert.equal(tools.structuredContent.tools[0].permitted, false);
